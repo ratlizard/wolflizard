@@ -25386,10 +25386,12 @@ impl super::TrapDispatcher {
         if pp_ptr == 0 {
             return None;
         }
-        // Only compiled 'ppat' resources, which keep offsets from the PixPat
-        // record, with an indexed image and a colour table. NewPixPat and
-        // MakeRGBPat records keep live handles and stay on their existing
-        // paths.
+        // A compiled 'ppat' resource keeps offsets from the PixPat record; a
+        // record built by NewPixPat, as an application filling in its own
+        // pattern makes one, keeps live handles. Both are drawn: without the
+        // live form such a pattern falls back to its 1-bit pat1Data, which
+        // NewPixPat sets to 50 percent gray. Imaging With QuickDraw (1994),
+        // pp. 4-88..4-89.
         let image = crate::quickdraw::pixpat::compiled_image(bus, pp_ptr, |map| {
             let (row_bytes, top, left, bottom, right, pixel_size, table_offset) = *map;
             row_bytes != 0
@@ -25398,6 +25400,16 @@ impl super::TrapDispatcher {
                 && matches!(pixel_size, 1 | 2 | 4 | 8)
                 && table_offset != 0
                 && table_offset <= 0x200000
+        })
+        .or_else(|| {
+            crate::quickdraw::pixpat::live_image(bus, pp_ptr).filter(|image| {
+                image.row_bytes != 0
+                    && image.width > 0
+                    && image.height > 0
+                    && matches!(image.pixel_size, 1 | 2 | 4 | 8)
+                    && image.data_ptr != 0
+                    && image.table_ptr != 0
+            })
         })?;
         let clut = self.read_raw_pixpat_color_table(bus, image.table_ptr)?;
         Some(RawPixPat {
@@ -25451,7 +25463,7 @@ impl super::TrapDispatcher {
             return self.pn_vis < 0;
         }
         let Some(pixpat) = self.decode_raw_pixpat(bus, pp_handle) else {
-            reject!("not a compiled indexed 'ppat' record");
+            reject!("not an indexed PixPat record");
         };
         let (pat_data_ptr, src_row_bytes, src_width, src_height, src_pixel_size, src_clut) = (
             pixpat.data_ptr,

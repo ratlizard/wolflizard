@@ -3941,22 +3941,54 @@ impl super::TrapDispatcher {
                 .map(|(_, relative)| relative)
                 .unwrap_or(full_path.as_str());
             let normalized = Self::normalize_hfs_path(relative_path);
-            return Self::find_case_insensitive_relative_key(self.vfs.keys(), &normalized).or_else(
-                || Self::find_case_insensitive_relative_key(self.vfs_rsrc.keys(), &normalized),
-            );
+            // Exact match first. find_case_insensitive_relative_key is a
+            // partial matcher: it requires a key to end with "/" + target, so
+            // a key equal to the target can never match it, and a record
+            // carrying the complete correct path would answer fnfErr while one
+            // carrying a truncated path resolved. find_vfs_file does
+            // exact-then-partial over the data forks.
+            let by_path = self
+                .find_vfs_file(&normalized)
+                .or_else(|| {
+                    self.vfs_rsrc
+                        .keys()
+                        .find(|key| key.eq_ignore_ascii_case(&normalized))
+                        .cloned()
+                })
+                .or_else(|| {
+                    Self::find_case_insensitive_relative_key(self.vfs_rsrc.keys(), &normalized)
+                });
+            if by_path.is_some() {
+                return by_path;
+            }
         }
-        // Records from NewAlias name the target and its parent directory.
+        // The full-path extra is a hint, not the record. The Alias Manager's
+        // fast search uses the parent directory ID and the target name held
+        // in the record's own fixed fields (+46 and +50), and only falls back
+        // to searching by path. Inside Macintosh: Files (1992), pp. 4-4..4-5.
+        // This is also what resolves a record written before its full-path
+        // extra was, or one whose path no longer names the file.
         let length = usize::from(bus.read_byte(alias_data_ptr + 50)).min(63);
         let name = decode_mac_roman(&bus.read_bytes(alias_data_ptr + 51, length));
         let parent_dir_id = bus.read_long(alias_data_ptr + 46);
         if name.is_empty() {
             return None;
         }
-        self.find_vfs_file_in_directory(parent_dir_id, &name)
-            .filter(|key| Self::vfs_basename(key).eq_ignore_ascii_case(&name))
-            .or_else(|| {
-                self.find_vfs_rsrc_file_in_directory(parent_dir_id, &name)
+        self.hfs_lookup_directory_ids(Self::boot_volume_ref_num(), parent_dir_id)
+            .into_iter()
+            .find_map(|directory| {
+                self.find_vfs_file_in_directory(directory, &name)
                     .filter(|key| Self::vfs_basename(key).eq_ignore_ascii_case(&name))
+                    .or_else(|| {
+                        self.find_vfs_rsrc_file_in_directory(directory, &name)
+                            .filter(|key| Self::vfs_basename(key).eq_ignore_ascii_case(&name))
+                    })
+                    .or_else(|| {
+                        self.find_vfs_directory_in_directory(directory, &name)
+                            // The volume root reports an empty key; keep that
+                            // sentinel out of the FSSpec.
+                            .filter(|key| !key.is_empty())
+                    })
             })
     }
 
@@ -4073,6 +4105,21 @@ impl super::TrapDispatcher {
             Self::ALIAS_EXTRA_PARENT_DIR_NAME,
             &encode_mac_roman_lossy(&parent_name),
         );
+        // Also record the full path, so the record carries what ResolveAlias's
+        // own path branch looks for. Until 1 September 2026 no record built
+        // here carried one, while ResolveAlias resolved *only* through this
+        // extra -- so no alias a guest created could ever be resolved again.
+        // The parent-dir-ID fallback in the $0003 arm is the primary fix (it
+        // also repairs records already sitting on disk); this line just makes
+        // new records honest.
+        if let Some(key) = target_key.as_ref() {
+            let full_path = format!("{}:{}", Self::boot_volume_name(), key.replace('/', ":"));
+            Self::append_alias_extra(
+                &mut record,
+                Self::ALIAS_EXTRA_FULL_PATH,
+                &encode_mac_roman_lossy(&full_path),
+            );
+        }
         Self::append_alias_extra(&mut record, Self::ALIAS_EXTRA_END, &[]);
 
         let size = record.len().min(u16::MAX as usize) as u16;

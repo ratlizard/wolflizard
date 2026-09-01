@@ -3201,12 +3201,16 @@ impl super::TrapDispatcher {
                                 0x0502 => {
                                     self.menu_item_command_ids.insert((menu, item), value);
                                 }
+                                // An Appearance-era application may ship an
+                                // 'xmnu' beside each 'MENU' and never call
+                                // SetMenuItemCommandID (Cythera does), so an
+                                // item with no stored ID takes the one in
+                                // the resource.
                                 0x0503 => {
-                                    let id = self
-                                        .menu_item_command_ids
-                                        .get(&(menu, item))
-                                        .copied()
-                                        .unwrap_or(0);
+                                    let id = match self.menu_item_command_ids.get(&(menu, item)) {
+                                        Some(&id) => id,
+                                        None => self.menu_item_command_id(bus, menu, item as i16),
+                                    };
                                     if value != 0 {
                                         bus.write_long(value, id);
                                     }

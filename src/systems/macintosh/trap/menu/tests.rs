@@ -11850,3 +11850,43 @@ fn menu_dispatch_stores_command_ids_and_rejects_items_outside_the_menu() {
     assert_eq!(bus.read_long(out), 0x6F70656E);
     assert_eq!(dispatch(&mut disp, &mut cpu, &mut bus, 0x0503, 3, out), -50);
 }
+
+#[test]
+fn get_menu_item_command_id_reads_the_xmnu_resource_when_no_id_was_set() {
+    // Cythera's 68K TApp ships an 'xmnu' beside each 'MENU', never calls
+    // SetMenuItemCommandID, and runs a menu command by the ID that
+    // GetMenuItemCommandID ($0503) returns, Save among them.
+    let (mut disp, mut cpu, mut bus) = setup();
+    let menu = new_menu_with_title(&mut disp, &mut cpu, &mut bus, 129, 0x310000, "File");
+    append_menu_data(&mut disp, &mut cpu, &mut bus, menu, 0x310100, "Save;(-;Load");
+    // Version, item count, then per item a zero word for no command, else a
+    // 30-byte entry whose command ID is the long at +2.
+    let mut xmnu: Vec<u8> = vec![0x00, 0x00, 0x00, 0x03];
+    for command in [Some(3u32), None, Some(5)] {
+        match command {
+            Some(command) => {
+                xmnu.extend_from_slice(&[0x00, 0x01]);
+                xmnu.extend_from_slice(&command.to_be_bytes());
+                xmnu.extend_from_slice(&[0u8; 24]);
+            }
+            None => xmnu.extend_from_slice(&[0x00, 0x00]),
+        }
+    }
+    disp.install_test_resource(&mut bus, *b"xmnu", 129, &xmnu);
+
+    let out = 0x310200u32;
+    let command_for = |disp: &mut TrapDispatcher, cpu: &mut MockCpu, bus: &mut MacMemoryBus, item: u16| {
+        bus.write_long(out, 0xDEAD_BEEF);
+        cpu.write_reg(Register::A7, TEST_SP);
+        cpu.write_reg(Register::D0, 0x0503);
+        bus.write_long(TEST_SP, out);
+        bus.write_word(TEST_SP + 4, item);
+        bus.write_long(TEST_SP + 6, menu);
+        disp.dispatch_menu(true, 0x025, cpu, bus).unwrap().unwrap();
+        assert_eq!(bus.read_word(TEST_SP + 10), 0, "noErr");
+        bus.read_long(out)
+    };
+    assert_eq!(command_for(&mut disp, &mut cpu, &mut bus, 1), 3);
+    assert_eq!(command_for(&mut disp, &mut cpu, &mut bus, 2), 0, "a separator has no command");
+    assert_eq!(command_for(&mut disp, &mut cpu, &mut bus, 3), 5);
+}

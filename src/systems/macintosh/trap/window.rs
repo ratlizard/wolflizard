@@ -85,7 +85,7 @@ impl super::TrapDispatcher {
     const LOWMEM_GRAY_RGN: u32 = 0x09EE;
     const LOWMEM_DRAG_PATTERN: u32 = 0x0A34;
     pub(super) const GRAY_DRAG_PATTERN: [u8; 8] = [0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55];
-    const WDEF_TRAMPOLINE_SIZE: u32 = 76;
+    const WDEF_TRAMPOLINE_SIZE: u32 = 88;
     /// The wHit trampoline, followed by the four-byte answer slot.
     const WDEF_HIT_TRAMPOLINE_SIZE: u32 = 80;
     const WDEF_HIT_ANSWER_OFFSET: u32 = 76;
@@ -907,6 +907,7 @@ impl super::TrapDispatcher {
         next_trampoline: Option<u32>,
         restore_cgraf_fields: Option<(u32, u32)>,
         restore_port: Option<u32>,
+        restore_clip: Option<(u32, u32)>,
     ) {
         bus.write_word(tramp, 0x48E7);
         bus.write_word(tramp + 2, 0xF0F0);
@@ -943,6 +944,14 @@ impl super::TrapDispatcher {
                     bus.write_long(at + 12, color_fields);
                     bus.write_long(at + 16, window_ptr + 12);
                     at += 20;
+                }
+                if let Some((port, clip_handle)) = restore_clip {
+                    // MOVE.L #clipRgn,port+28 -- hand the Window Manager port
+                    // back the clip it had before ClipAbove replaced it.
+                    bus.write_word(at, 0x23FC);
+                    bus.write_long(at + 2, clip_handle);
+                    bus.write_long(at + 6, port + 28);
+                    at += 10;
                 }
                 if let Some(port) = restore_port {
                     // The Window Manager returns to the caller's port after
@@ -1045,6 +1054,45 @@ impl super::TrapDispatcher {
         let wmgr_port = self.ensure_color_window_manager_port(bus);
         self.set_current_port_state(bus, cpu, wmgr_port, None);
 
+        // The Window Manager calls ClipAbove before a definition function
+        // draws: the Window Manager port's clipRgn becomes the desktop less the
+        // structure region of every visible window in front, so a frame cannot
+        // paint over a window that covers it. Inside Macintosh Volume I (1985),
+        // pp. I-296 and I-302. Without it Cythera's character window drew its
+        // bottom braid over the To Do bar in front of it, and on the real
+        // Macintosh the bar covers that strip. Real regions, not a bounding
+        // box: the bar overlaps only part of the character window's frame, and
+        // a rectangle less a partial strip is still the same rectangle. The
+        // final trampoline restores the clip that was current when this chain
+        // was armed, so chains armed in sequence each put back the one before.
+        let clip_before = bus.read_long(wmgr_port + 28);
+        let clip_above =
+            Self::alloc_rect_region_handle(bus, Some(self.desktop_gray_region_rect(bus)));
+        let ghost_window = bus.read_long(crate::memory::globals::addr::GHOST_WINDOW);
+        let occluders = crate::window_manager::window_occluders(
+            self.window_list.windows().into_iter(),
+            window_ptr,
+            |front| {
+                front != ghost_window
+                    && self.window_visible(bus, front)
+                    && !self.windows_placed_offscreen.contains(&front)
+            },
+        );
+        for front in occluders {
+            let struc_handle = bus.read_long(front + Self::WINDOW_STRUC_RGN_OFFSET);
+            if struc_handle == 0 || Self::region_handle_rect(bus, struc_handle).is_none() {
+                continue;
+            }
+            self.write_region_boolean_op(
+                bus,
+                clip_above,
+                clip_above,
+                struc_handle,
+                RegionBooleanOp::Difference,
+            );
+        }
+        bus.write_long(wmgr_port + 28, clip_above);
+
         // A color window lends its pixel map's bounds to the definition for
         // the whole callback chain; the final trampoline writes the color
         // fields back before guest execution resumes.
@@ -1089,6 +1137,7 @@ impl super::TrapDispatcher {
                 next,
                 final_restore,
                 next.is_none().then_some(caller_port),
+                next.is_none().then_some((wmgr_port, clip_before)),
             );
         }
 

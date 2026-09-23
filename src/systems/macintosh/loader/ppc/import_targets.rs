@@ -829,6 +829,7 @@ pub enum PpcImportDispatcherTarget {
     LDispose,
     LAddRow,
     LDelRow,
+    LDelColumn,
     LGetSelect,
     LNextCell,
     LSetSelect,
@@ -3688,6 +3689,10 @@ pub(crate) fn dispatcher_target_for_import(
         // a port's fields were changed directly. Drawing here reads the port's
         // fields at each call, so there is nothing to refresh.
         ("InterfaceLib", "PortChanged") => PpcImportDispatcherTarget::NoOpPreserve,
+        // LastSPExtra only invalidates the Font Manager's width cache. The
+        // system font setters are upstream's (LowMemoryAccessor), which store
+        // SysFontFam and SysFontSize.
+        ("InterfaceLib", "LMSetLastSPExtra") => PpcImportDispatcherTarget::NoOpPreserve,
         ("InterfaceLib" | "AppearanceLib" | "CarbonLib", "ClearMenuBar" | "clearmenubar") => {
             PpcImportDispatcherTarget::ClearMenuBar
         }
@@ -5247,6 +5252,7 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "LDispose") => PpcImportDispatcherTarget::LDispose,
         ("InterfaceLib", "LAddRow") => PpcImportDispatcherTarget::LAddRow,
         ("InterfaceLib", "LDelRow") => PpcImportDispatcherTarget::LDelRow,
+        ("InterfaceLib", "LDelColumn") => PpcImportDispatcherTarget::LDelColumn,
         ("InterfaceLib", "LGetSelect") => PpcImportDispatcherTarget::LGetSelect,
         ("InterfaceLib", "LNextCell") => PpcImportDispatcherTarget::LNextCell,
         ("InterfaceLib", "LSetSelect") => PpcImportDispatcherTarget::LSetSelect,

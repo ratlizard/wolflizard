@@ -1617,6 +1617,16 @@ fn ppc_standard_file_draw_get_dialog(
     gworlds: &[PpcGWorldRecord],
     tracking: &PpcStandardFileGetTrackingState,
 ) {
+    ppc_with_open_window_manager_port(memory, |memory| {
+        ppc_standard_file_draw_get_dialog_in_open_port(memory, gworlds, tracking)
+    });
+}
+
+fn ppc_standard_file_draw_get_dialog_in_open_port(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    tracking: &PpcStandardFileGetTrackingState,
+) {
     // In the 68K package's order: the window, its static text, its buttons in
     // DrawControls order, then the default button, popup, separator and list.
     let front = tracking.front_buffer;
@@ -1704,6 +1714,16 @@ fn ppc_standard_file_put_popup_rect(
 }
 
 pub(super) fn ppc_standard_file_draw_put_dialog(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    tracking: &PpcStandardFilePutTrackingState,
+) {
+    ppc_with_open_window_manager_port(memory, |memory| {
+        ppc_standard_file_draw_put_dialog_in_open_port(memory, gworlds, tracking)
+    });
+}
+
+fn ppc_standard_file_draw_put_dialog_in_open_port(
     memory: &mut PpcSectionMem,
     gworlds: &[PpcGWorldRecord],
     tracking: &PpcStandardFilePutTrackingState,

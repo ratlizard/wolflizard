@@ -9831,9 +9831,13 @@ fn control_hierarchy_dialog_static_text_items_are_text_controls() {
             },
         )
         .unwrap();
+        // Below the menu bar: a window's visRgn is its content within
+        // GrayRgn, which leaves the menu bar out, so an item drawn under
+        // the bar would be clipped where the test reads it.
         let mut dlog = vec![0; 22];
-        dlog[4..6].copy_from_slice(&100i16.to_be_bytes());
-        dlog[6..8].copy_from_slice(&200i16.to_be_bytes());
+        for (offset, value) in [(0, 40i16), (2, 40), (4, 140), (6, 240)] {
+            dlog[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+        }
         dlog[10] = 1;
         dlog[18..20].copy_from_slice(&128i16.to_be_bytes());
         let mut ditl = vec![0; 18];

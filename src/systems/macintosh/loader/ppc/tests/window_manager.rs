@@ -506,6 +506,35 @@ fn find_window_uses_global_content_region_after_window_pixmap_rebind() {
 }
 
 #[test]
+fn find_window_passes_over_a_window_whose_structure_region_misses_the_point() {
+    // Cythera's To Do plaque is a window behind the panel, which is a
+    // plainDBox window with no title bar. A click on the plaque, just above
+    // the panel's content, is in the plaque and not in the panel's
+    // structure region, so a title bar assumed there must not take it.
+    let pef = synthetic_pef_with_import(b"FindWindow");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let scratch = PPC_DATA_BASE + 0x1100;
+    let window_out = scratch + 16;
+    loaded.memory.add_region(scratch, vec![0; 32]);
+    let plaque = create_test_cwindow(&mut loaded, scratch, (120, 100, 160, 300), 2, true, u32::MAX);
+    let panel = create_test_cwindow(&mut loaded, scratch, (150, 100, 250, 300), 2, true, u32::MAX);
+    assert_eq!(loaded.window_list.first(), Some(panel));
+    let structure = loaded
+        .memory
+        .read_u32_be(panel + PPC_CWINDOW_STRUCTURE_RGN_OFFSET)
+        .unwrap();
+    let (top, _, _, _) = ppc_read_rgn_bbox(&mut loaded.memory, structure).unwrap();
+    assert!(top > 145, "the panel's structure region starts at {top}");
+
+    loaded.cpu.gpr[3] = (145 << 16) | 200;
+    loaded.cpu.gpr[4] = window_out;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::FindWindow);
+
+    assert_eq!(loaded.cpu.gpr[3], 3);
+    assert_eq!(loaded.memory.read_u32_be(window_out), Some(plaque));
+}
+
+#[test]
 fn find_window_uses_visible_front_to_back_window_geometry_not_the_current_port() {
     let pef = synthetic_pef_with_import(b"FindWindow");
     let mut loaded = load_pef_application(&pef).unwrap();

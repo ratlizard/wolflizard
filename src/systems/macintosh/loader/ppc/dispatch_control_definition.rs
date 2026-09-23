@@ -144,6 +144,13 @@ pub(super) fn ppc_queue_window_definition(
     if window == 0 || !window_definition::is_application_definition(proc_id) {
         return;
     }
+    // This fork's `dispatch_defproc` already sends wNew, wCalcRgns and wDraw
+    // to a PowerPC application definition after the import that needs them,
+    // so queueing them here too would call the definition twice for each
+    // change.
+    if super::dispatch_defproc::ppc_proc_id_names_app_wdef(proc_id) {
+        return;
+    }
     let messages = window_definition::messages(event);
     if messages
         .iter()

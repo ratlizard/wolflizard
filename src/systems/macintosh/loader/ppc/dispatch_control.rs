@@ -4662,6 +4662,8 @@ fn ppc_draw_control_with_pen_normal(
                 owner,
                 ppc_theme_rgb(palette.frame_dark),
                 None,
+                PPC_RGB_WHITE,
+                &[0xff; 8],
             ),
         }
     };

@@ -3484,6 +3484,19 @@ impl crate::quickdraw::routines::QuickDrawRoutineContext for PpcQuickDrawRoutine
         } else {
             0
         };
+        // Imaging With QuickDraw (1994), 4-73: EraseRect fills with the
+        // port's background pattern, which in a colour port is bkPixPat.
+        if pixpat != 0
+            && ppc_fill_rect_with_pix_pat(
+                self.memory,
+                self.gworlds,
+                port,
+                (rect.top, rect.left, rect.bottom, rect.right),
+                pixpat,
+            )
+        {
+            return;
+        }
         let mut pattern = self.toolbox_startup.quickdraw_back_pattern;
         if !is_color {
             let _ = self

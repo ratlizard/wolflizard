@@ -358,6 +358,7 @@ pub enum PpcImportDispatcherTarget {
     GetGlobalMouse,
     GetCurrentKeyModifiers,
     InitPalettes,
+    CheckUpdate,
     ActivatePalette,
     NSetPalette,
     GetPalette,
@@ -548,6 +549,7 @@ pub enum PpcImportDispatcherTarget {
     MapPt,
     MapRect,
     MapRgn,
+    ScalePt,
     InsetRect,
     FindWindow,
     PinRect,
@@ -4124,6 +4126,7 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "MapRect") => PpcImportDispatcherTarget::MapRect,
         ("InterfaceLib" | "CarbonLib", "MapRgn") => PpcImportDispatcherTarget::MapRgn,
         ("InterfaceLib", "MapPt") => PpcImportDispatcherTarget::MapPt,
+        ("InterfaceLib", "ScalePt") => PpcImportDispatcherTarget::ScalePt,
         ("InterfaceLib", "InsetRect") => PpcImportDispatcherTarget::InsetRect,
         ("InterfaceLib" | "AppearanceLib" | "CarbonLib", "FindWindow" | "findwindow") => {
             PpcImportDispatcherTarget::FindWindow
@@ -5361,6 +5364,7 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "GetOSEvent") => PpcImportDispatcherTarget::GetOSEvent,
         ("InterfaceLib" | "CarbonLib", "EventAvail") => PpcImportDispatcherTarget::EventAvail,
         ("InterfaceLib", "OSEventAvail") => PpcImportDispatcherTarget::OSEventAvail,
+        ("InterfaceLib", "CheckUpdate") => PpcImportDispatcherTarget::CheckUpdate,
         ("InterfaceLib", "PostEvent") => PpcImportDispatcherTarget::PostEvent,
         ("InterfaceLib", "PPostEvent") => PpcImportDispatcherTarget::PPostEvent,
         ("InterfaceLib", "Button") => PpcImportDispatcherTarget::Button,
@@ -6275,9 +6279,6 @@ pub(crate) fn dispatcher_target_for_import(
         ) => PpcImportDispatcherTarget::LegacyWindow(
             PpcLegacyWindowOperation::ChangeWindowPropertyAttributes,
         ),
-        ("InterfaceLib" | "AppearanceLib" | "CarbonLib", "CheckUpdate" | "checkupdate") => {
-            PpcImportDispatcherTarget::LegacyWindow(PpcLegacyWindowOperation::CheckUpdate)
-        }
         ("InterfaceLib" | "AppearanceLib" | "CarbonLib", "CreateNewWindow" | "createnewwindow") => {
             PpcImportDispatcherTarget::LegacyWindow(PpcLegacyWindowOperation::CreateNewWindow)
         }

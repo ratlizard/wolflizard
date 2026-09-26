@@ -358,7 +358,6 @@ pub enum PpcImportDispatcherTarget {
     GetGlobalMouse,
     GetCurrentKeyModifiers,
     InitPalettes,
-    CheckUpdate,
     ActivatePalette,
     NSetPalette,
     GetPalette,
@@ -5364,7 +5363,6 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "GetOSEvent") => PpcImportDispatcherTarget::GetOSEvent,
         ("InterfaceLib" | "CarbonLib", "EventAvail") => PpcImportDispatcherTarget::EventAvail,
         ("InterfaceLib", "OSEventAvail") => PpcImportDispatcherTarget::OSEventAvail,
-        ("InterfaceLib", "CheckUpdate") => PpcImportDispatcherTarget::CheckUpdate,
         ("InterfaceLib", "PostEvent") => PpcImportDispatcherTarget::PostEvent,
         ("InterfaceLib", "PPostEvent") => PpcImportDispatcherTarget::PPostEvent,
         ("InterfaceLib", "Button") => PpcImportDispatcherTarget::Button,
@@ -6279,6 +6277,9 @@ pub(crate) fn dispatcher_target_for_import(
         ) => PpcImportDispatcherTarget::LegacyWindow(
             PpcLegacyWindowOperation::ChangeWindowPropertyAttributes,
         ),
+        ("InterfaceLib" | "AppearanceLib" | "CarbonLib", "CheckUpdate" | "checkupdate") => {
+            PpcImportDispatcherTarget::LegacyWindow(PpcLegacyWindowOperation::CheckUpdate)
+        }
         ("InterfaceLib" | "AppearanceLib" | "CarbonLib", "CreateNewWindow" | "createnewwindow") => {
             PpcImportDispatcherTarget::LegacyWindow(PpcLegacyWindowOperation::CreateNewWindow)
         }

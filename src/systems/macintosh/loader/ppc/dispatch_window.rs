@@ -1692,6 +1692,9 @@ pub(super) fn ppc_window_structure_bounds(
     proc_id: i16,
     content: (i16, i16, i16, i16),
 ) -> (i16, i16, i16, i16) {
+    if proc_id == super::platinum::PPC_PLATINUM_MODAL_DIALOG_PROC {
+        return super::platinum::ppc_platinum_modal_structure_bounds(content);
+    }
     let has_title_bar = ppc_window_proc_has_title_bar(proc_id);
     // dBoxProc's double border reaches eight pixels outside the content
     // rectangle (Inside Macintosh Volume I, p. I-273); a narrower structure
@@ -1744,6 +1747,20 @@ const PPC_SYSTEM_WDEF_SHIM: [u8; 10] = [0x20, 0x5F, 0xDE, 0xFC, 0, 12, 0x42, 0x9
 /// host draws. Macintosh Toolbox Essentials (1992), p. 4-120.
 pub(super) fn ppc_window_proc_id(window_list: &SharedProcessWindowList, window: u32) -> i16 {
     ppc_classic_window_proc_id(window_list.window_proc_id(window).unwrap_or(0))
+}
+
+/// The window type whose structure a window has: the classic type it is
+/// drawn as, except an Appearance modal dialog, whose frame is Mac OS 8's.
+pub(super) fn ppc_window_structure_proc_id(
+    memory: &mut PpcSectionMem,
+    window_list: &SharedProcessWindowList,
+    window: u32,
+) -> i16 {
+    if super::platinum::ppc_window_is_platinum_modal(memory, window) {
+        super::platinum::PPC_PLATINUM_MODAL_DIALOG_PROC
+    } else {
+        ppc_window_proc_id(window_list, window)
+    }
 }
 
 /// The classic window type standing for one of the Appearance Manager's
@@ -1882,7 +1899,7 @@ pub(super) fn ppc_window_structure_for_content(
             content.3.saturating_add(structure.3.saturating_sub(current.3)),
         );
     }
-    ppc_window_structure_bounds(ppc_window_proc_id(window_list, window), content)
+    ppc_window_structure_bounds(ppc_window_structure_proc_id(memory, window_list, window), content)
 }
 
 pub(super) struct PpcNewCWindowParameters {
@@ -2402,6 +2419,7 @@ pub(super) fn ppc_new_cwindow_with_storage(
         private_gdevice: false,
     });
     window_list.set_window_proc_id(port, proc_id);
+    super::platinum::ppc_note_window_definition_id(port, proc_id);
     if def_proc != 0 {
         window_list.set_window_owned_def_proc(port, def_proc);
     }
@@ -2695,6 +2713,8 @@ fn ppc_draw_existing_window_frame_in_open_port(
             height,
             go_away,
         );
+    } else if proc_id == 1 && super::platinum::ppc_window_is_platinum_modal(memory, window) {
+        super::platinum::ppc_draw_platinum_dialog_frame(memory, gworlds, window, height, width);
     } else if proc_id == 1 {
         ppc_draw_dialog_box_frame(memory, gworlds, window, height, width);
     } else if matches!(proc_id, 2 | 3) {
@@ -7826,6 +7846,7 @@ pub(super) fn ppc_close_window(
                 || gworld.port != window
         });
         window_list.forget_window_proc_id(window);
+        super::platinum::ppc_forget_window_definition_id(window);
         if let Some(shim) = window_list.take_window_owned_def_proc(window) {
             let field = window.wrapping_add(PPC_CWINDOW_DEF_PROC_OFFSET);
             if memory.read_u32_be(field) == Some(shim) {
@@ -8012,6 +8033,7 @@ pub(super) fn ppc_dispose_window(
         allocator.memory_manager.release_native_scratch(private_storage);
     }
     window_list.forget_window_proc_id(window);
+    super::platinum::ppc_forget_window_definition_id(window);
     window_list.with_mut(|windows| windows.retain(|candidate| *candidate != window));
     if *current_gworld == window {
         *current_gworld =

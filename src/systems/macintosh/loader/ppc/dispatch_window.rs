@@ -1444,6 +1444,13 @@ pub(super) fn dispatch_window_import(
                 menu_bar_height,
                 fullscreen_context_active,
             );
+            // A command chosen from the host's menu bar arrives as a click the
+            // application must take for one in its menu bar, whatever
+            // MBarHeight says: an application that hides its bar (Cythera
+            // does, with MBarHeight 0) would otherwise find a window under
+            // the click and never call MenuSelect. The 68K FindWindow does
+            // the same.
+            let native_menu_click = toolbox_startup.pending_native_menu_selection.is_some();
             // An application window definition asked with wHit returns to
             // this import, which runs again with the same arguments.
             let call = (cpu.gpr[3], cpu.gpr[4], cpu.gpr[1], cpu.lr);
@@ -1475,7 +1482,7 @@ pub(super) fn dispatch_window_import(
             }
             let (part, window) = if let Some(found) = answered {
                 found
-            } else if in_menu_bar {
+            } else if in_menu_bar || native_menu_click {
                 (1, 0)
             } else if in_screen {
                 match ppc_find_window_step(

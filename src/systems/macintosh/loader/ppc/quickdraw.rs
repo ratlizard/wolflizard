@@ -429,6 +429,117 @@ pub(crate) fn ppc_line_to_with_mode(
     wrote
 }
 
+/// A line drawn with the port's pen pattern. A solid pattern is
+/// `ppc_line_to_with_mode`'s; any other combines each pattern bit with the
+/// destination by the pen mode, as FrameRect does (Imaging With QuickDraw
+/// (1994), pp. 3-6--3-8), and the pattern is aligned to the port's origin.
+/// Each pixel is written once however the pen's squares overlap, so a
+/// patXor line drawn twice leaves nothing behind. Cythera draws the outline
+/// of a drawer being dragged with FrameRect and LineTo in the grey pattern
+/// and patXor, and draws it again to take it away.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ppc_line_to_with_pen(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    current_gworld: u32,
+    from: (i16, i16),
+    to: (i16, i16),
+    color: PpcRgbColor,
+    explicit_index: Option<u8>,
+    back_color: PpcRgbColor,
+    pen_mode: u16,
+    pattern: &[u8; 8],
+) -> bool {
+    if *pattern == [0xFF; 8] {
+        return ppc_line_to_with_mode(
+            memory,
+            gworlds,
+            current_gworld,
+            from,
+            to,
+            color,
+            explicit_index,
+            back_color,
+            pen_mode,
+        );
+    }
+    let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
+        return false;
+    };
+    if memory
+        .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_VIS_OFFSET))
+        .is_some_and(|visibility| (visibility as i16) < 0)
+    {
+        return false;
+    }
+    let front_buffer = surface.front_buffer;
+    if !matches!(front_buffer.depth, 1 | 2 | 4 | 8 | 16) {
+        return false;
+    }
+    let Some(color_pixel) =
+        ppc_quickdraw_surface_fore_pixel(memory, surface, color, explicit_index)
+    else {
+        return false;
+    };
+    let back_pixel =
+        ppc_quickdraw_surface_fore_pixel(memory, surface, back_color, None).unwrap_or(0);
+    let clip_storage = memory
+        .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_CLIP_RGN_OFFSET))
+        .and_then(|clip_rgn| ppc_region_storage(memory, clip_rgn));
+    let vis_storage = memory
+        .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_VIS_RGN_OFFSET))
+        .and_then(|vis_rgn| ppc_region_storage(memory, vis_rgn));
+    let (x0, y0) = surface.local_point((i32::from(from.0), i32::from(from.1)));
+    let (x1, y1) = surface.local_point((i32::from(to.0), i32::from(to.1)));
+    let pen_height = i32::from(
+        memory
+            .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_SIZE_OFFSET))
+            .unwrap_or(1),
+    );
+    let pen_width = i32::from(
+        memory
+            .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_SIZE_OFFSET + 2))
+            .unwrap_or(1),
+    );
+    let mut points = std::collections::BTreeSet::new();
+    ppc_visit_line_centers((x0, y0), (x1, y1), |x: i32, y: i32| {
+        for py in y..y.saturating_add(pen_height) {
+            for px in x..x.saturating_add(pen_width) {
+                points.insert((px, py));
+            }
+        }
+    });
+    let mut wrote = false;
+    for point in points {
+        if !ppc_local_point_in_port_regions(
+            surface,
+            point,
+            vis_storage.as_deref(),
+            clip_storage.as_deref(),
+        ) {
+            continue;
+        }
+        let port_x = point.0 + i32::from(surface.left);
+        let port_y = point.1 + i32::from(surface.top);
+        let mut bit = pattern[(port_y & 7) as usize] & (0x80 >> (port_x & 7)) != 0;
+        if pen_mode & 0x04 != 0 {
+            bit = !bit;
+        }
+        let pixel = match pen_mode & 0x03 {
+            1 => bit.then_some(color_pixel),
+            2 if bit => ppc_quickdraw_read_pixel(memory, front_buffer, point)
+                .map(|destination| !destination & ppc_pen_pixel_value_mask(front_buffer.depth)),
+            2 => None,
+            3 => bit.then_some(back_pixel),
+            _ => Some(if bit { color_pixel } else { back_pixel }),
+        };
+        if let Some(pixel) = pixel {
+            wrote |= ppc_quickdraw_write_raw_pixel(memory, front_buffer, point, pixel);
+        }
+    }
+    wrote
+}
+
 fn ppc_pen_pixel_value_mask(depth: u32) -> u16 {
     match depth {
         1 | 2 | 4 | 8 => (1u16 << depth) - 1,

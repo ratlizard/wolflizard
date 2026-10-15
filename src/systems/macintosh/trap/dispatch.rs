@@ -1793,6 +1793,17 @@ pub struct TrapDispatcher {
     pub(crate) frame_redraw_stub_free: Vec<u32>,
     pub(crate) frame_redraw_trampoline_free: Vec<u32>,
     pub(crate) frame_redraw_clip_free: Vec<u32>,
+    /// The return addresses of the `_CalcVis` a WDEF chain's last trampoline
+    /// calls after a wCalcRgns. The CalcVis handler recomputes every window's
+    /// visRgn when it is called from one of them, because an application WDEF
+    /// has just replaced a structure region the windows behind are clipped
+    /// by (Inside Macintosh Volume I, I-297).
+    pub(crate) window_def_calcvis_sites: HashSet<u32>,
+    /// Windows with an application WDEF revealed by ShowWindow or ShowHide
+    /// whose content is erased only once that WDEF's wCalcRgns has given
+    /// them their shape (PaintOne erases the content region, not the port
+    /// rectangle; Inside Macintosh Volume I, I-296).
+    pub(crate) window_def_pending_erase: HashSet<u32>,
     /// Address of the lazily-allocated trampoline template used by the
     /// Control Manager to call a guest CDEF procedure.
     pub(crate) control_def_trampoline: u32,
@@ -4409,6 +4420,8 @@ impl TrapDispatcher {
             frame_redraw_stub_free: Vec::new(),
             frame_redraw_trampoline_free: Vec::new(),
             frame_redraw_clip_free: Vec::new(),
+            window_def_calcvis_sites: HashSet::new(),
+            window_def_pending_erase: HashSet::new(),
             control_def_trampoline: 0,
             control_def_trampoline_chain: Vec::new(),
             control_callback_stack: Vec::new(),

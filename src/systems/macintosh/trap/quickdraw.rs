@@ -15709,12 +15709,17 @@ impl super::TrapDispatcher {
             //
             // Systemless writes the lasso mask: paint floods 0 bits inward
             // from every edge of the words*16 x height image, and dst gets 1's
-            // where it never reached. CalcCMask builds on this call.
+            // where it never reached. CalcCMask builds on this call. Cythera's
+            // 68K slice builds the shape of every picture-framed window from
+            // it: TPixsWDEF's wCalcRgns runs CalcMask over the frame picture
+            // and BitMapToRegion over the result, and with a blank mask a
+            // crate's or a dresser's frame was drawn into the content.
             //
             // Contract-test coverage in this file (mod tests):
             //   src/trap/quickdraw.rs::tests::calcmask_consumes_16_byte_argument_frame
             //   src/trap/quickdraw.rs::tests::calcmask_five_call_composition_pops_eighty_bytes_total
             //   src/trap/quickdraw.rs::tests::calcmask_marks_pixels_enclosed_from_the_edges
+            //   src/trap/quickdraw.rs::tests::calcmask_masks_what_paint_cannot_reach_from_the_edges
             (true, 0x038) => {
                 let sp = cpu.read_reg(Register::A7);
                 let words = bus.read_word(sp) as i16;

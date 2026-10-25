@@ -3853,6 +3853,9 @@ fn pb_h_rename_sync_moves_both_forks_and_preserves_open_paths() {
         // The put list shows existing documents dimmed so the user can see
         // what a name would replace; only folders can be chosen (Mac OS 8.1
         // reference capture sheepshaver-ppc/overview-12-save.png).
+        // The fork smooths PowerPC text from 12 points, as Mac OS 8.5 does.
+        // This test counts the inks of each row, so it draws sharp.
+        crate::quickdraw::fonts::set_text_smoothing(None);
         let pef = synthetic_pef_with_import(b"StandardPutFile");
         let mut loaded = load_pef_application(&pef).unwrap();
         loaded.set_ui_theme(UiThemeId::ClassicSystem7);

@@ -9822,6 +9822,10 @@ fn dialog_select_update_sends_draw_to_every_custom_definition_control() {
 /// writes the formatted renderer and depth with SetControlData('text').
 #[test]
 fn control_hierarchy_dialog_static_text_items_are_text_controls() {
+    // The fork smooths PowerPC text from 12 points, as Mac OS 8.5 does.
+    // This test reads every pixel of the redrawn item as ink or paper, so it
+    // draws sharp.
+    crate::quickdraw::fonts::set_text_smoothing(None);
     for hierarchy in [true, false] {
         let mut loaded = load_pef_application_with_config(
             &synthetic_pef_with_import(b"GetNewDialog"),

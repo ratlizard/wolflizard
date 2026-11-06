@@ -53,7 +53,13 @@ pub(super) struct PpcDefinitionFrame {
     lent_clip: Option<(u32, u32, u32)>,
     /// Windows whose wDraw repaints a frame another window uncovered.
     clip_above: Vec<u32>,
+    /// FindControl's theControl, cleared when the CDEF's testCntl finds no
+    /// part (0 for none, or for TestControl).
+    test_out: u32,
 }
+
+/// testCntl (Macintosh Toolbox Essentials (1992), pp. 5-110 and 5-112).
+const CDEF_TEST_CNTL: u16 = 1;
 
 impl PpcDefinitionFrame {
     fn return_lent_bounds(&mut self, memory: &mut PpcSectionMem, free_clips: &mut Vec<u32>) {
@@ -144,13 +150,9 @@ pub(super) fn ppc_queue_window_definition(
     if window == 0 || !window_definition::is_application_definition(proc_id) {
         return;
     }
-    // This fork's `dispatch_defproc` already sends wNew, wCalcRgns and wDraw
-    // to a PowerPC application definition after the import that needs them,
-    // so queueing them here too would call the definition twice for each
-    // change.
-    if super::dispatch_defproc::ppc_proc_id_names_app_wdef(proc_id) {
-        return;
-    }
+    // A window whose definition this fork's `dispatch_defproc` calls has
+    // these messages dropped again before they are sent
+    // (`ppc_definition_continuation`), which has the resources to tell.
     let messages = window_definition::messages(event);
     if messages
         .iter()
@@ -264,13 +266,6 @@ pub(super) fn ppc_control_definition_resource(
     if matches!(kind, 0 | 1 | 2 | 16) || (1008..=1023).contains(&record.proc_id) {
         return None;
     }
-    // A control whose definition the fork calls itself (dispatch_defproc:
-    // an application CDEF, resource ID 128 and up) is left to that path,
-    // which Cythera's controls are drawn and tracked through; this path
-    // takes the rest.
-    if super::dispatch_defproc::ppc_control_has_app_cdef(record.handle) {
-        return None;
-    }
     let handle = memory.read_u32_be(record.pointer + 24).unwrap_or(0);
     resources
         .iter()
@@ -318,9 +313,11 @@ pub(super) fn ppc_definition_continuation(
     let resumed = ppc_definition_resume_pending(startup, cpu);
     let mut frame = if resumed && completion.is_none() {
         let mut frame = startup.definition_stack.pop().unwrap();
-        // A window definition returns its wHit answer in r3.
-        if let Some((PpcDefinitionTarget::Window(window), message)) = frame.in_flight.take() {
-            if message == window_definition::WHIT as u16 {
+        match frame.in_flight.take() {
+            // A window definition returns its wHit answer in r3.
+            Some((PpcDefinitionTarget::Window(window), message))
+                if message == window_definition::WHIT as u16 =>
+            {
                 if let Some(hit) = startup
                     .window_hits
                     .last_mut()
@@ -329,10 +326,43 @@ pub(super) fn ppc_definition_continuation(
                     hit.answer = Some(cpu.gpr[3]);
                 }
             }
+            // A control definition's testCntl answer, in r3, is the result of
+            // the FindControl or TestControl that asked for it.
+            Some((PpcDefinitionTarget::Control(_), CDEF_TEST_CNTL)) => {
+                let part = cpu.gpr[3] as u16 as i16;
+                if part == 0 && frame.test_out != 0 {
+                    let _ = memory.write_u32_be(frame.test_out, 0);
+                }
+                frame.completion = Some(PpcImportAction::Return(u32::from(part as u16)));
+            }
+            _ => {}
         }
         frame
     } else if let Some(completion) = completion {
-        if startup.window_definition_messages.is_empty()
+        // This fork's `dispatch_defproc` calls the WDEFs it can resolve (a
+        // 68K JMP stub to a routine descriptor, Cythera's), after this
+        // import; upstream's messages to those windows are dropped, and its
+        // calls to any other WDEF are dropped there, so this continuation
+        // sends those windows' messages instead of waiting behind them.
+        let rtoc = cpu.gpr[2];
+        startup.window_definition_messages.retain(|&(window, _, _)| {
+            !super::dispatch_defproc::ppc_engine_calls_window_definition(
+                memory,
+                window_list,
+                resources,
+                window,
+                rtoc,
+            )
+        });
+        super::dispatch_defproc::ppc_drop_wdef_calls_without_target(
+            memory,
+            window_list,
+            resources,
+            rtoc,
+        );
+        let testing = startup.control_definition_test.is_some();
+        if !testing
+            && startup.window_definition_messages.is_empty()
             && !lists.has_definition_messages()
             && !controls.iter().any(|control| {
                 control.native_definition_pending_init
@@ -341,6 +371,15 @@ pub(super) fn ppc_definition_continuation(
         {
             return Some(completion);
         }
+        // A window's frame is drawn before the controls in it: an
+        // application WDEF this fork calls after the import
+        // (dispatch_defproc) goes first, and these calls follow at a later
+        // import.
+        if !testing && super::dispatch_defproc::ppc_has_pending_wdef_calls() {
+            return Some(completion);
+        }
+        let test = startup.control_definition_test.take();
+        let test_handle = test.map_or(0, |(handle, _, _)| handle);
         let clip_above = std::mem::take(&mut startup.clip_above_frames);
         let mut handles = manager.native_handle_records().to_vec();
         // A window's frame comes before the controls drawn in it.
@@ -360,7 +399,10 @@ pub(super) fn ppc_definition_continuation(
             let index = ppc_control_definition_resource(memory, resources, resource_file, control);
             let initializing = control.native_definition_pending_init;
             control.native_definition_pending_init = false;
-            if initializing || !control.native_definition_draws.borrow().is_empty() {
+            if initializing
+                || !control.native_definition_draws.borrow().is_empty()
+                || control.handle == test_handle
+            {
                 if let Some(index) = index {
                     let handle = ppc_materialize_vfs_resource_handle(
                         manager,
@@ -401,6 +443,12 @@ pub(super) fn ppc_definition_continuation(
                 )
             },
         ));
+        // The hit test goes last, so that its answer ends the import.
+        let mut test_out = 0;
+        if let Some((handle, point, out)) = test {
+            pending.push_back((PpcDefinitionTarget::Control(handle), CDEF_TEST_CNTL, point));
+            test_out = out;
+        }
         if pending.is_empty() {
             return Some(completion);
         }
@@ -421,6 +469,7 @@ pub(super) fn ppc_definition_continuation(
             in_flight: None,
             lent_clip: None,
             clip_above,
+            test_out,
         }
     } else {
         let closes_window = matches!(
@@ -495,6 +544,7 @@ pub(super) fn ppc_definition_continuation(
             in_flight: None,
             lent_clip: None,
             clip_above: Vec::new(),
+            test_out: 0,
         }
     };
 
@@ -627,9 +677,20 @@ pub(super) fn ppc_definition_continuation(
         if definition_handle == 0 {
             continue;
         }
-        let entry = memory.read_u32_be(definition_handle).unwrap_or(0);
+        let mut entry = memory.read_u32_be(definition_handle).unwrap_or(0);
         if entry == 0 {
             continue;
+        }
+        // A PowerPC application's definition resource is commonly a 68K JMP
+        // to a routine descriptor for its native definition, patched in at
+        // run time (Cythera's TCDEFRegister does this for CDEF 128). Mixed
+        // Mode switches at the descriptor, so the call goes to the descriptor
+        // directly.
+        if memory.read_u16_be(entry) == Some(0x4ef9) {
+            let jump = memory.read_u32_be(entry.wrapping_add(2)).unwrap_or(0);
+            if jump != 0 && memory.read_u16_be(jump) == Some(PPC_MIXED_MODE_TRAP) {
+                entry = jump;
+            }
         }
         let Some(target) = resolve_guest_procedure(
             memory,

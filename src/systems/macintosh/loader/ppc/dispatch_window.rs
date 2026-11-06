@@ -4626,6 +4626,28 @@ pub(super) fn ppc_find_window_step(
                 continue;
             }
         }
+        // A window whose application WDEF this fork's engine calls
+        // (`dispatch_defproc`) is answered from its structure region here,
+        // and FindWindow then has that engine send wHit
+        // (`ppc_note_app_wdef_hit`), so the definition is not called twice.
+        if super::dispatch_defproc::ppc_app_wdef_window_proc_id(window).is_some() {
+            if let Some(part) = ppc_standard_window_part(
+                memory,
+                window_list,
+                gworlds,
+                front_window,
+                window,
+                v,
+                h,
+                menu_bar_height,
+            ) {
+                return PpcFindWindowStep::Found(part, window);
+            }
+            if structure.is_some() {
+                return PpcFindWindowStep::Found(3, window);
+            }
+            continue;
+        }
         if ppc_application_window_regions(memory, window_list, window).is_some() {
             let structure = memory
                 .read_u32_be(window.wrapping_add(PPC_CWINDOW_STRUCTURE_RGN_OFFSET))
@@ -9065,6 +9087,9 @@ pub(super) fn ppc_dispatch_track_go_away(
         && input.mouse_button
         && ppc_window_is_visible(memory, window)
         && ppc_application_window_regions(memory, window_list, window).is_some()
+        // `dispatch_defproc` tests and highlights the close box of a window
+        // whose definition it calls (`ppc_note_app_wdef_go_away`).
+        && super::dispatch_defproc::ppc_app_wdef_window_proc_id(window).is_none()
     {
         // The caller's FindWindow reported this close box through wHit. The
         // definition highlights it (wDraw with wInGoAway, Macintosh Toolbox

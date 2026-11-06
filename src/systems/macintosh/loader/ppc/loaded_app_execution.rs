@@ -1654,7 +1654,7 @@ impl PpcLoadedApp {
                         | PpcImportDispatcherTarget::GetKeys
                 );
                 let action = if let Some(resumed) =
-                    dispatch_defproc::ppc_resume_def_proc_calls(cpu, memory)
+                    dispatch_defproc::ppc_resume_def_proc_calls(cpu, memory, window_list)
                 {
                     Some(resumed)
                 } else if !is_glm_rave_or_getkeys {
@@ -2648,6 +2648,7 @@ impl PpcLoadedApp {
                     dispatch_defproc::ppc_begin_pending_def_procs(
                         cpu,
                         memory,
+                        window_list,
                         &resource_manager.vfs_resources,
                         action,
                         port_before_def_procs,

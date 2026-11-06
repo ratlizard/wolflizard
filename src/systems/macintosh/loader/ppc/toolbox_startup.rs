@@ -54,6 +54,10 @@ pub struct PpcToolboxStartupState {
     /// Windows whose queued wDraw repaints a frame another window uncovered,
     /// drawn through ClipAbove.
     pub(super) clip_above_frames: Vec<u32>,
+    /// A testCntl FindControl or TestControl leaves for an application CDEF:
+    /// the control, the point as the CDEF receives it, and FindControl's
+    /// theControl to clear on no part (0 for none).
+    pub(super) control_definition_test: Option<(u32, u32, u32)>,
     pub(super) kchr_cache_ptr: u32,
     /// SetFrontProcess brought the virtual Finder forward: the application
     /// was sent a suspend event and waits for the matching resume.
@@ -218,6 +222,7 @@ impl Default for PpcToolboxStartupState {
             definition_clips_free: Vec::new(),
             window_definition_messages: VecDeque::new(),
             clip_above_frames: Vec::new(),
+            control_definition_test: None,
             kchr_cache_ptr: 0,
             suspended_for_finder: false,
             pending_launch: None,

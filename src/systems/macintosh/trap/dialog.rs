@@ -16160,6 +16160,7 @@ impl super::TrapDispatcher {
             (true, 0x1CD) => {
                 let sp = cpu.read_reg(Register::A7);
                 let te_handle = bus.read_long(sp);
+                crate::systems::macintosh::text_focus::deactivated(te_handle);
                 if te_handle != 0 {
                     let te_ptr = bus.read_long(te_handle);
                     if te_ptr != 0 {
@@ -16731,6 +16732,7 @@ impl super::TrapDispatcher {
                 if trace_textedit_enabled() {
                     eprintln!("[TE] TEActivate hTE=${:08X}", te_handle);
                 }
+                crate::systems::macintosh::text_focus::activated(te_handle);
                 let te_ptr = Self::te_record_ptr(bus, te_handle);
                 if te_ptr != 0 {
                     bus.write_word(te_ptr + Self::TE_ACTIVE_OFFSET, 1);
@@ -16757,6 +16759,7 @@ impl super::TrapDispatcher {
                 if trace_textedit_enabled() {
                     eprintln!("[TE] TEDeactivate hTE=${:08X}", te_handle);
                 }
+                crate::systems::macintosh::text_focus::deactivated(te_handle);
                 let te_ptr = Self::te_record_ptr(bus, te_handle);
                 if te_ptr != 0 {
                     bus.write_word(te_ptr + Self::TE_ACTIVE_OFFSET, 0);

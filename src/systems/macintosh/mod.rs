@@ -53,6 +53,7 @@ pub(crate) mod scrap_manager;
 pub mod scripted_traces;
 pub mod sound;
 pub(crate) mod text_edit;
+pub mod text_focus;
 pub(crate) mod text_utils;
 pub(crate) mod thread_manager;
 pub(crate) mod time_manager;

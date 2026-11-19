@@ -310,12 +310,18 @@ pub(super) fn dispatch_textedit_import(
                 cpu.gpr[3],
             );
             scrap.text_edit.remove(&cpu.gpr[3]);
+            crate::systems::macintosh::text_focus::deactivated(cpu.gpr[3]);
             Some(PpcImportAction::ReturnPreserve)
         }
         PpcImportDispatcherTarget::TEActivate { active } => {
             // Inside Macintosh: Text (1993), pp. 2-49–2-50: TEActivate shows
             // the selection or the caret at once, restarting its blink;
             // TEDeactivate removes them. Both redraw the record, as on 68K.
+            if active {
+                crate::systems::macintosh::text_focus::activated(cpu.gpr[3]);
+            } else {
+                crate::systems::macintosh::text_focus::deactivated(cpu.gpr[3]);
+            }
             if let Some(te_ptr) = ppc_te_record_ptr(memory, cpu.gpr[3]) {
                 let _ =
                     memory.write_u16_be(te_ptr + PPC_TE_ACTIVE_OFFSET, if active { 1 } else { 0 });

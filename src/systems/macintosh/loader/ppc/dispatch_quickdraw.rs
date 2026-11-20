@@ -964,6 +964,7 @@ pub(super) fn dispatch_quickdraw_import(
                     .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_MODE_OFFSET))
                     .unwrap_or(PPC_QD_PEN_MODE_PAT_COPY as u16);
                 let pen_pattern = ppc_port_pen_pattern(memory, current_gworld);
+                let op_color = ppc_current_op_color(memory, current_gworld, quickdraw_op_colors);
                 let _ = ppc_line_to_with_pen(
                     memory,
                     gworlds,
@@ -975,6 +976,7 @@ pub(super) fn dispatch_quickdraw_import(
                     *quickdraw_back_color,
                     pen_mode,
                     &pen_pattern,
+                    Some(op_color),
                 );
             }
             *quickdraw_pen_h = new_h;

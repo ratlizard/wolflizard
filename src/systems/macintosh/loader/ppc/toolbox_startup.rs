@@ -92,6 +92,8 @@ pub struct PpcToolboxStartupState {
     /// value seen at that moment. The next dialog reopens there unless the
     /// application has since changed CurDirStore itself.
     pub(super) standard_file_last_folder: Option<(u32, u32)>,
+    /// A NavGetFile or NavPutFile window, drawn and tracked by `navigation`.
+    pub(super) navigation_dialog: Option<super::navigation::PpcNavigationDialogState>,
     pub text_edit_initialized: bool,
     pub(crate) printing_error: i16,
     /// SetWindowContentColor colours, keyed by window.
@@ -247,6 +249,7 @@ impl Default for PpcToolboxStartupState {
             standard_file_get_tracking: None,
             standard_file_put_tracking: None,
             standard_file_last_folder: None,
+            navigation_dialog: None,
             text_edit_initialized: false,
             printing_error: 0,
             window_content_colors: std::collections::BTreeMap::new(),
@@ -414,6 +417,7 @@ impl PpcToolboxStartupState {
                     .map(|tracking| tracking.bounds),
             )
             .chain(self.open_menu_pane_rects())
+            .chain(self.navigation_dialog.iter().map(|dialog| dialog.bounds))
             .collect()
     }
 

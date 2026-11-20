@@ -437,6 +437,12 @@ pub(crate) fn ppc_line_to_with_mode(
 /// patXor line drawn twice leaves nothing behind. Cythera draws the outline
 /// of a drawer being dragged with FrameRect and LineTo in the grey pattern
 /// and patXor, and draws it again to take it away.
+///
+/// In blend mode (32) each pen pixel mixes the foreground with what is there,
+/// weighted by `op_color` (Imaging With QuickDraw (1994), p. 4-38: "dest =
+/// source*weight/65,536 + destination*(1-weight/65,536)"). Cythera's `Bevel`
+/// and `DeBevel` draw the character window's slot outlines that way, half
+/// and half, and 8.5 shows them as darkened and lightened parchment.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ppc_line_to_with_pen(
     memory: &mut PpcSectionMem,
@@ -449,8 +455,10 @@ pub(crate) fn ppc_line_to_with_pen(
     back_color: PpcRgbColor,
     pen_mode: u16,
     pattern: &[u8; 8],
+    op_color: Option<PpcRgbColor>,
 ) -> bool {
-    if *pattern == [0xFF; 8] {
+    let blend = pen_mode as i16 == PPC_QD_PEN_MODE_BLEND;
+    if *pattern == [0xFF; 8] && !blend {
         return ppc_line_to_with_mode(
             memory,
             gworlds,
@@ -509,6 +517,12 @@ pub(crate) fn ppc_line_to_with_pen(
             }
         }
     });
+    let blend_clut = match op_color {
+        Some(weight) if blend && front_buffer.depth == 8 => {
+            Some((ppc_quickdraw_surface_clut(memory, surface, 8), weight))
+        }
+        _ => None,
+    };
     let mut wrote = false;
     for point in points {
         if !ppc_local_point_in_port_regions(
@@ -522,6 +536,28 @@ pub(crate) fn ppc_line_to_with_pen(
         let port_x = point.0 + i32::from(surface.left);
         let port_y = point.1 + i32::from(surface.top);
         let mut bit = pattern[(port_y & 7) as usize] & (0x80 >> (port_x & 7)) != 0;
+        if let Some((clut, weight)) = &blend_clut {
+            if !bit {
+                continue;
+            }
+            let Some(dst) = ppc_quickdraw_read_pixel(memory, front_buffer, point) else {
+                continue;
+            };
+            let back = clut[usize::from(dst) & 0xff];
+            let mix = |fore: u16, back: u16, weight: u16| -> u16 {
+                ((u32::from(fore) * u32::from(weight)
+                    + u32::from(back) * (65_535 - u32::from(weight)))
+                    / 65_535) as u16
+            };
+            let mixed = PpcRgbColor {
+                red: mix(color.red, back[0], weight.red),
+                green: mix(color.green, back[1], weight.green),
+                blue: mix(color.blue, back[2], weight.blue),
+            };
+            let value = u16::from(ppc_rgb_color_to_index_in_clut(mixed, clut, 256));
+            wrote |= ppc_quickdraw_write_raw_pixel(memory, front_buffer, point, value);
+            continue;
+        }
         if pen_mode & 0x04 != 0 {
             bit = !bit;
         }

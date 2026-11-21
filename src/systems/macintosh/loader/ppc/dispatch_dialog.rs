@@ -3148,30 +3148,53 @@ fn ppc_live_menu_bar_height(memory: &mut PpcSectionMem) -> i32 {
     i32::from(memory.read_u16_be(PPC_MBAR_HEIGHT_ADDR).unwrap_or(20) as i16).max(0)
 }
 
+/// What an automatic dialog position is worked out against. Parent-relative
+/// positions ($A80A/$B00A/$B80A) use the front window, as the 68K Dialog
+/// Manager does; with no window they fall back to the main screen (Macintosh
+/// Toolbox Essentials, Dialog Manager). Taken before the dialog is created,
+/// while the front window is still its parent.
+fn ppc_dialog_auto_position(
+    memory: &mut PpcSectionMem,
+    position: u16,
+    gworlds: &[PpcGWorldRecord],
+    window_list: &SharedProcessWindowList,
+) -> super::dispatch_defproc::PendingAutoPosition {
+    let screen = gworlds.iter().find(|record| record.port == PPC_MAIN_GWORLD);
+    let parent = ppc_front_visible_window(memory, gworlds, window_list)
+        .and_then(|window| ppc_window_global_content_bounds(memory, gworlds, window));
+    super::dispatch_defproc::PendingAutoPosition {
+        position,
+        parent,
+        screen_width: screen.map_or(ppc_main_screen_width(), |record| record.width) as i32,
+        screen_height: screen.map_or(ppc_main_screen_height(), |record| record.height) as i32,
+        menu_bar_height: ppc_live_menu_bar_height(memory),
+    }
+}
+
+/// The dialog's place by a dBox frame. A window with an application WDEF is
+/// placed again by the structure region the WDEF computes
+/// (`ppc_note_dialog_auto_position`).
 fn ppc_position_dialog_bounds(
     memory: &mut PpcSectionMem,
     bounds: (i16, i16, i16, i16),
     position: u16,
     gworlds: &[PpcGWorldRecord],
     window_list: &SharedProcessWindowList,
-) -> (i16, i16, i16, i16) {
-    let screen = gworlds.iter().find(|record| record.port == PPC_MAIN_GWORLD);
-    let screen_width = screen.map_or(ppc_main_screen_width(), |record| record.width) as i32;
-    let screen_height = screen.map_or(ppc_main_screen_height(), |record| record.height) as i32;
-    // Parent-relative positions ($A80A/$B00A/$B80A) use the front window,
-    // as the 68K Dialog Manager does; with no window they fall back to the
-    // main screen (Macintosh Toolbox Essentials, Dialog Manager).
-    let parent = ppc_front_visible_window(memory, gworlds, window_list)
-        .and_then(|window| ppc_window_global_content_bounds(memory, gworlds, window));
-    crate::dialog_manager::evaluate_dialog_position_bounds(
+) -> (
+    (i16, i16, i16, i16),
+    super::dispatch_defproc::PendingAutoPosition,
+) {
+    let placement = ppc_dialog_auto_position(memory, position, gworlds, window_list);
+    let placed = crate::dialog_manager::evaluate_dialog_position_bounds(
         bounds,
         position,
         Some(crate::dialog_manager::dialog_dbox_frame_rect(bounds)),
-        parent,
-        screen_width,
-        screen_height,
-        ppc_live_menu_bar_height(memory),
-    )
+        placement.parent,
+        placement.screen_width,
+        placement.screen_height,
+        placement.menu_bar_height,
+    );
+    (placed, placement)
 }
 
 type PpcAlertTemplate = ((i16, i16, i16, i16), Vec<u8>, u16, u16, u16, u32);
@@ -3430,7 +3453,8 @@ fn ppc_new_alert_dialog(
         *last_mem_error = PPC_MEM_FULL_ERR;
         return 0;
     }
-    let bounds = ppc_position_dialog_bounds(memory, bounds, position, gworlds, window_list);
+    let (bounds, placement) =
+        ppc_position_dialog_bounds(memory, bounds, position, gworlds, window_list);
     let scratch = ppc_process_heap_alloc(process_memory_manager, memory, heap_cursor, 9, true);
     let Some(items_slot) = ppc_parameter_area_slot_addr(cpu.gpr[1], PPC_NATIVE_PARAMETER_GPR_COUNT)
     else {
@@ -3470,6 +3494,9 @@ fn ppc_new_alert_dialog(
         window_list,
     );
     let _ = memory.write_u32_be(items_slot, saved_items_slot);
+    if dialog != 0 {
+        super::dispatch_defproc::ppc_note_dialog_auto_position(dialog, placement);
+    }
     let dialog = if dialog != 0
         && !ppc_initialize_dialog_items(
             process_memory_manager,
@@ -3588,7 +3615,13 @@ fn ppc_get_new_dialog(
         *last_mem_error = PPC_MEM_FULL_ERR;
         return 0;
     }
-    let bounds = ppc_position_dialog_bounds(memory, template.bounds, template.position, gworlds, window_list);
+    let (bounds, placement) = ppc_position_dialog_bounds(
+        memory,
+        template.bounds,
+        template.position,
+        gworlds,
+        window_list,
+    );
     let scratch_size = 8u32.saturating_add(1 + template.title.len().min(255) as u32);
     let scratch = ppc_process_heap_alloc(
         process_memory_manager,
@@ -3635,6 +3668,9 @@ fn ppc_get_new_dialog(
         window_list,
     );
     let _ = memory.write_u32_be(items_slot, saved_items_slot);
+    if dialog != 0 {
+        super::dispatch_defproc::ppc_note_dialog_auto_position(dialog, placement);
+    }
     // Item styles require a matching dialog color table. The style table
     // follows the DITL ID, whereas the color table follows the DLOG ID.
     let has_color_table = ppc_vfs_resource_index(

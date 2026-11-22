@@ -2823,15 +2823,48 @@ pub(super) fn ppc_front_window_occlusion_pixels_within(
             ppc_window_is_visible(memory, candidate)
         })
     });
+    // Each window in front keeps the pixels of its structure region, not of
+    // the region's bounding box: the corners of a round window belong to the
+    // windows behind it. Cythera's strange device is round, and saving its
+    // whole rectangle put the world map back in its corners after every
+    // copy into the map window, so they still showed it after the party
+    // walked into Cademia, where Mac OS 8.5 draws Cademia up to the circle.
+    // The menu bar, and a window with no region yet, are rectangles.
     let fronts = occluders
         .into_iter()
-        .filter_map(|front| ppc_window_global_structure_bounds(memory, window_list, gworlds, front))
-        .chain(menu_bar)
+        .filter_map(|front| {
+            let bounds = ppc_window_global_structure_bounds(memory, window_list, gworlds, front)?;
+            let rows = memory
+                .read_u32_be(front.wrapping_add(PPC_CWINDOW_STRUCTURE_RGN_OFFSET))
+                .and_then(|rgn| ppc_region_storage(memory, rgn))
+                .filter(|storage| ppc_region_storage_bbox(storage) == Some(bounds))
+                .and_then(|storage| ppc_region_rows_for_band(&storage, paint.0, paint.2));
+            Some((bounds, rows))
+        })
+        .chain(menu_bar.map(|bounds| (bounds, None)))
         .collect::<Vec<_>>();
-    let rects = crate::window_manager::occluded_paint_rects(&[paint], fronts)
-        .into_iter()
-        .filter_map(|rect| refine(memory, rect))
-        .collect::<Vec<_>>();
+    let covered = |x: i32, y: i32| {
+        fronts.iter().any(|((top, left, bottom, right), rows)| {
+            y >= i32::from(*top)
+                && y < i32::from(*bottom)
+                && x >= i32::from(*left)
+                && x < i32::from(*right)
+                && rows.as_ref().map_or(true, |rows| {
+                    rows.get((y - i32::from(paint.0)) as usize).is_some_and(|spans| {
+                        spans
+                            .chunks_exact(2)
+                            .any(|span| x >= i32::from(span[0]) && x < i32::from(span[1]))
+                    })
+                })
+        })
+    };
+    let rects = crate::window_manager::occluded_paint_rects(
+        &[paint],
+        fronts.iter().map(|(bounds, _)| *bounds).collect::<Vec<_>>(),
+    )
+    .into_iter()
+    .filter_map(|rect| refine(memory, rect))
+    .collect::<Vec<_>>();
     if limit.is_some() && rects.is_empty() {
         return None;
     }
@@ -2839,6 +2872,9 @@ pub(super) fn ppc_front_window_occlusion_pixels_within(
     for (top, left, bottom, right) in rects {
         for y in i32::from(top)..i32::from(bottom) {
             for x in i32::from(left)..i32::from(right) {
+                if !covered(x, y) {
+                    continue;
+                }
                 if let Some(pixel) = ppc_quickdraw_read_pixel(memory, front_buffer, (x, y)) {
                     pixels.push((x, y, pixel));
                 }

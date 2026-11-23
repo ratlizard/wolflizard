@@ -1376,7 +1376,10 @@ pub(super) fn ppc_dispatch_legacy_control(
                 })
                 && ppc_control_ptr(memory, cpu.gpr[3])
                     .and_then(|control| memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET))
-                    .is_some_and(|owner| super::platinum::ppc_window_is_platinum(memory, owner));
+                    .is_some_and(|owner| {
+                        super::platinum::ppc_window_is_platinum(memory, owner)
+                            || super::platinum::ppc_window_is_classic_dbox(memory, owner)
+                    });
             if part == 129 && slider {
                 // The thumb follows the pointer while the button is down and
                 // the value is left where it is released.
@@ -4544,9 +4547,12 @@ fn ppc_draw_control_with_pen_normal(
         return true;
     }
     let proc_id = record.map_or(0, |record| record.proc_id);
-    // A window an application built through the Appearance Manager has its
-    // controls drawn in Mac OS 8's look (loader/ppc/platinum.rs).
-    if super::platinum::ppc_window_is_platinum(memory, owner) {
+    // A window an application built through the Appearance Manager, and a
+    // classic dBoxProc window, have their controls drawn in Mac OS 8's look
+    // (loader/ppc/platinum.rs).
+    if super::platinum::ppc_window_is_platinum(memory, owner)
+        || super::platinum::ppc_window_is_classic_dbox(memory, owner)
+    {
         if let Some(drawn) = super::platinum::ppc_draw_platinum_control(
             memory,
             gworlds,
@@ -4594,8 +4600,8 @@ fn ppc_draw_control_with_pen_normal(
         // stand-in, as on the 68K path.
         return true;
     }
-    // A slider in a Platinum window is Mac OS 8.5's, drawn above; any
-    // other is upstream's (`ppc_draw_slider`).
+    // A slider in a Platinum or classic dBoxProc window is Mac OS 8.5's,
+    // drawn above; any other is upstream's (`ppc_draw_slider`).
     if matches!(proc_id & 0x0fff, 160 | 161 | 288) {
         return ppc_draw_appearance_control(
             memory,

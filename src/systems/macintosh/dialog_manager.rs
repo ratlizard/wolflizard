@@ -75,6 +75,13 @@ pub const DIALOG_ALERT_ICON_OFFSET: u32 = 224;
 /// local coordinates. ROM DialogMgr.a DoAlert `ICRect DC.W 10,20,42,52`;
 /// Inside Macintosh Volume I, I-418.
 pub const ALERT_ICON_RECT: (i16, i16, i16, i16) = (10, 20, 42, 52);
+/// Nonzero when the Dialog Manager rings the default button: an alert, or a
+/// dialog whose application named its default with SetDialogDefaultItem.
+/// ModalDialog draws no outline for a dialog that did neither, so the
+/// application draws its own if it wants one (Macintosh Toolbox Essentials
+/// (1992), p. 6-31). Mac OS 8.5 rings nothing in Cythera's 256-colors prompt,
+/// a DLOG whose default the game never names.
+pub const DIALOG_RINGS_DEFAULT_OFFSET: u32 = 228;
 
 /// Default cursor tracking state (false = off per Macintosh Toolbox Essentials, p. 6-166).
 #[allow(dead_code)]

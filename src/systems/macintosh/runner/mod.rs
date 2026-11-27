@@ -1588,6 +1588,25 @@ fn tracking_refire_advances_gui_idle_tick(opcode: u16) -> bool {
     )
 }
 
+/// Instructions charged for one pass of a retained Dialog Manager event loop
+/// on the instruction-scheduled path (headless, and a browser catch-up).
+///
+/// Without this charge each pass counts as the one A-line instruction it
+/// re-fires from, so a dialog left up runs one full trap dispatch per
+/// counted instruction. Cythera's Revert To Saved dialog on the 68K slice
+/// made 86 million `ModalDialog` dispatches in 100M instructions and took
+/// about twenty times play's wall clock for the same instruction count. On a
+/// real Mac one pass of `ModalDialog` runs the Event Manager and `SystemTask`,
+/// a great deal more than one instruction. A thousand keeps a scripted event
+/// within about 1/400 of a tick (415,628 instructions a tick at the
+/// reference cadence) of where the script puts it, and the run loop never
+/// charges past the caller's step budget, which ends at the next scripted
+/// event. The guest clock still moves by instruction count, so guest time
+/// per instruction is unchanged and only the number of passes per tick
+/// falls. The realtime path yields to the host after each idle pass and
+/// takes no charge.
+const RETAINED_DIALOG_PASS_INSTRUCTIONS: usize = 1_000;
+
 fn canonical_trap_number(opcode: u16) -> (bool, u16) {
     let is_tool = (opcode & 0x0800) != 0;
     let trap_num = if is_tool {
@@ -9306,6 +9325,24 @@ impl FixtureRunner {
                                     if self.should_fire_dialog_filter_proc() {
                                         self.fire_dialog_filter_proc();
                                         fired_filter_proc = true;
+                                    }
+                                }
+
+                                if !yield_for_ui
+                                    && !sound_work_only
+                                    && tracking_refire_advances_gui_idle_tick(opcode)
+                                {
+                                    let extra = RETAINED_DIALOG_PASS_INSTRUCTIONS
+                                        .saturating_sub(1)
+                                        .min(max_steps.saturating_sub(count));
+                                    if extra > 0 {
+                                        count += extra;
+                                        self.total_instructions =
+                                            self.total_instructions.wrapping_add(extra as u64);
+                                        note_tick_units(&TSU_INSTRUCTIONS, extra as i32);
+                                        if self.charge_tick_budget(extra as i32, tick_cap) {
+                                            tick_cap_reached = true;
+                                        }
                                     }
                                 }
 

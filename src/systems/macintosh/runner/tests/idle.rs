@@ -2361,6 +2361,42 @@ fn modal_dialog_refire_still_schedules_its_draw_callback() {
     assert_ne!(runner.m68k.cpu.read_reg(Register::PC), base);
 }
 
+/// An idle ModalDialog pass on the instruction-scheduled path counts as
+/// `RETAINED_DIALOG_PASS_INSTRUCTIONS`, not as its one A-line instruction,
+/// and never runs past the caller's step budget.
+#[test]
+fn headless_modal_dialog_pass_is_charged_as_a_dialog_pass() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let base = 0x0001_0000u32;
+    let sp = 0x0010_0000u32;
+    runner.bus.write_word(base, 0xA991); // _ModalDialog
+    runner.m68k.cpu.write_reg(Register::PC, base);
+    runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.dispatcher.dialog_tracking = Some(dialog_tracking_for_test(0, 0));
+
+    let traps_before = runner.dispatcher.trap_count;
+    let instructions_before = runner.total_instructions();
+    let (steps, running) = runner.run_steps(RETAINED_DIALOG_PASS_INSTRUCTIONS * 3, None);
+
+    assert!(running);
+    assert_eq!(steps, RETAINED_DIALOG_PASS_INSTRUCTIONS * 3);
+    assert_eq!(
+        runner.total_instructions() - instructions_before,
+        (RETAINED_DIALOG_PASS_INSTRUCTIONS * 3) as u64
+    );
+    assert_eq!(runner.dispatcher.trap_count - traps_before, 3);
+    assert!(runner.dispatcher.dialog_tracking.is_some());
+    assert_eq!(runner.m68k.cpu.read_reg(Register::PC), base);
+
+    let traps_before = runner.dispatcher.trap_count;
+    let (steps, running) = runner.run_steps(RETAINED_DIALOG_PASS_INSTRUCTIONS / 2, None);
+
+    assert!(running);
+    assert_eq!(steps, RETAINED_DIALOG_PASS_INSTRUCTIONS / 2);
+    assert_eq!(runner.dispatcher.trap_count - traps_before, 1);
+    assert_eq!(runner.m68k.cpu.read_reg(Register::PC), base);
+}
+
 #[test]
 fn modal_dialog_refire_preserves_application_cdef_callback_redirection() {
     let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());

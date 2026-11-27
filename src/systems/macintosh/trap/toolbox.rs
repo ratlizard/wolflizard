@@ -1223,6 +1223,40 @@ fn load_substitute_recording(
     }
 }
 
+/// How long a queued segment holds the player before the next one starts, in
+/// 60 Hz ticks: the tune's notated duration, or the performance's length when
+/// that is shorter or the tune states none.
+///
+/// A performance runs past the tune's last beat so its final notes can ring
+/// out. The QuickTime renders carry two seconds after the last note
+/// (grimoire's `qtmaRender`), and the game's theme as a recording is 97,080
+/// ms against the tune's 96,080. Holding the player for the whole recording
+/// would start a tune the game queues again a second late. The next segment
+/// cuts the ring-out short, as it cuts the built-in render's tail.
+fn segment_ticks(notated_ms: u32, performance_ms: u32) -> u32 {
+    let ms = if notated_ms > 0 {
+        notated_ms.min(performance_ms)
+    } else {
+        performance_ms
+    };
+    ms.saturating_mul(60) / 1000
+}
+
+#[cfg(test)]
+mod segment_ticks_tests {
+    use super::segment_ticks;
+
+    #[test]
+    fn a_performance_holds_the_player_for_the_tune_not_its_ring_out() {
+        // The theme: 96,080 ms of tune, 97,080 ms of recording.
+        assert_eq!(segment_ticks(96_080, 97_080), 5_764);
+        // A performance cut shorter than the tune ends when it does.
+        assert_eq!(segment_ticks(96_080, 50_000), 3_000);
+        // A tune with no notated length holds for the performance.
+        assert_eq!(segment_ticks(0, 2_000), 120);
+    }
+}
+
 /// Queue one tune stream on a player: decode it, prefer an installed
 /// recording or MIDI file, render it (reusing the last render when the same
 /// segment comes round again) and append the segment. Shared by the 68K
@@ -1288,10 +1322,10 @@ pub(crate) fn queue_tune_stream(
                 duration_ms
             );
         }
-        let ticks = duration_ms.saturating_mul(60) / 1000;
+        let notated_ms = crate::tune_player::units_to_ms(decoded.duration_units, time_scale);
         player.queue.push_back(super::dispatch::QueuedTuneSegment {
             tune_ptr,
-            duration_ticks: ticks,
+            duration_ticks: segment_ticks(notated_ms, duration_ms),
             sample_rate: recording.sample_rate,
             samples: recording.samples,
         });
@@ -1320,7 +1354,7 @@ pub(crate) fn queue_tune_stream(
     let duration_ms = crate::tune_player::units_to_ms(decoded.duration_units, render_scale);
     if !substituted {
         if let Some(library) = crate::systems::macintosh::qt_music::library() {
-            queue_quicktime_render(player, library, tune_ptr, words, checksum, trace);
+            queue_quicktime_render(player, library, tune_ptr, words, checksum, duration_ms, trace);
             return true;
         }
     }
@@ -1377,6 +1411,7 @@ fn queue_quicktime_render(
     tune_ptr: u32,
     words: &[u32],
     checksum: u32,
+    notated_ms: u32,
     trace: bool,
 ) {
     use crate::sound::{StereoSample, OUTPUT_RATE};
@@ -1439,7 +1474,8 @@ fn queue_quicktime_render(
             samples
         }
     };
-    let duration_ticks = (samples.len() as u64 * 60 / u64::from(OUTPUT_RATE)) as u32;
+    let rendered_ms = (samples.len() as u64 * 1000 / u64::from(OUTPUT_RATE)) as u32;
+    let duration_ticks = segment_ticks(notated_ms, rendered_ms);
     player.queue.push_back(super::dispatch::QueuedTuneSegment {
         tune_ptr,
         duration_ticks,

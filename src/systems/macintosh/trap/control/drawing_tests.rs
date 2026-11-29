@@ -583,3 +583,51 @@ fn fresh_controls_carry_the_four_entry_default_control_color_table() {
         "controls share the default table"
     );
 }
+
+#[test]
+fn a_control_owned_by_an_offscreen_port_draws_into_its_pixels_not_the_screen() {
+    // Cythera's DrawControlInPort makes an offscreen GWorld's port a
+    // control's owner for the drawing and copies the buffer to the window
+    // after. The drawers write through the framebuffer at the owner's
+    // coordinates less its bounds' corner, which for an offscreen port are
+    // the buffer's, so with the screen as their target a titled control came
+    // out on the screen at the window's local position. A plain GrafPort
+    // whose portBits are a buffer of their own stands in for the GWorld.
+    const OFFSCREEN: u32 = 0x340000;
+    let mut f = Fixture::new();
+    f.bus.write_bytes(TITLE, &[2, b'O', b'K']);
+    f.bus.write_long(OWNER + 2, OFFSCREEN);
+    f.bus.write_word(OWNER + 6, 64);
+    for (i, value) in [0u16, 0, 342, 512].into_iter().enumerate() {
+        f.bus.write_word(OWNER + 8 + i as u32 * 2, value);
+    }
+    f.bus.write_bytes(OFFSCREEN, &vec![0; 64 * 342]);
+    let control = {
+        // `create` writes an empty title; this one keeps the "OK" above.
+        for (i, value) in [40i16, 40, 60, 120].into_iter().enumerate() {
+            f.bus.write_word(RECT + i as u32 * 2, value as u16);
+        }
+        f.bus.write_long(SP, 0);
+        f.bus.write_word(SP + 4, 0);
+        f.bus.write_word(SP + 6, 1);
+        f.bus.write_word(SP + 8, 0);
+        f.bus.write_word(SP + 10, 0);
+        f.bus.write_word(SP + 12, 0);
+        f.bus.write_long(SP + 14, TITLE);
+        f.bus.write_long(SP + 18, RECT);
+        f.bus.write_long(SP + 22, OWNER);
+        f.call(0xA954); // NewControl, invisible
+        f.bus.read_long(SP + 26)
+    };
+    f.bus.write_byte(f.bus.read_long(control) + 16, 0xFF); // contrlVis
+    f.clear();
+    f.draw_one(control);
+    assert!(
+        f.pixels().iter().all(|&p| p == 0),
+        "a control drawn into an offscreen port must leave the screen alone"
+    );
+    assert!(
+        f.bus.read_bytes(OFFSCREEN, 64 * 342).iter().any(|&p| p != 0),
+        "the control must be drawn into its owner's pixels"
+    );
+}

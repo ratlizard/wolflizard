@@ -1638,6 +1638,43 @@ impl super::TrapDispatcher {
             self.set_current_port_state(bus, cpu, window_ptr, None);
         }
 
+        // A control's owner need not be a window on the screen. Cythera's
+        // DrawControlInPort makes an offscreen GWorld's port the owner for
+        // the drawing and puts the window back after (its character window's
+        // strategy pop-up and ability buttons); a real Mac's CDEF draws
+        // through QuickDraw into that port's pixels, and the game copies the
+        // buffer to the window. The drawers below write to `screen_mode`'s
+        // framebuffer at the owner's coordinates less its bounds' corner,
+        // which for a GWorld are the buffer's own, so with the screen as the
+        // target the control landed on the screen at the window's local
+        // position: the pop-up showed at the top left of the desktop while
+        // its clicks were taken in the window. For an owner whose pixels are
+        // not the screen's, the target is that owner's pixel map for the
+        // drawing, resolved as CopyBits resolves a port.
+        let saved_screen_mode = self.screen_mode;
+        let offscreen_owner = window_ptr != 0 && {
+            let info = self.resolve_copy_bitmap(bus, window_ptr + 2);
+            let width = i32::from(info.bounds_right) - i32::from(info.bounds_left);
+            let height = i32::from(info.bounds_bottom) - i32::from(info.bounds_top);
+            let usable = info.base != 0
+                && info.base != u32::MAX
+                && info.base != saved_screen_mode.0
+                && info.row_bytes != 0
+                && matches!(info.pixel_size, 1 | 2 | 4 | 8 | 16 | 32)
+                && width > 0
+                && height > 0;
+            if usable {
+                self.screen_mode = (
+                    info.base,
+                    info.row_bytes,
+                    width as u16,
+                    height as u16,
+                    info.pixel_size as u16,
+                );
+            }
+            usable
+        };
+
         let r_top = bus.read_word(ctrl_ptr + 8) as i16;
         let r_left = bus.read_word(ctrl_ptr + 10) as i16;
         let r_bottom = bus.read_word(ctrl_ptr + 12) as i16;
@@ -1673,11 +1710,17 @@ impl super::TrapDispatcher {
         let abs_left = scr_left + r_left;
         let abs_bottom = scr_top + r_bottom;
         let abs_right = scr_left + r_right;
-        let occluded_pixels = self.save_control_pixels_outside_owner_visibility(
-            bus,
-            window_ptr,
-            (abs_top, abs_left, abs_bottom, abs_right),
-        );
+        // Another window covers the screen, not a buffer: the save and the
+        // snapshot below are for an owner on the screen alone.
+        let occluded_pixels = if offscreen_owner {
+            Vec::new()
+        } else {
+            self.save_control_pixels_outside_owner_visibility(
+                bus,
+                window_ptr,
+                (abs_top, abs_left, abs_bottom, abs_right),
+            )
+        };
 
         match proc_id {
             0 => {
@@ -1937,13 +1980,16 @@ impl super::TrapDispatcher {
         for (top, left, width, height, pixels) in occluded_pixels {
             self.restore_screen_rect_pixels(bus, top, left, width, height, &pixels);
         }
+        self.screen_mode = saved_screen_mode;
         // Retained dialog composition must include the control's new value,
         // without replacing application drawing elsewhere in the dialog.
-        self.refresh_visible_dialog_snapshot_region_for_port(
-            bus,
-            window_ptr,
-            (abs_top, abs_left, abs_bottom, abs_right),
-        );
+        if !offscreen_owner {
+            self.refresh_visible_dialog_snapshot_region_for_port(
+                bus,
+                window_ptr,
+                (abs_top, abs_left, abs_bottom, abs_right),
+            );
+        }
         if *self.current_port != saved_port || *self.current_gdevice != saved_gdevice {
             self.set_current_port_state(bus, cpu, saved_port, Some(saved_gdevice));
         }
@@ -4413,6 +4459,26 @@ impl super::TrapDispatcher {
                         .as_ref()
                         .map(|tracking| tracking.popup_tracking)
                         .unwrap_or(false);
+                    // Each retained pass of TrackControl, with the point it
+                    // samples and the row it has lit: whether tracking saw a
+                    // move is otherwise invisible, since a tick-clock run
+                    // keeps one frame. It showed a scripted release at the
+                    // wrong point, not a menu deaf to the pointer.
+                    if trace_controls_enabled() {
+                        let (mv, mh) = self.control_tracking_mouse_pos(bus);
+                        eprintln!(
+                            "[CONTROL] TrackControl refire popup={} button={} mouse=({}, {}) input=({:?}) highlighted={}",
+                            popup_tracking,
+                            self.control_tracking_button_down(bus),
+                            mv,
+                            mh,
+                            self.input_state.mouse_position(),
+                            self.control_tracking
+                                .as_ref()
+                                .map(|tracking| tracking.highlighted_item)
+                                .unwrap_or(0)
+                        );
+                    }
                     if popup_tracking {
                         if self.control_tracking_button_down(bus) {
                             let ctrl_handle = self

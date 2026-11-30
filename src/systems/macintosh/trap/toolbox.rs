@@ -2616,8 +2616,14 @@ impl super::TrapDispatcher {
     }
 
     fn standard_file_env_selection(&mut self) -> Option<StandardFileSelection> {
-        let requested = std::env::var("SYSTEMLESS_STANDARD_GET_FILE").ok()?;
-        let requested = requested.trim();
+        // A list separated by `|` answers one name per dialog, in order,
+        // and the last name answers every dialog after it.
+        static DIALOGS_ANSWERED: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let list = std::env::var("SYSTEMLESS_STANDARD_GET_FILE").ok()?;
+        let names: Vec<&str> = list.split('|').collect();
+        let index = DIALOGS_ANSWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let requested = names[index.min(names.len() - 1)].trim();
         if requested.is_empty() {
             return None;
         }

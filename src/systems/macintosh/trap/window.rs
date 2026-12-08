@@ -1020,6 +1020,14 @@ impl super::TrapDispatcher {
 
         let def_handle = bus.read_long(window_ptr + Self::WINDOW_DEF_PROC_OFFSET);
         let proc_addr = Self::window_def_proc_addr(bus, def_handle);
+        if std::env::var_os("SYSTEMLESS_TRACE_WDEF").is_some() {
+            eprintln!(
+                "[WDEF] window=${window_ptr:08X} def_handle=${def_handle:08X} proc=${proc_addr:08X} first=${:04X} target=${:08X} messages={:?}",
+                bus.read_word(proc_addr),
+                bus.read_long(proc_addr + 2),
+                messages
+            );
+        }
         if proc_addr == 0
             || !crate::guest_procedure::m68k_definition_entry_is_callable(bus.read_word(proc_addr))
         {

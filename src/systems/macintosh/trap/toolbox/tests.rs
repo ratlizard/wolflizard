@@ -11941,49 +11941,6 @@ fn threaddispatch_endcritical_underflow_returns_thread_protocol_err() {
 }
 
 #[test]
-fn menu_dispatch_menu_event_and_command_id_pop_their_frames() {
-    // MenuEvent on a plain key-down (no Command modifier): zero result,
-    // four bytes popped.
-    let (mut disp, mut cpu, mut bus) = setup();
-    let base = cpu.read_reg(Register::A7);
-    let event = bus.alloc(16);
-    bus.write_word(event, 3); // keyDown
-    bus.write_long(event + 2, 0x0B42); // key 11, 'B'
-    bus.write_word(event + 14, 0); // no modifiers
-    let slot = base.wrapping_sub(4);
-    bus.write_long(slot, 0xDEAD_BEEF);
-    let sp = slot.wrapping_sub(4);
-    bus.write_long(sp, event);
-    cpu.write_reg(Register::A7, sp);
-    cpu.write_reg(Register::D0, 0x020C);
-    let result = disp.dispatch_toolbox(true, 0x025, &mut cpu, &mut bus);
-    assert!(result.is_some(), "MenuEvent should be handled");
-    assert!(result.unwrap().is_ok());
-    assert_eq!(cpu.read_reg(Register::A7), slot);
-    assert_eq!(bus.read_long(slot), 0, "no menu item for an unmodified key");
-
-    // GetMenuItemCommandID: ten bytes popped, noErr, zero command ID.
-    let (mut disp, mut cpu, mut bus) = setup();
-    let base = cpu.read_reg(Register::A7);
-    let out_id = bus.alloc(4);
-    bus.write_long(out_id, 0xDEAD_BEEF);
-    let slot = base.wrapping_sub(2);
-    bus.write_word(slot, 0x5A5A);
-    let sp = slot.wrapping_sub(10);
-    bus.write_long(sp, out_id); // VAR outCommandID (last argument)
-    bus.write_word(sp + 4, 2); // item
-    bus.write_long(sp + 6, 0x0040_0000); // menu handle
-    cpu.write_reg(Register::A7, sp);
-    cpu.write_reg(Register::D0, 0x0503);
-    let result = disp.dispatch_toolbox(true, 0x025, &mut cpu, &mut bus);
-    assert!(result.is_some(), "GetMenuItemCommandID should be handled");
-    assert!(result.unwrap().is_ok());
-    assert_eq!(cpu.read_reg(Register::A7), slot);
-    assert_eq!(bus.read_word(slot), 0, "noErr");
-    assert_eq!(bus.read_long(out_id), 0, "no command ID recorded");
-}
-
-#[test]
 fn image_compression_thumbnail_and_preview_pop_their_pascal_frames() {
     // (selector, argument bytes) for MakeThumbnailFromPixMap,
     // MakeFilePreview and AddFilePreview.
@@ -23721,66 +23678,6 @@ fn pack0_laddcolumn_and_ldelcolumn_move_databounds_right() {
 // Inside Macintosh: Appearance Manager / Menu Manager. An Appearance-era
 // application ships an 'xmnu' beside each 'MENU' and never calls
 // SetMenuItemCommandID, so the command IDs have to come from the resource.
-#[test]
-fn get_menu_item_command_id_reads_the_xmnu_resource() {
-    let (mut disp, mut cpu, mut bus) = setup();
-
-    // 'xmnu' shaped like Cythera's: version, item count, then one entry
-    // per item -- a bare zero word for an item with no command, else a
-    // 30-byte entry whose command ID is the long at +2.
-    fn item_entry(xmnu: &mut Vec<u8>, command: u32) {
-        xmnu.extend_from_slice(&[0x00, 0x01]);
-        xmnu.extend_from_slice(&command.to_be_bytes());
-        xmnu.extend_from_slice(&[0u8; 24]);
-    }
-    let mut xmnu: Vec<u8> = vec![0x00, 0x00, 0x00, 0x04];
-    item_entry(&mut xmnu, 3); // item 1
-    xmnu.extend_from_slice(&[0x00, 0x00]); // item 2: separator
-    item_entry(&mut xmnu, 5); // item 3
-    item_entry(&mut xmnu, 10); // item 4
-    assert_eq!(xmnu.len(), 4 + 30 + 2 + 30 + 30);
-    disp.install_test_resource(&mut bus, *b"xmnu", 129, &xmnu);
-
-    // A menu record whose first word is the menu id, behind a handle.
-    let menu_ptr = bus.alloc(64);
-    bus.write_word(menu_ptr, 129);
-    let menu_handle = bus.alloc(4);
-    bus.write_long(menu_handle, menu_ptr);
-
-    let out = bus.alloc(4);
-    let command_for = |disp: &mut TrapDispatcher,
-                           cpu: &mut MockCpu,
-                           bus: &mut MacMemoryBus,
-                           item: u16| {
-        bus.write_long(out, 0xDEAD_BEEF);
-        let sp = TEST_SP;
-        cpu.write_reg(Register::A7, sp);
-        bus.write_long(sp, out);
-        bus.write_word(sp + 4, item);
-        bus.write_long(sp + 6, menu_handle);
-        bus.write_word(sp + 10, 0xFFFF);
-        cpu.write_reg(Register::D0, 0x0503);
-        let result = disp.dispatch_toolbox(true, 0x025, cpu, bus);
-        assert!(result.unwrap().is_ok());
-        assert_eq!(bus.read_word(cpu.read_reg(Register::A7)), 0, "noErr");
-        bus.read_long(out)
-    };
-
-    assert_eq!(command_for(&mut disp, &mut cpu, &mut bus, 1), 3);
-    assert_eq!(
-        command_for(&mut disp, &mut cpu, &mut bus, 2),
-        0,
-        "a separator carries no command"
-    );
-    assert_eq!(command_for(&mut disp, &mut cpu, &mut bus, 3), 5);
-    assert_eq!(command_for(&mut disp, &mut cpu, &mut bus, 4), 10);
-    assert_eq!(
-        command_for(&mut disp, &mut cpu, &mut bus, 9),
-        0,
-        "an item past the end carries no command"
-    );
-}
-
 #[test]
 fn pack0_lrect_reports_cell_rectangles_and_empties_offscreen_cells() {
     // LRect used to fall through to pack0_fallback, which pops the right

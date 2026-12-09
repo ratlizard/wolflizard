@@ -249,6 +249,15 @@ fn ppc_get_process_information(
     }
     let app_spec_ptr = memory.read_u32_be(info_ptr + 56).unwrap_or(0);
     let app_vref = ppc_volume_ref_num_for_path(vfs_volumes, vfs_directories, &app.path);
+    if super::diagnostics::ppc_hle_trace_enabled() {
+        eprintln!(
+            "[PPC-TRACE] GetProcessInformation app={:?} vref={} parent_dir={} -> dir {}",
+            app.path,
+            app_vref,
+            app.parent_dir_id,
+            process_hfs_dir_id(vfs_volumes, app_vref, app.parent_dir_id)
+        );
+    }
     if app_spec_ptr != 0
         && ppc_write_fsspec(
             memory,

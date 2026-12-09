@@ -210,13 +210,16 @@ pub(super) fn ppc_fs_make_fsspec(
     }
     if ppc_hle_trace_enabled() {
         eprintln!(
-            "[PPC-TRACE] FSMakeFSSpec requested_vref={} requested_dir={} effective_vref={} effective_dir={} name=\"{}\" result={}",
+            "[PPC-TRACE] FSMakeFSSpec requested_vref={} requested_dir={} effective_vref={} effective_dir={} name=\"{}\" result={} -> spec vref={} dir={} name=\"{}\"",
             requested_vref,
             requested_dir_id,
             effective_vref,
             effective_dir_id,
             decode_mac_roman(&name_bytes),
-            result
+            result,
+            memory.read_u16_be(spec_ptr).unwrap_or(0) as i16,
+            memory.read_u32_be(spec_ptr + 2).unwrap_or(0),
+            ppc_read_pstring_bytes(memory, spec_ptr + 6).map(|b| decode_mac_roman(&b)).unwrap_or_default()
         );
     }
     result

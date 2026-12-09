@@ -1069,6 +1069,12 @@ pub(crate) fn dispatch_supported_import(
     {
         return Some(action);
     }
+    if matches!(binding.dispatcher_target, PpcImportDispatcherTarget::GetVCBQHdr) {
+        let mut allocator = PpcProcessAllocatorView {
+            memory_manager: process_memory_manager,
+        };
+        super::files::ppc_publish_vcb_queue(Some(&mut allocator), memory, heap_cursor, heap_limit, vfs_volumes);
+    }
     if let Some(action) = dispatch_low_memory::dispatch_low_memory_import(
         dispatch_low_memory::PpcLowMemoryDispatchContext {
             target: &binding.dispatcher_target,

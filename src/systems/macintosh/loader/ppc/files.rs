@@ -1219,6 +1219,72 @@ pub(super) fn ppc_pbh_get_v_info(
     ppc_complete_pb(memory, pb, PPC_NO_ERR)
 }
 
+/// The volume-control-block queue, as GetVCBQHdr hands it out: a record for the boot volume and for each mounted
+/// volume, each with its name and reference number where Inside Macintosh: Files (1992), pp. 2-81 to 2-83, places
+/// them (vcbSigWord at 8, vcbVN at 44, vcbVRefNum at 78). Programs walk the queue to find a volume by name: Carmen
+/// Sandiego's Great Chase Through Time (1999) takes "Carmen Sandiego Time 1:Time-One.CD" for a full pathname only
+/// when a record in the queue is named "Carmen Sandiego Time 1", and otherwise puts its own folder in front, so run
+/// from a folder it asked for its CD with the disc mounted. Records already in the queue are kept; a queue whose head
+/// is not a record (no HFS signature) is started again.
+pub(super) fn ppc_publish_vcb_queue(
+    allocator: Option<&mut PpcProcessAllocatorView<'_>>,
+    memory: &mut PpcSectionMem,
+    heap_cursor: &mut u32,
+    heap_limit: u32,
+    vfs_volumes: &[PpcVfsVolumeRecord],
+) {
+    use crate::memory::globals::addr;
+    const VCB_SIZE: u32 = 178;
+    const HFS_SIGNATURE: u16 = 0x4244;
+    let mut present = Vec::new();
+    let mut tail = 0;
+    let mut vcb = memory.read_u32_be(addr::VCB_Q_HDR + 2).unwrap_or(0);
+    for _ in 0..64 {
+        if vcb == 0 {
+            break;
+        }
+        if memory.read_u16_be(vcb + 8) != Some(HFS_SIGNATURE) {
+            present.clear();
+            tail = 0;
+            break;
+        }
+        present.push(memory.read_u16_be(vcb + 78).unwrap_or(0) as i16);
+        tail = vcb;
+        vcb = memory.read_u32_be(vcb).unwrap_or(0);
+    }
+    if tail == 0 {
+        let _ = memory.write_u16_be(addr::VCB_Q_HDR, 0);
+        let _ = memory.write_u32_be(addr::VCB_Q_HDR + 2, 0);
+        let _ = memory.write_u32_be(addr::VCB_Q_HDR + 6, 0);
+    }
+    let boot = ppc_boot_volume_record();
+    let mut allocator = allocator;
+    for volume in std::iter::once(&boot).chain(vfs_volumes.iter().filter(|volume| volume.ref_num != boot.ref_num)) {
+        if present.contains(&volume.ref_num) {
+            continue;
+        }
+        let record = ppc_allocator_view_reserve_bytes(allocator.as_deref_mut(), memory, heap_cursor, heap_limit, VCB_SIZE, true);
+        if record == 0 {
+            return;
+        }
+        let name = crate::mac_roman::encode_mac_roman_lossy(&volume.name);
+        let length = name.len().min(27);
+        let mut vn = vec![length as u8];
+        vn.extend_from_slice(&name[..length]);
+        let _ = memory.write_u16_be(record + 8, HFS_SIGNATURE);
+        let _ = memory.write_bytes(record + 44, &vn);
+        let _ = memory.write_u16_be(record + 78, volume.ref_num as u16);
+        if tail == 0 {
+            let _ = memory.write_u32_be(addr::VCB_Q_HDR + 2, record);
+        } else {
+            let _ = memory.write_u32_be(tail, record);
+        }
+        let _ = memory.write_u32_be(addr::VCB_Q_HDR + 6, record);
+        tail = record;
+        present.push(volume.ref_num);
+    }
+}
+
 /// The boot volume, which is not itself a VFS volume record.
 fn ppc_boot_volume_record() -> PpcVfsVolumeRecord {
     PpcVfsVolumeRecord {

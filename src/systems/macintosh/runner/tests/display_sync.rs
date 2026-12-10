@@ -560,19 +560,8 @@ fn ppc_completed_q3_frame_renders_before_host_front_buffer_sync() {
     assert_eq!(runner.q3_completed_frame_index, 1);
 }
 
-// On the Cythera line the guest's DrawText starts the outline glyph (the
-// glyph has an outline at scale 4, on the 8-bit front buffer), but no detail
-// cell remains when run_with_hle_imports returns, before the copy to the
-// host. The test passes on main. Which Cythera commit drops the detail is
-// not traced. The fork leaves this detail off in the Mac window
-// (SYSTEMLESS_OUTLINE_TEXT) and the browser player does not draw it.
 #[test]
-#[ignore = "the Cythera line drops the guest's text detail before the run returns; cause not traced, passes on main"]
 fn ppc_front_buffer_sync_preserves_top_row_detail_and_copies_plain_rows_below() {
-    // The system font is Charcoal 12 on the PowerPC slice, smoothed as on
-    // Mac OS 8.5, and smoothed text is drawn in software, with no outline
-    // detail. This test reads the detail, so it draws sharp.
-    crate::quickdraw::fonts::set_text_smoothing(None);
     let mut ppc_app = crate::loader::ppc::load_pef_application(
         &crate::loader::ppc::tests::synthetic_pef_with_import(b"DrawText"),
     )
@@ -603,6 +592,17 @@ fn ppc_front_buffer_sync_preserves_top_row_detail_and_copies_plain_rows_below() 
     ppc_app.memory.add_region(text_ptr, b"A".to_vec());
     ppc_app.quickdraw_pen_h = 4;
     ppc_app.quickdraw_pen_v = 14;
+    // The system font at 12 points is Charcoal on the PowerPC slice
+    // (quickdraw/fonts/mod.rs, set_system_font_charcoal), drawn from a grid
+    // font whose squares are whole pixels. Every cell of its enlarged glyph
+    // is then all ink or all background, the same as the plain pixel, and
+    // the text run drops such cells, so the glyph leaves no detail. From 12
+    // points up the PowerPC slice also smooths text, as Mac OS 8.5 does, and
+    // a smoothed glyph is drawn without outline detail. At 10 points the
+    // system font is neither: it is drawn sharp, from an outline that does
+    // not follow the pixel grid, and its edge cells hold the detail this
+    // test reads.
+    ppc_app.quickdraw_text_size = 10;
     ppc_app.cpu.gpr[3] = text_ptr;
     ppc_app.cpu.gpr[4] = 0;
     ppc_app.cpu.gpr[5] = 1;

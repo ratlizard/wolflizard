@@ -191,6 +191,14 @@ impl Execution<'_> {
             self.runner.drain_audio_into(&mut audio);
             non_silent += audio.iter().filter(|&&v| v != 128).count();
             if self.runner.is_halted() {
+                // Where it stopped, so a run that halts without a message can be followed up.
+                eprintln!(
+                    "[PLAY] halted: pc={:08X?} sp={:08X?} trap={:04X?} reason={:?}",
+                    self.runner.halted_pc(),
+                    self.runner.halted_sp(),
+                    self.runner.halted_trap(),
+                    self.runner.halted_reason(),
+                );
                 return Err("guest halted before scenario completed".into());
             }
         }

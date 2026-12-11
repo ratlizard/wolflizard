@@ -848,11 +848,24 @@ pub fn evaluate_iu_equal_string(str_a: &[u8], str_b: &[u8]) -> bool {
         .eq(str_b.iter().map(|&byte| mac_roman_to_upper(byte, true)))
 }
 
-/// Compares two text buffers byte by byte according to their ASCII magnitude.
+/// Compares two text buffers as `IUMagString` does: by primary ordering
+/// (letters without regard to case or diacritical marks, a longer string
+/// greater), and only when that finds them equal by secondary ordering, where
+/// uppercase comes before lowercase ('A' < 'a', 'Ab' < 'ab', but 'Ac' > 'ab').
+/// The secondary step compares the bytes, which puts uppercase ASCII first;
+/// the order of accented forms within a row is not modelled.
 ///
 /// Returns `-1` if `a < b`, `0` if `a == b`, and `1` if `a > b`.
-/// Inside Macintosh Volume I, p. I-506.
+/// Inside Macintosh Volume I (1985), pp. I-501 and I-506: "IUMagString is the
+/// same as IUCompString", which takes both orderings into consideration.
+/// Director 5 keeps its cast-member names in a tree ordered by IUMagString and
+/// looks them up without regard to case (Stay Tooned!'s field "TRIAL STATS",
+/// asked for as "trial stats").
 pub fn evaluate_mag_string(a: &[u8], b: &[u8]) -> i16 {
+    let primary = evaluate_iu_comp_string(a, b);
+    if primary != 0 {
+        return primary;
+    }
     match a.cmp(b) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
@@ -3069,6 +3082,12 @@ mod tests {
         assert_eq!(evaluate_mag_string(b"apple", b"banana"), -1);
         assert_eq!(evaluate_mag_string(b"apple", b"apple"), 0);
         assert_eq!(evaluate_mag_string(b"banana", b"apple"), 1);
+        // Inside Macintosh I, pp. I-501 and I-506: case matters only on a tie.
+        assert_eq!(evaluate_mag_string(b"Ab", b"ab"), -1);
+        assert_eq!(evaluate_mag_string(b"Ac", b"ab"), 1);
+        assert_eq!(evaluate_mag_string(b"a", b"Ab"), -1);
+        assert_eq!(evaluate_mag_string(b"TRIAL STATS", b"leftcurs"), 1);
+        assert_eq!(evaluate_mag_string(b"Room Stuff", b"make trial stats"), 1);
 
         assert_eq!(evaluate_mag_id_string(b"Apple", b"apple"), 0);
         assert_eq!(evaluate_mag_id_string(b"APPLE", b"apple"), 0);

@@ -1192,10 +1192,15 @@ pub(super) fn ppc_call_universal_proc(
     let proc_info = cpu.gpr[4];
     if ppc_hle_trace_enabled() {
         eprintln!(
-            "[PPC-TRACE] CallUniversalProc upp=${proc_ptr:08X} words=({:08X?},{:08X?}) procInfo=${proc_info:08X} sp=${:08X}",
+            "[PPC-TRACE] CallUniversalProc upp=${proc_ptr:08X} words=({:08X?},{:08X?}) procInfo=${proc_info:08X} sp=${:08X} lr=${:08X} r5-r8=${:08X} ${:08X} ${:08X} ${:08X}",
             memory.read_u32_be(proc_ptr),
             memory.read_u32_be(proc_ptr.wrapping_add(4)),
             cpu.gpr[1],
+            cpu.lr,
+            cpu.gpr[5],
+            cpu.gpr[6],
+            cpu.gpr[7],
+            cpu.gpr[8],
         );
     }
     let final_pc = cpu.lr;

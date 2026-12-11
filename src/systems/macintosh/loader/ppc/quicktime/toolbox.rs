@@ -1492,6 +1492,8 @@ pub(super) fn dispatch_movie_toolbox(
         | Op::MCSetVisible
         | Op::MCIsControllerAttached
         | Op::MCSetControllerAttached
+        | Op::MCActivate
+        | Op::MCPositionController
         | Op::MCMovieChanged => {
             dispatch_movie_controller(operation, &mut context, gworlds, current_gworld, quicktime)
         }
@@ -1615,6 +1617,24 @@ fn dispatch_movie_controller(
             } else {
                 record.flags |= MC_NOT_VISIBLE;
             }
+            PpcImportAction::Return(0)
+        }
+        Op::MCActivate => {
+            // QuickTime Components, MCActivate: activates or deactivates the
+            // controller for its window. No controller bar is drawn here.
+            PpcImportAction::Return(0)
+        }
+        Op::MCPositionController => {
+            // QuickTime Components, MCPositionController: places the movie in
+            // movieRect and the controller in controllerRect. No controller
+            // bar is drawn, so the controller's bounds are the movie's.
+            let Some(movie_rect) = ppc_read_rect(context.memory, gpr[4]) else {
+                return PpcImportAction::Return(ppc_i16_result(PPC_PARAM_ERR));
+            };
+            if movie_valid && ppc_qt_resize_movie_matrix(quicktime, movie_rect) {
+                quicktime.movie_box = movie_rect;
+            }
+            quicktime.movie_controllers[index].rect = movie_rect;
             PpcImportAction::Return(0)
         }
         Op::MCIsControllerAttached => PpcImportAction::Return(u32::from(attached)),

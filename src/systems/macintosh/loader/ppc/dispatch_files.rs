@@ -852,7 +852,8 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
             Some(PpcImportAction::Return(ppc_i16_result(result)))
         }
         PpcImportDispatcherTarget::HGetFInfo => {
-            Some(PpcImportAction::Return(ppc_i16_result(ppc_h_get_finfo(
+            let (vref, dir_id, name_ptr) = (cpu.gpr[3] as u16 as i16, cpu.gpr[4], cpu.gpr[5]);
+            let result = ppc_h_get_finfo(
                 cpu,
                 memory,
                 vfs_directories,
@@ -860,7 +861,19 @@ pub(super) fn dispatch_file_import(context: PpcFileDispatchContext<'_>) -> Optio
                 vfs_resource_files,
                 default_dir_id,
                 vfs_volumes,
-            ))))
+            );
+            if super::diagnostics::ppc_hle_trace_enabled() {
+                eprintln!(
+                    "[PPC-TRACE] HGetFInfo vref={} dir={} name=\"{}\" -> {}",
+                    vref,
+                    dir_id,
+                    ppc_read_pstring_bytes(memory, name_ptr)
+                        .map(|b| crate::mac_roman::decode_mac_roman(&b))
+                        .unwrap_or_default(),
+                    result
+                );
+            }
+            Some(PpcImportAction::Return(ppc_i16_result(result)))
         }
         PpcImportDispatcherTarget::FSpSetFInfo => {
             Some(PpcImportAction::Return(ppc_i16_result(ppc_fsp_set_finfo(

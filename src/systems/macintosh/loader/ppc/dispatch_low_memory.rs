@@ -301,6 +301,18 @@ pub(super) fn dispatch_low_memory_import(
                 crate::memory::globals::addr::DRV_Q_HDR,
             ))
         }
+        PpcImportDispatcherTarget::LMGetSdVolume => Some(PpcImportAction::Return(
+            // SdVolume ($0260), the speaker volume in its low three bits. The
+            // PowerPC process's low memory may hold no value there; the
+            // speaker is then at the level the 68k runner seeds.
+            u32::from(
+                memory
+                    .read_u8(crate::memory::globals::addr::SD_VOLUME)
+                    .filter(|value| value & 7 != 0)
+                    .unwrap_or(crate::memory::bus::LEGACY_SPEAKER_VOLUME)
+                    & 7,
+            ),
+        )),
         PpcImportDispatcherTarget::LMGetSysEvtMask => Some(PpcImportAction::Return(
             u32::from(memory.read_u16_be(crate::memory::globals::addr::SYS_EVT_MASK)
                 .unwrap_or(crate::memory::globals::DEFAULT_SYS_EVT_MASK)),

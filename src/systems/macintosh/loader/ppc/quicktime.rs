@@ -69,6 +69,7 @@ pub enum PpcQuickTimeCompatibilityOperation {
     GetCallBackType,
     GetCallBackTimeBase,
     GetMovieActive,
+    HasMovieChanged,
     GetMovieTimeBase,
     GetMovieColorTable,
     GetMovieTimeScale,
@@ -156,6 +157,8 @@ pub enum PpcQuickTimeCompatibilityOperation {
     MCIsControllerAttached,
     MCSetControllerAttached,
     MCMovieChanged,
+    MCActivate,
+    MCPositionController,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -577,6 +580,11 @@ pub(super) fn dispatch_quicktime_compatibility(
         }
         PpcQuickTimeCompatibilityOperation::GetCallBackTimeBase => {
             PpcImportAction::Return(quicktime.callbacks.get(cpu.gpr[3]).map_or(0, |record| record.time_base))
+        }
+        PpcQuickTimeCompatibilityOperation::HasMovieChanged => {
+            // Movies here are played, never edited, so none has changed since
+            // it was opened or saved.
+            PpcImportAction::Return(0)
         }
         PpcQuickTimeCompatibilityOperation::GetMovieActive => {
             // Inside Macintosh: QuickTime (1993), p. 2-146.

@@ -486,11 +486,15 @@ pub(super) fn ppc_pb_get_cat_info(
     }
     if ppc_hle_trace_enabled() {
         eprintln!(
-            "[PPC-TRACE] PBGetCatInfo dir={} index={} name=\"{}\" -> 0 out=\"{}\"",
+            "[PPC-TRACE] PBGetCatInfo vref={} dir={} index={} name=\"{}\" -> 0 out=\"{}\" id_vref={} ioDirID={} ioParID={}",
+            vref,
             effective_dir_id,
             fdir_index,
             decode_mac_roman(&name_bytes),
-            decode_mac_roman(&output_name)
+            decode_mac_roman(&output_name),
+            id_vref,
+            memory.read_u32_be(pb + 48).unwrap_or(0),
+            memory.read_u32_be(pb + 100).unwrap_or(0)
         );
     }
     ppc_complete_pb(memory, pb, PPC_NO_ERR)
@@ -2351,7 +2355,12 @@ pub(super) fn ppc_h_finfo_path(
     default_dir_id: u32,
     vfs_volumes: &[PpcVfsVolumeRecord],
 ) -> Result<String, i16> {
-    if !matches!(vref_num, 0 | PPC_BOOT_VOLUME_REF_NUM) {
+    // Any mounted volume, not only the boot volume: a program run from a disc
+    // image (Stay Tooned!'s Director projector) asks HGetFInfo about itself on
+    // that disc's volume, and took nsvErr for "Can't find file".
+    if !matches!(vref_num, 0 | PPC_BOOT_VOLUME_REF_NUM)
+        && !vfs_volumes.iter().any(|volume| volume.ref_num == vref_num)
+    {
         return Err(PPC_NSV_ERR);
     }
     let name_bytes = ppc_read_pstring_bytes(memory, file_name_ptr).ok_or(PPC_PARAM_ERR)?;

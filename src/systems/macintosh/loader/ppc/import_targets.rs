@@ -298,6 +298,7 @@ pub enum PpcImportDispatcherTarget {
     SetPenState,
     CopyBits,
     UnpackBits,
+    PackBits,
     StdBits,
     BitMapToRegion,
     NewRgn,
@@ -435,6 +436,7 @@ pub enum PpcImportDispatcherTarget {
     GetVCBQHdr,
     GetDrvQHdr,
     LMGetSysEvtMask,
+    LMGetSdVolume,
     LMSetSysEvtMask,
     LMGetDefltStack,
     LMGetCurStackBase,
@@ -3645,6 +3647,7 @@ pub(crate) fn dispatcher_target_for_import(
         // Universal Interfaces' LowMem.h name for the same accessor.
         ("InterfaceLib", "LMGetDrvQHdr") => PpcImportDispatcherTarget::GetDrvQHdr,
         ("InterfaceLib", "LMGetSysEvtMask") => PpcImportDispatcherTarget::LMGetSysEvtMask,
+        ("InterfaceLib", "LMGetSdVolume") => PpcImportDispatcherTarget::LMGetSdVolume,
         ("InterfaceLib", "LMSetSysEvtMask") => PpcImportDispatcherTarget::LMSetSysEvtMask,
         ("InterfaceLib", "LMGetDefltStack") => PpcImportDispatcherTarget::LMGetDefltStack,
         ("InterfaceLib", "LMGetCurStackBase") => PpcImportDispatcherTarget::LMGetCurStackBase,
@@ -3852,6 +3855,7 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "SetPenState") => PpcImportDispatcherTarget::SetPenState,
         ("InterfaceLib", "CopyBits") => PpcImportDispatcherTarget::CopyBits,
         ("InterfaceLib", "UnpackBits") => PpcImportDispatcherTarget::UnpackBits,
+        ("InterfaceLib", "PackBits") => PpcImportDispatcherTarget::PackBits,
         ("InterfaceLib", "StdBits") => PpcImportDispatcherTarget::StdBits,
         ("InterfaceLib", "BitMapToRegion") => PpcImportDispatcherTarget::BitMapToRegion,
         ("InterfaceLib", "NewRgn") => PpcImportDispatcherTarget::NewRgn,
@@ -6096,6 +6100,9 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "HandleZone") => PpcImportDispatcherTarget::LegacyMemoryUtility(
             PpcLegacyMemoryUtilityOperation::HandleZone,
         ),
+        ("InterfaceLib", "PtrZone") => PpcImportDispatcherTarget::LegacyMemoryUtility(
+            PpcLegacyMemoryUtilityOperation::PtrZone,
+        ),
         ("InterfaceLib", "LockMemory") => PpcImportDispatcherTarget::LegacyMemoryUtility(
             PpcLegacyMemoryUtilityOperation::LockMemory,
         ),
@@ -7666,6 +7673,9 @@ pub(crate) fn dispatcher_target_for_import(
         ("SpeechLib", "SpeechBusy") => PpcImportDispatcherTarget::SpeechCompatibility(
             PpcSpeechCompatibilityOperation::SpeechBusy,
         ),
+        ("QuickTimeLib", "HasMovieChanged") => PpcImportDispatcherTarget::QuickTimeCompatibility(
+            PpcQuickTimeCompatibilityOperation::HasMovieChanged,
+        ),
         ("QuickTimeLib", "GetMovieActive") => PpcImportDispatcherTarget::QuickTimeCompatibility(
             PpcQuickTimeCompatibilityOperation::GetMovieActive,
         ),
@@ -8015,6 +8025,12 @@ pub(crate) fn dispatcher_target_for_import(
         ),
         ("QuickTimeLib", "MCSetControllerAttached") => PpcImportDispatcherTarget::QuickTimeCompatibility(
             PpcQuickTimeCompatibilityOperation::MCSetControllerAttached,
+        ),
+        ("QuickTimeLib", "MCActivate") => PpcImportDispatcherTarget::QuickTimeCompatibility(
+            PpcQuickTimeCompatibilityOperation::MCActivate,
+        ),
+        ("QuickTimeLib", "MCPositionController") => PpcImportDispatcherTarget::QuickTimeCompatibility(
+            PpcQuickTimeCompatibilityOperation::MCPositionController,
         ),
         ("QuickTimeLib", "MCMovieChanged") => PpcImportDispatcherTarget::QuickTimeCompatibility(
             PpcQuickTimeCompatibilityOperation::MCMovieChanged,

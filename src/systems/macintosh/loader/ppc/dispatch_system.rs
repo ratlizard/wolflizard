@@ -525,7 +525,16 @@ pub(crate) fn ppc_dispatch_system_compatibility(
             // Inside Macintosh: Text (1993), pp. 5-64--5-65.
             if let Some(mut bytes) = ppc_read_pstring_bytes(memory, cpu.gpr[3]) {
                 let diac_sensitive = cpu.gpr[4] != 0;
+                let before = bytes.clone();
                 crate::text_utils::evaluate_upper_string(&mut bytes, diac_sensitive);
+                if ppc_hle_trace_enabled() {
+                    eprintln!(
+                        "[PPC-TRACE] UpperString {:?} diacSens={diac_sensitive} -> {:?} lr=${:08X}",
+                        String::from_utf8_lossy(&before),
+                        String::from_utf8_lossy(&bytes),
+                        cpu.lr,
+                    );
+                }
                 let _ = ppc_write_pstring_bytes(memory, cpu.gpr[3], &bytes);
             }
             PpcImportAction::ReturnPreserve
@@ -546,6 +555,14 @@ pub(crate) fn ppc_dispatch_system_compatibility(
             let lhs = ppc_read_pstring_bytes(memory, cpu.gpr[3]).unwrap_or_default();
             let rhs = ppc_read_pstring_bytes(memory, cpu.gpr[4]).unwrap_or_default();
             let equal = crate::text_utils::evaluate_iu_equal_string(&lhs, &rhs);
+            if ppc_hle_trace_enabled() {
+                eprintln!(
+                    "[PPC-TRACE] IUEqualString {:?} {:?} -> equal={equal} lr=${:08X}",
+                    String::from_utf8_lossy(&lhs),
+                    String::from_utf8_lossy(&rhs),
+                    cpu.lr,
+                );
+            }
             PpcImportAction::Return(u32::from(!equal))
         }
         PpcSystemCompatibilityOperation::CompareText
@@ -565,6 +582,14 @@ pub(crate) fn ppc_dispatch_system_compatibility(
                 Vec::new()
             };
             let result = crate::text_utils::evaluate_mag_string(&a, &b);
+            if ppc_hle_trace_enabled() {
+                eprintln!(
+                    "[PPC-TRACE] IUMagString {:?} {:?} -> {result} lr=${:08X}",
+                    String::from_utf8_lossy(&a),
+                    String::from_utf8_lossy(&b),
+                    cpu.lr,
+                );
+            }
             PpcImportAction::Return(ppc_i16_result(result))
         }
         PpcSystemCompatibilityOperation::IdenticalText
@@ -584,6 +609,14 @@ pub(crate) fn ppc_dispatch_system_compatibility(
                 Vec::new()
             };
             let result = crate::text_utils::evaluate_mag_id_string(&a, &b);
+            if ppc_hle_trace_enabled() {
+                eprintln!(
+                    "[PPC-TRACE] IUMagIDString {:?} {:?} -> {result} lr=${:08X}",
+                    String::from_utf8_lossy(&a),
+                    String::from_utf8_lossy(&b),
+                    cpu.lr,
+                );
+            }
             PpcImportAction::Return(result as u32)
         }
         PpcSystemCompatibilityOperation::IuClearCache => PpcImportAction::ReturnPreserve,

@@ -937,6 +937,7 @@ pub enum PpcLegacyMemoryUtilityOperation {
     GetMyZone,
     HandleZone,
     LockMemory,
+    PtrZone,
     MaxBlock,
     PurgeSpace,
     ReserveMem,
@@ -988,6 +989,19 @@ pub(crate) fn ppc_dispatch_legacy_memory_utility(
         PpcLegacyMemoryUtilityOperation::HandleZone => {
             let handle = cpu.gpr[3];
             let valid = handle == 0 || handles.iter().any(|record| record.handle == handle);
+            *last_mem_error = if valid { PPC_NO_ERR } else { PPC_MEM_WZ_ERR };
+            Some(PpcImportAction::Return(if valid {
+                PPC_APPLICATION_ZONE
+            } else {
+                0
+            }))
+        }
+        PpcLegacyMemoryUtilityOperation::PtrZone => {
+            // Inside Macintosh: Memory (1992): PtrZone returns the
+            // heap zone holding a nonrelocatable block. Every block the
+            // process allocates is in its one application zone.
+            let ptr = cpu.gpr[3];
+            let valid = ptr != 0 && memory.read_u8(ptr).is_some();
             *last_mem_error = if valid { PPC_NO_ERR } else { PPC_MEM_WZ_ERR };
             Some(PpcImportAction::Return(if valid {
                 PPC_APPLICATION_ZONE

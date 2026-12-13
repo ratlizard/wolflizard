@@ -155,6 +155,7 @@ fn graphics_import_uses_no_handle_snapshot(
 ) -> bool {
     match target {
         PpcImportDispatcherTarget::UnpackBits
+        | PpcImportDispatcherTarget::PackBits
         | PpcImportDispatcherTarget::CopyBits
         | PpcImportDispatcherTarget::StdBits
         | PpcImportDispatcherTarget::QuickDrawCompatibility(
@@ -2481,7 +2482,8 @@ pub(crate) fn dispatch_supported_import(
         }
         PpcImportDispatcherTarget::CopyBits
         | PpcImportDispatcherTarget::StdBits
-        | PpcImportDispatcherTarget::UnpackBits => {
+        | PpcImportDispatcherTarget::UnpackBits
+        | PpcImportDispatcherTarget::PackBits => {
             unreachable!("bit-transfer imports return through dispatch_bit_transfer_import")
         }
         PpcImportDispatcherTarget::OpenPoly
@@ -3841,6 +3843,7 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::GetVCBQHdr
         | PpcImportDispatcherTarget::GetDrvQHdr
         | PpcImportDispatcherTarget::LMGetSysEvtMask
+        | PpcImportDispatcherTarget::LMGetSdVolume
         | PpcImportDispatcherTarget::LMSetSysEvtMask
         | PpcImportDispatcherTarget::LMGetDefltStack
         | PpcImportDispatcherTarget::LMGetCurStackBase

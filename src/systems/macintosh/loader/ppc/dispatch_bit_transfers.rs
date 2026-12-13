@@ -55,6 +55,14 @@ pub(super) fn dispatch_bit_transfer_import(
         saved
     });
     match binding.dispatcher_target {
+        PpcImportDispatcherTarget::PackBits => {
+            // PackBits ($A8CF)
+            // Compresses srcBytes bytes and advances the source and destination pointer variables.
+            // PROCEDURE PackBits (VAR srcPtr, dstPtr: Ptr; srcBytes: INTEGER);
+            // Inside Macintosh Volume I (1985), the run-length format UnpackBits expands.
+            let _ = ppc_pack_bits(memory, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5] as i16);
+            Some(PpcImportAction::ReturnPreserve)
+        }
         PpcImportDispatcherTarget::UnpackBits => {
             // UnpackBits ($A8D0)
             // Expands PackBits data and advances the source and destination pointer variables.
@@ -203,6 +211,105 @@ fn ppc_global_rect_within_port_clip(
             right.saturating_sub(dx),
         )
     })
+}
+
+/// PackBits run-length encoding: a flag byte n in 0..=127 is followed by
+/// n + 1 literal bytes; n in -127..=-1 by one byte repeated 1 - n times.
+pub(super) fn ppc_pack_bits_encode(input: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(input.len() + input.len() / 128 + 1);
+    let mut index = 0;
+    while index < input.len() {
+        let mut run = 1;
+        while index + run < input.len() && run < 128 && input[index + run] == input[index] {
+            run += 1;
+        }
+        if run >= 3 {
+            output.push((1 - run as i16) as i8 as u8);
+            output.push(input[index]);
+            index += run;
+            continue;
+        }
+        let start = index;
+        while index < input.len() && index - start < 128 {
+            let repeats = index + 2 < input.len()
+                && input[index] == input[index + 1]
+                && input[index] == input[index + 2];
+            if repeats {
+                break;
+            }
+            index += 1;
+        }
+        output.push((index - start - 1) as u8);
+        output.extend_from_slice(&input[start..index]);
+    }
+    output
+}
+
+fn ppc_pack_bits(
+    memory: &mut PpcSectionMem,
+    source_variable: u32,
+    destination_variable: u32,
+    source_bytes: i16,
+) -> Option<()> {
+    if source_variable == 0 || destination_variable == 0 || source_bytes <= 0 {
+        return Some(());
+    }
+    if !ppc_memory_can_write_bytes(memory, source_variable, 4)
+        || !ppc_memory_can_write_bytes(memory, destination_variable, 4)
+    {
+        return None;
+    }
+    let source = memory.read_u32_be(source_variable)?;
+    let destination = memory.read_u32_be(destination_variable)?;
+    let input = (0..source_bytes as u32)
+        .map(|offset| memory.read_u8(source.checked_add(offset)?))
+        .collect::<Option<Vec<u8>>>()?;
+    let output = ppc_pack_bits_encode(&input);
+    if !ppc_memory_can_write_bytes(memory, destination, output.len() as u32) {
+        return None;
+    }
+    memory.write_bytes(destination, &output)?;
+    memory.write_u32_be(source_variable, source.checked_add(source_bytes as u32)?)?;
+    memory.write_u32_be(destination_variable, destination.checked_add(output.len() as u32)?)?;
+    Some(())
+}
+
+#[cfg(test)]
+mod pack_bits_tests {
+    #[test]
+    fn pack_bits_packs_runs_and_literals() {
+        // Runs of three, four and ten 0xAA between literal stretches, worked out from the format.
+        let input = [
+            0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0xAA, 0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0x22,
+            0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+        ];
+        let packed = super::ppc_pack_bits_encode(&input);
+        assert_eq!(
+            packed,
+            [0xFE, 0xAA, 0x02, 0x80, 0x00, 0x2A, 0xFD, 0xAA, 0x03, 0x80, 0x00, 0x2A, 0x22, 0xF7, 0xAA]
+        );
+    }
+
+    #[test]
+    fn pack_bits_splits_long_runs_and_literals() {
+        let mut input = vec![7u8; 300];
+        input.extend((0..200).map(|value| value as u8));
+        let packed = super::ppc_pack_bits_encode(&input);
+        let mut unpacked = Vec::new();
+        let mut index = 0;
+        while index < packed.len() {
+            let flag = packed[index] as i8;
+            index += 1;
+            if flag >= 0 {
+                unpacked.extend_from_slice(&packed[index..index + flag as usize + 1]);
+                index += flag as usize + 1;
+            } else {
+                unpacked.extend(std::iter::repeat(packed[index]).take((1 - flag as i16) as usize));
+                index += 1;
+            }
+        }
+        assert_eq!(unpacked, input);
+    }
 }
 
 fn ppc_unpack_bits(

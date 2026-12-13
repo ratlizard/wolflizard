@@ -10213,10 +10213,15 @@ impl ProcessNativeMemoryManager {
             .min_by_key(|(_, capacity)| *capacity)
             .map(|(index, _)| index)
             .or_else(|| {
+                // The master pointer freed last is handed out first. Director 4's
+                // projector (Stay Tooned!) releases an XObject's code resource
+                // and at once asks for it again with SetResLoad(false), keeping
+                // the old handle as the resource's; it must get that handle back.
                 allocator
                     .free_handle_blocks
                     .iter()
                     .enumerate()
+                    .rev()
                     .find(|(_, record)| {
                         record.ptr == 0
                             && record
@@ -10356,7 +10361,8 @@ impl ProcessNativeMemoryManager {
             .as_mut()
             .expect("native allocator remains registered");
         if let Some(index) = reusable_handle_index {
-            allocator.free_handle_blocks.swap_remove(index);
+            // `remove`, not `swap_remove`: the list stays in the order freed.
+            allocator.free_handle_blocks.remove(index);
         }
         if let Some(index) = reusable_ptr_index {
             allocator.take_ptr_block(index, required);

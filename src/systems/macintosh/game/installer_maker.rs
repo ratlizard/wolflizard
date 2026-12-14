@@ -483,6 +483,12 @@ pub(super) fn decode_installer_fork(
 ) -> Result<std::borrow::Cow<'_, [u8]>, String> {
     match method {
         0 if packed.len() == unpacked_len => Ok(std::borrow::Cow::Borrowed(packed)),
+        // A stored fork whose declared length is 0 but whose stored bytes are there: the stored
+        // bytes are the fork, and the entry's CRC16 is theirs (the caller checks it). JumpStart 3rd
+        // Grade 2001's and JumpStart 4th Grade 2001's "JumpStart ... Installer" (ST65) store "Bonus
+        // Alert" (STda/STin) this way, 742 bytes with CRC16 0xfdd2. Refusing it left the whole CD
+        // unmounted.
+        0 if unpacked_len == 0 => Ok(std::borrow::Cow::Borrowed(packed)),
         0 => Err(format!(
             "stored length {} != declared {unpacked_len}",
             packed.len()
@@ -987,6 +993,14 @@ fn sit14_update(first: usize, last: usize, code: &mut [u8; 308], freq: &mut [u16
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_fork_declared_empty_keeps_its_stored_bytes() {
+        let packed = b"stored bytes";
+        assert_eq!(decode_installer_fork(0, packed, 0).unwrap().as_ref(), packed);
+        assert_eq!(decode_installer_fork(0, packed, packed.len()).unwrap().as_ref(), packed);
+        assert!(decode_installer_fork(0, packed, 3).is_err());
+    }
 
     fn st65_nested_archive() -> Vec<u8> {
         let mut data = vec![0u8; ST65_HEADER_LEN];

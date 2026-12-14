@@ -15816,8 +15816,19 @@ fn load_app_generic<M: MemoryBus>(
     // Observed in System 7.5.3 running in BasiliskII with a Quadra 650 ROM:
     // four entries point to RAM-resident handlers and the rest point into the
     // ROM image at $4080xxxx.
+    //
+    // Vectors 2-4 (bus error, address error, illegal instruction) were among
+    // those four, at $0001EAD6-$0001EADA, and are given the ROM's default
+    // handler ($40802704) here instead. A RAM address there has a high word of
+    // $0001, and Mission T.H.I.N.K. (The Learning Company) reads the word at
+    // $0010 through a null parameter-block pointer and waits while it is 1
+    // (ioResult "in progress"): its file object's destructor waits on a block
+    // that a synchronous object never allocates. The game hung there for good. On a
+    // PowerPC Mac (SheepShaver, Power Mac 9500 ROM, Mac OS 8.6) vector 4 is
+    // $500031A4, and the game runs there; read from SheepShaver's memory with
+    // lldb on 14 December 2026. Vector 5 is replaced by the RTE stub below.
     const BOOT_EXCEPTION_VECTORS: [u32; 64] = [
-        0x40810000, 0x40810000, 0x0001EAD6, 0x0001EAD8, 0x0001EADA, 0x0001EADC, 0x408026F8,
+        0x40810000, 0x40810000, 0x40802704, 0x40802704, 0x40802704, 0x0001EADC, 0x408026F8,
         0x408026FA, 0x408026FC, 0x408026FE, 0x408099B0, 0x4088D9FE, 0x40802704, 0x40802704,
         0x40802704, 0x40802704, 0x40802704, 0x40802704, 0x40802704, 0x40802704, 0x40802704,
         0x40802704, 0x40802704, 0x40802704, 0x40802704, 0x00083C16, 0x40809B40, 0x4080A1B0,

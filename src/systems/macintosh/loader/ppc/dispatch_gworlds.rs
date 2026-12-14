@@ -192,8 +192,17 @@ pub(super) fn dispatch_gworld_import(
             }
             if ppc_hle_trace_enabled() {
                 eprintln!(
-                    "[PPC-TRACE] NewGWorld depth={} lr=${:08X} -> port=${:08X} heap=${:08X}..${:08X} err={}",
+                    "[PPC-TRACE] NewGWorld depth={} bounds={:?} ctab=${:08X} (table ${:08X}, header {:02X?}) gdevice=${:08X} flags=${:08X} lr=${:08X} -> port=${:08X} heap=${:08X}..${:08X} err={}",
                     cpu.gpr[4],
+                    ppc_read_rect(memory, cpu.gpr[5]),
+                    cpu.gpr[6],
+                    memory.read_u32_be(cpu.gpr[6]).unwrap_or(0),
+                    memory
+                        .read_u32_be(cpu.gpr[6])
+                        .filter(|table| *table != 0)
+                        .and_then(|table| ppc_memory_read_bytes(memory, table, 16)),
+                    cpu.gpr[7],
+                    cpu.gpr[8],
                     cpu.lr,
                     memory.read_u32_be(cpu.gpr[3]).unwrap_or(0),
                     *heap_cursor,

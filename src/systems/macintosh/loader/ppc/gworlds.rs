@@ -803,7 +803,15 @@ pub(crate) fn ppc_default_color_table_bytes(depth: u32) -> Option<Vec<u8>> {
 
 pub(crate) fn ppc_copy_color_table_bytes(memory: &mut PpcSectionMem, handle: u32) -> Option<Vec<u8>> {
     let table = memory.read_u32_be(handle).filter(|table| *table != 0)?;
-    let last_index = usize::from(memory.read_u16_be(table.checked_add(6)?)?);
+    let mut last_index = usize::from(memory.read_u16_be(table.checked_add(6)?)?);
+    // A ctSize of 256, one past the last of 256 entries, is taken as 255: JumpStart 4th Grade
+    // Haunted Island builds its 8-bit table in a 2,056-byte handle (256 entries) with ctSize 256
+    // and passes it to NewGWorld. The game ran on the Macs of its time, so QuickDraw took the
+    // table there; here NewGWorld returned paramErr and the game quit at once. The copy carries 255.
+    let one_past = last_index == 256;
+    if one_past {
+        last_index = 255;
+    }
     if last_index >= 256 {
         return None;
     }
@@ -812,7 +820,11 @@ pub(crate) fn ppc_copy_color_table_bytes(memory: &mut PpcSectionMem, handle: u32
             .ok()?
             .checked_mul(8)?,
     )?;
-    ppc_memory_read_bytes(memory, table, size)
+    let mut bytes = ppc_memory_read_bytes(memory, table, size)?;
+    if one_past {
+        bytes[6..8].copy_from_slice(&255u16.to_be_bytes());
+    }
+    Some(bytes)
 }
 
 #[derive(Clone)]

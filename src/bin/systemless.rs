@@ -4781,6 +4781,24 @@ fn write_memory_dump(runner: &FixtureRunner, request: &mut MemoryDumpRequest, to
         ),
         Err(error) => eprintln!("[DUMP] could not write {}: {}", request.path, error),
     }
+    // The 68k registers at the same moment, to find a loop's operands in the dump.
+    use systemless::systems::macintosh::cpu::Register;
+    let cpu = runner.cpu();
+    let registers = [
+        ("D0", Register::D0), ("D1", Register::D1), ("D2", Register::D2), ("D3", Register::D3),
+        ("D4", Register::D4), ("D5", Register::D5), ("D6", Register::D6), ("D7", Register::D7),
+        ("A0", Register::A0), ("A1", Register::A1), ("A2", Register::A2), ("A3", Register::A3),
+        ("A4", Register::A4), ("A5", Register::A5), ("A6", Register::A6), ("A7", Register::A7),
+        ("PC", Register::PC),
+    ];
+    eprintln!(
+        "[DUMP] registers {}",
+        registers
+            .iter()
+            .map(|(name, register)| format!("{name}=${:08X}", cpu.read_reg(*register)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
 }
 
 fn save_frame(frame: &VideoFrame, ticks: u32, num: usize) {

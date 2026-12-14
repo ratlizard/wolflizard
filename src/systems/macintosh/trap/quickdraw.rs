@@ -17903,10 +17903,25 @@ impl super::TrapDispatcher {
         }
 
         let palette_handle = self.window_palette_handle_exact(window);
+        // The front window is the first visible window in the window list,
+        // the one FrontWindow returns, as well as the active window. They
+        // differ after BringToFront, which reorders the list without changing
+        // activation (Macintosh Toolbox Essentials (1992), p. 4-90). Mission
+        // T.H.I.N.K. creates its movie window behind the other, shows it,
+        // brings it to the front and activates its palette; checking only the
+        // active window left the screen's color table black for the movie.
+        let list_front = self.front_window_for_trap(bus);
         if window != self.front_window
+            && window != list_front
             && (palette_handle == 0
                 || palette_handle != self.window_palette_handle(self.front_window))
         {
+            if trace_palette_enabled() {
+                eprintln!(
+                    "[PALETTE]   not applied: window=${:08X} is not the front window ${:08X} (palette=${:08X})",
+                    window, self.front_window, palette_handle
+                );
+            }
             return;
         }
         if palette_handle == 0 {

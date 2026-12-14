@@ -5723,8 +5723,9 @@ impl super::TrapDispatcher {
                 };
 
                 eprintln!(
-                    "[WINDOW] NewCWindow: bounds=({},{},{},{}) procID={} visible={} title=\"{}\"",
-                    wind_top, wind_left, wind_bottom, wind_right, wind_proc_id, visible, wind_title
+                    "[WINDOW] NewCWindow: bounds=({},{},{},{}) procID={} visible={} title=\"{}\" behind=${:08X}",
+                    wind_top, wind_left, wind_bottom, wind_right, wind_proc_id, visible, wind_title,
+                    bus.read_long(sp + 6)
                 );
 
                 // Honor wStorage same as NewWindow above.

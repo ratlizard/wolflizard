@@ -1591,7 +1591,7 @@ pub enum PpcImportDispatcherTarget {
 }
 
 /// Open Transport's CFM client libraries, including Carbon's namespace.
-fn ppc_is_open_transport_library(library_name: &str) -> bool {
+pub(crate) fn ppc_is_open_transport_library(library_name: &str) -> bool {
     matches!(
         library_name,
         "OTClientLib"

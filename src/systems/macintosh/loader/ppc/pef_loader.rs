@@ -319,7 +319,15 @@ fn ppc_plan_initial_cfm_libraries(
     // GameSprockets are system libraries implemented by the native dispatcher.
     // Installer copies can require on-disk CFM initialization metadata that is
     // not present when the archive is expanded into the in-memory launch VFS.
-    fragments.retain(|fragment| !ppc_is_native_gamesprocket_library(&fragment.name));
+    // Open Transport is system software too, with its own implementation here.
+    // JumpStart 4th Grade 2001's CD carries Open Transport 1.1.1 in the AT&T
+    // WorldNet installer's folder; OTUtilityLib's initialization there calls
+    // PrivateInterfaceLib's SetEmulatorRegister and stopped the game after 31
+    // instructions.
+    fragments.retain(|fragment| {
+        !ppc_is_native_gamesprocket_library(&fragment.name)
+            && !ppc_is_open_transport_library(&fragment.name)
+    });
     fragments.sort_by(|left, right| {
         left.name
             .to_ascii_lowercase()

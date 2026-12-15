@@ -3129,15 +3129,23 @@ impl super::TrapDispatcher {
         }
     }
 
-    fn draw_standard_file_get_list(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_standard_file_list(
         &self,
         bus: &mut MacMemoryBus,
-        tracking: &StandardFileGetTrackingState,
+        bounds: (i16, i16, i16, i16),
+        list_rect: (i16, i16, i16, i16),
+        scroll_rect: (i16, i16, i16, i16),
+        entries: &[super::dispatch::StandardFileGetEntry],
+        first_visible: usize,
+        visible_rows: usize,
+        selected_index: Option<usize>,
+        dim_non_directories: bool,
     ) {
         let (screen_base, row_bytes, screen_width, screen_height, pixel_size) =
             self.get_screen_params();
-        let (dialog_top, dialog_left, _, _) = tracking.bounds;
-        let (list_top, list_left, list_bottom, list_right) = STANDARD_FILE_GET_LIST_RECT;
+        let (dialog_top, dialog_left, _, _) = bounds;
+        let (list_top, list_left, list_bottom, list_right) = list_rect;
         let top = dialog_top + list_top;
         let left = dialog_left + list_left;
         let bottom = dialog_top + list_bottom;
@@ -3209,16 +3217,18 @@ impl super::TrapDispatcher {
             true,
         );
 
-        let first_visible = Self::standard_file_get_first_visible_index(tracking);
-        let visible_rows = Self::standard_file_get_visible_rows();
         for row in 0..visible_rows {
             let index = first_visible + row;
-            let Some(entry) = tracking.entries.get(index) else {
+            let Some(entry) = entries.get(index) else {
                 break;
             };
             let row_top = top + 2 + (row as i16 * STANDARD_FILE_GET_ROW_HEIGHT);
             let row_bottom = (row_top + STANDARD_FILE_GET_ROW_HEIGHT).min(bottom - 1);
-            let selected = index == tracking.selected;
+            // Mac OS 8.1 lists documents in the save dialog dimmed and never
+            // selects them; only folders can be chosen (Basilisk II capture
+            // tests/toolbox-showcase/reference/basiliskii-68k/overview-12-save.png).
+            let dimmed = dim_non_directories && !entry.is_directory;
+            let selected = !dimmed && selected_index == Some(index);
             if selected {
                 Self::fb_fill_rect(
                     bus,
@@ -3234,9 +3244,33 @@ impl super::TrapDispatcher {
                     true,
                 );
             }
-            self.draw_standard_file_entry_icon(bus, left + 4, row_top + 1, entry.is_directory, selected, None);
+            let gray_index = (dimmed && pixel_size == 8).then(|| self.disabled_gray_index());
+            self.draw_standard_file_entry_icon(
+                bus,
+                left + 4,
+                row_top + 1,
+                entry.is_directory,
+                selected,
+                gray_index,
+            );
             let text = Self::standard_file_get_display_name(&entry.display_name);
-            if selected {
+            if let Some(gray_index) = gray_index {
+                Self::fb_draw_string_styled_index(
+                    bus,
+                    screen_base,
+                    row_bytes,
+                    pixel_size,
+                    screen_width,
+                    screen_height,
+                    left + 20,
+                    row_top + 11,
+                    &text,
+                    0,
+                    12,
+                    0,
+                    gray_index,
+                );
+            } else if selected {
                 Self::fb_draw_string_styled_ink(
                     bus,
                     screen_base,
@@ -3266,22 +3300,43 @@ impl super::TrapDispatcher {
                     0,
                     12,
                 );
+                // Below 8 bits there is no grey ink: dim with the grey
+                // pattern, as disabled button titles are.
+                if dimmed {
+                    let text_w = Self::fb_measure_string(&text, 0, 12);
+                    self.dim_rect(bus, row_top + 1, left + 4, row_bottom, left + 20 + text_w);
+                }
             }
         }
-        let max = tracking
-            .entries
-            .len()
-            .saturating_sub(Self::standard_file_get_visible_rows());
+        let max = entries.len().saturating_sub(visible_rows);
         self.draw_scroll_bar(
             bus,
-            dialog_top + STANDARD_FILE_GET_SCROLL_RECT.0,
-            dialog_left + STANDARD_FILE_GET_SCROLL_RECT.1,
-            dialog_top + STANDARD_FILE_GET_SCROLL_RECT.2,
-            dialog_left + STANDARD_FILE_GET_SCROLL_RECT.3,
-            Self::standard_file_get_first_visible_index(tracking) as i16,
+            dialog_top + scroll_rect.0,
+            dialog_left + scroll_rect.1,
+            dialog_top + scroll_rect.2,
+            dialog_left + scroll_rect.3,
+            first_visible.min(i16::MAX as usize) as i16,
             0,
             max.min(i16::MAX as usize) as i16,
             if max == 0 { 255 } else { 0 },
+        );
+    }
+
+    fn draw_standard_file_get_list(
+        &self,
+        bus: &mut MacMemoryBus,
+        tracking: &StandardFileGetTrackingState,
+    ) {
+        self.draw_standard_file_list(
+            bus,
+            tracking.bounds,
+            STANDARD_FILE_GET_LIST_RECT,
+            STANDARD_FILE_GET_SCROLL_RECT,
+            &tracking.entries,
+            Self::standard_file_get_first_visible_index(tracking),
+            Self::standard_file_get_visible_rows(),
+            Some(tracking.selected),
+            false,
         );
     }
 
@@ -3961,187 +4016,16 @@ impl super::TrapDispatcher {
         bus: &mut MacMemoryBus,
         tracking: &StandardFilePutTrackingState,
     ) {
-        let (screen_base, row_bytes, screen_width, screen_height, pixel_size) =
-            self.get_screen_params();
-        let (dialog_top, dialog_left, _, _) = tracking.bounds;
-        let (list_top, list_left, list_bottom, list_right) = STANDARD_FILE_PUT_LIST_RECT;
-        let top = dialog_top + list_top;
-        let left = dialog_left + list_left;
-        let bottom = dialog_top + list_bottom;
-        let right = dialog_left + list_right;
-
-        Self::fb_fill_rect(
+        self.draw_standard_file_list(
             bus,
-            screen_base,
-            row_bytes,
-            pixel_size,
-            screen_width,
-            screen_height,
-            top,
-            left,
-            bottom,
-            right,
-            false,
-        );
-        Self::fb_fill_rect(
-            bus,
-            screen_base,
-            row_bytes,
-            pixel_size,
-            screen_width,
-            screen_height,
-            top,
-            left,
-            top + 1,
-            right,
+            tracking.bounds,
+            STANDARD_FILE_PUT_LIST_RECT,
+            STANDARD_FILE_PUT_SCROLL_RECT,
+            &tracking.entries,
+            Self::standard_file_put_first_visible_index(tracking),
+            Self::standard_file_put_visible_rows(),
+            tracking.selected,
             true,
-        );
-        Self::fb_fill_rect(
-            bus,
-            screen_base,
-            row_bytes,
-            pixel_size,
-            screen_width,
-            screen_height,
-            bottom - 1,
-            left,
-            bottom,
-            right,
-            true,
-        );
-        Self::fb_fill_rect(
-            bus,
-            screen_base,
-            row_bytes,
-            pixel_size,
-            screen_width,
-            screen_height,
-            top,
-            left,
-            bottom,
-            left + 1,
-            true,
-        );
-        Self::fb_fill_rect(
-            bus,
-            screen_base,
-            row_bytes,
-            pixel_size,
-            screen_width,
-            screen_height,
-            top,
-            right - 1,
-            bottom,
-            right,
-            true,
-        );
-
-        let first_visible = Self::standard_file_put_first_visible_index(tracking);
-        for row in 0..Self::standard_file_put_visible_rows() {
-            let index = first_visible + row;
-            let Some(entry) = tracking.entries.get(index) else {
-                break;
-            };
-            let row_top = top + 2 + (row as i16 * STANDARD_FILE_GET_ROW_HEIGHT);
-            let row_bottom = (row_top + STANDARD_FILE_GET_ROW_HEIGHT).min(bottom - 1);
-            // Mac OS 8.1 lists documents in the save dialog dimmed and never
-            // selects them; only folders can be chosen (Basilisk II capture
-            // tests/toolbox-showcase/reference/basiliskii-68k/overview-12-save.png).
-            let dimmed = !entry.is_directory;
-            let selected = !dimmed && tracking.selected == Some(index);
-            if selected {
-                Self::fb_fill_rect(
-                    bus,
-                    screen_base,
-                    row_bytes,
-                    pixel_size,
-                    screen_width,
-                    screen_height,
-                    row_top,
-                    left + 2,
-                    row_bottom,
-                    right - 2,
-                    true,
-                );
-            }
-            let gray_index = (dimmed && pixel_size == 8).then(|| self.disabled_gray_index());
-            self.draw_standard_file_entry_icon(
-                bus,
-                left + 4,
-                row_top + 1,
-                entry.is_directory,
-                selected,
-                gray_index,
-            );
-            let text = Self::standard_file_get_display_name(&entry.display_name);
-            if let Some(gray_index) = gray_index {
-                Self::fb_draw_string_styled_index(
-                    bus,
-                    screen_base,
-                    row_bytes,
-                    pixel_size,
-                    screen_width,
-                    screen_height,
-                    left + 20,
-                    row_top + 11,
-                    &text,
-                    0,
-                    12,
-                    0,
-                    gray_index,
-                );
-            } else if selected {
-                Self::fb_draw_string_styled_ink(
-                    bus,
-                    screen_base,
-                    row_bytes,
-                    pixel_size,
-                    screen_width,
-                    screen_height,
-                    left + 20,
-                    row_top + 11,
-                    &text,
-                    0,
-                    12,
-                    0,
-                    false,
-                );
-            } else {
-                Self::fb_draw_string(
-                    bus,
-                    screen_base,
-                    row_bytes,
-                    pixel_size,
-                    screen_width,
-                    screen_height,
-                    left + 20,
-                    row_top + 11,
-                    &text,
-                    0,
-                    12,
-                );
-                // Below 8 bits there is no grey ink: dim with the grey
-                // pattern, as disabled button titles are.
-                if dimmed {
-                    let text_w = Self::fb_measure_string(&text, 0, 12);
-                    self.dim_rect(bus, row_top + 1, left + 4, row_bottom, left + 20 + text_w);
-                }
-            }
-        }
-        let max = tracking
-            .entries
-            .len()
-            .saturating_sub(Self::standard_file_put_visible_rows());
-        self.draw_scroll_bar(
-            bus,
-            dialog_top + STANDARD_FILE_PUT_SCROLL_RECT.0,
-            dialog_left + STANDARD_FILE_PUT_SCROLL_RECT.1,
-            dialog_top + STANDARD_FILE_PUT_SCROLL_RECT.2,
-            dialog_left + STANDARD_FILE_PUT_SCROLL_RECT.3,
-            first_visible.min(i16::MAX as usize) as i16,
-            0,
-            max.min(i16::MAX as usize) as i16,
-            if max == 0 { 255 } else { 0 },
         );
     }
 
@@ -6994,6 +6878,78 @@ impl super::TrapDispatcher {
             (9 | 0x1A | 0x18 | 0x10 | 0x14 | 0x17, _) => -50,
             _ => 0, // Other Component Manager protocols retain their existing dispatch.
         }
+    }
+
+    /// Whether `MoviesTask(movie, _)` at the current guest tick is a pure
+    /// host/RAM no-op (every movie is already serviced for this tick with no
+    /// pending frame render or finish transition, and `record_movie_error`
+    /// already holds the resulting error).
+    pub(crate) fn movies_task_is_noop(&self, bus: &MacMemoryBus, movie: u32) -> bool {
+        let now = bus.read_long(0x016A);
+        if now != self.current_tick() {
+            return false;
+        }
+        let err = if movie == 0 || self.movie_states.contains_key(&movie) {
+            0
+        } else {
+            QUICKTIME_INVALID_MOVIE
+        };
+        if self.movie_error != err || (err != 0 && self.movie_sticky_error == 0) {
+            return false;
+        }
+        const TIME_DENOMINATOR: i128 = 60 * 65536;
+        self.movie_states.values().all(|state| {
+            if state.last_service_tick != Some(now) {
+                return false;
+            }
+            if !state.active || state.rate == 0 {
+                return true;
+            }
+            if state.subunit_time < 0
+                || state.subunit_time >= TIME_DENOMINATOR
+                || state.current_time < 0
+                || state.current_time >= state.duration
+            {
+                return false;
+            }
+            let Some(media) = state.media.as_ref() else {
+                return true;
+            };
+            if media.samples.is_empty() || !matches!(&media.codec, b"cvid" | b"rle " | b"smc ") {
+                return true;
+            }
+            let media_time = if state.time_scale > 0 {
+                ((state.current_time as i64 * media.time_scale as i64) / state.time_scale as i64)
+                    as u32
+            } else {
+                state.current_time.max(0) as u32
+            };
+            match media.sample_for_time(media_time) {
+                Some(target) => state.rendered_sample == Some(target),
+                None => true,
+            }
+        })
+    }
+
+    pub(crate) fn movie_idle_snapshot(
+        &self,
+    ) -> (i16, i16, Vec<(u32, bool, i32, i32, Option<u32>, Option<usize>)>) {
+        let mut states: Vec<_> = self
+            .movie_states
+            .iter()
+            .map(|(&handle, state)| {
+                (
+                    handle,
+                    state.active,
+                    state.rate,
+                    state.current_time,
+                    state.last_service_tick,
+                    state.rendered_sample,
+                )
+            })
+            .collect();
+        states.sort_unstable_by_key(|entry| entry.0);
+        (self.movie_error, self.movie_sticky_error, states)
     }
 
     /// Advance the clock of every active, playing movie by the real guest
@@ -14900,13 +14856,6 @@ impl super::TrapDispatcher {
                     );
                 }
                 match selector {
-                    // PROCEDURE LActivate(act: BOOLEAN;
-                    //                     lHandle: ListHandle);
-                    // IM:IV-269. Stack: sel(2) + lHandle(4) + act(2)
-                    // = 8 bytes.
-                    0x0000 => {
-                        cpu.write_reg(Register::A7, sp + 8);
-                    }
                     // FUNCTION LAddColumn(count, colNum: INTEGER;
                     //                     lHandle: ListHandle): INTEGER;
                     // IM:IV-269. Stack: sel(2) + lHandle(4) + colNum(2)
@@ -14916,140 +14865,11 @@ impl super::TrapDispatcher {
                         bus.write_word(sp + 10, 0);
                         cpu.write_reg(Register::A7, sp + 10);
                     }
-                    // FUNCTION LAddRow(count, rowNum: INTEGER;
-                    //                  lHandle: ListHandle): INTEGER;
-                    // IM:IV-269. Same shape as LAddColumn.
-                    0x0008 => {
-                        bus.write_word(sp + 10, 0);
-                        cpu.write_reg(Register::A7, sp + 10);
-                    }
-                    // PROCEDURE LAddToCell(dataPtr: Ptr;
-                    //                      dataLen: INTEGER;
-                    //                      theCell: Cell;
-                    //                      lHandle: ListHandle);
-                    // IM:IV-269 + MTb 4-82. Stack: sel(2) + lHandle(4)
-                    // + theCell(4) + dataLen(2) + dataPtr(4) = 16.
-                    0x000C => {
-                        cpu.write_reg(Register::A7, sp + 16);
-                    }
-                    // PROCEDURE LAutoScroll(lHandle: ListHandle);
-                    // IM:IV-269. Stack: sel(2) + lHandle(4) = 6.
-                    0x0010 => {
-                        cpu.write_reg(Register::A7, sp + 6);
-                    }
-                    // PROCEDURE LCellSize(cSize: Point;
-                    //                     lHandle: ListHandle);
-                    // IM:IV-269. Stack: sel(2) + lHandle(4) + cSize(4)
-                    // = 10.
-                    0x0014 => {
-                        cpu.write_reg(Register::A7, sp + 10);
-                    }
-                    // FUNCTION LClick(pt: Point; modifiers: INTEGER;
-                    //                 lHandle: ListHandle): BOOLEAN;
-                    // IM:IV-269 + MTb 4-78. Stack: sel(2) + lHandle(4)
-                    // + modifiers(2) + pt(4) + result(2) = 14; pop 12,
-                    // result@SP+12. No list, no double-click → FALSE.
-                    0x0018 => {
-                        bus.write_word(sp + 12, 0);
-                        cpu.write_reg(Register::A7, sp + 12);
-                    }
-                    // PROCEDURE LClrCell(theCell: Cell;
-                    //                    lHandle: ListHandle);
-                    // IM:IV-269. Stack: sel(2) + lHandle(4) + theCell(4)
-                    // = 10.
-                    0x001C => {
-                        cpu.write_reg(Register::A7, sp + 10);
-                    }
                     // PROCEDURE LDelColumn(count, colNum: INTEGER;
                     //                      lHandle: ListHandle);
                     // IM:IV-269. Stack: sel(2) + lHandle(4) + colNum(2)
                     // + count(2) = 10.
                     0x0020 => {
-                        cpu.write_reg(Register::A7, sp + 10);
-                    }
-                    // PROCEDURE LDelRow(count, rowNum: INTEGER;
-                    //                   lHandle: ListHandle);
-                    // IM:IV-269. Same shape as LDelColumn.
-                    0x0024 => {
-                        cpu.write_reg(Register::A7, sp + 10);
-                    }
-                    // PROCEDURE LDispose(lHandle: ListHandle);
-                    // IM:IV-269. Stack: sel(2) + lHandle(4) = 6.
-                    0x0028 => {
-                        let list_handle = bus.read_long(sp + 2);
-                        let list_ptr = Self::list_record_ptr(bus, list_handle);
-                        let cells_handle = if list_ptr != 0 {
-                            bus.read_long(list_ptr + Self::LIST_CELLS_OFFSET)
-                        } else {
-                            0
-                        };
-                        let (v_scroll, h_scroll) = if list_ptr != 0 {
-                            (
-                                bus.read_long(list_ptr + Self::LIST_VSCROLL_OFFSET),
-                                bus.read_long(list_ptr + Self::LIST_HSCROLL_OFFSET),
-                            )
-                        } else {
-                            (0, 0)
-                        };
-                        self.list_states.remove_record(list_handle);
-                        self.dispose_control_handle(bus, v_scroll);
-                        self.dispose_control_handle(bus, h_scroll);
-                        if list_ptr != 0 {
-                            bus.free(list_ptr);
-                            self.untrack_handle_ptr(list_ptr);
-                        }
-                        let cells_ptr = if cells_handle != 0 {
-                            bus.read_long(cells_handle)
-                        } else {
-                            0
-                        };
-                        if cells_ptr != 0 {
-                            bus.free(cells_ptr);
-                            self.untrack_handle_ptr(cells_ptr);
-                        }
-                        if cells_handle != 0 {
-                            bus.free(cells_handle);
-                        }
-                        if list_handle != 0 {
-                            bus.free(list_handle);
-                        }
-                        cpu.write_reg(Register::A7, sp + 6);
-                    }
-                    // PROCEDURE LDoDraw(drawIt: BOOLEAN;
-                    //                   lHandle: ListHandle);
-                    // IM:IV-269 + MTb 4-83 (alias LSetDrawingMode).
-                    // Stack: sel(2) + lHandle(4) + drawIt(2) = 8.
-                    0x002C => {
-                        let list_handle = bus.read_long(sp + 2);
-                        let draw_it = Self::stack_bool_slot(bus, sp + 6);
-                        self.list_states.with_record_mut(list_handle, |state| {
-                            state.draw_enabled = draw_it;
-                        });
-                        let list_ptr = Self::list_record_ptr(bus, list_handle);
-                        if list_ptr != 0 {
-                            for offset in [Self::LIST_VSCROLL_OFFSET, Self::LIST_HSCROLL_OFFSET] {
-                                let handle = bus.read_long(list_ptr + offset);
-                                let control = if handle != 0 {
-                                    bus.read_long(handle)
-                                } else {
-                                    0
-                                };
-                                if control != 0 && draw_it {
-                                    // LDoDraw(FALSE) disables cell drawing, not
-                                    // control visibility (IM IV-275). Mac OS 8.1
-                                    // leaves contrlVis set until HideControl.
-                                    bus.write_byte(control + 16, 255);
-                                    self.draw_control(cpu, bus, control);
-                                }
-                            }
-                        }
-                        cpu.write_reg(Register::A7, sp + 8);
-                    }
-                    // PROCEDURE LDraw(theCell: Cell;
-                    //                 lHandle: ListHandle);
-                    // IM:IV-269. Stack: sel(2) + lHandle(4) + theCell(4)
-                    // = 10.
-                    0x0030 => {
                         cpu.write_reg(Register::A7, sp + 10);
                     }
                     // PROCEDURE LFind(VAR offset, len: INTEGER;
@@ -15073,226 +14893,6 @@ impl super::TrapDispatcher {
                             bus.write_word(len_ptr, 0);
                         }
                         cpu.write_reg(Register::A7, sp + 18);
-                    }
-                    // PROCEDURE LGetCell(dataPtr: Ptr;
-                    //                    VAR dataLen: INTEGER;
-                    //                    theCell: Cell;
-                    //                    lHandle: ListHandle);
-                    // IM:IV-263, 269. Stack: sel(2) + lHandle(4)
-                    // + theCell(4) + dataLen ptr(4) + dataPtr(4) = 18.
-                    // No cell data → write 0 to *dataLen.
-                    0x0038 => {
-                        let datalen_ptr = bus.read_long(sp + 10);
-                        if datalen_ptr != 0 {
-                            bus.write_word(datalen_ptr, 0);
-                        }
-                        cpu.write_reg(Register::A7, sp + 18);
-                    }
-                    // FUNCTION LGetSelect(next: BOOLEAN;
-                    //                     VAR theCell: Cell;
-                    //                     lHandle: ListHandle): BOOLEAN;
-                    // IM:IV-263, 269. Stack: sel(2) + lHandle(4)
-                    // + theCell ptr(4) + next(2) + result(2) = 14;
-                    // pop 12, result@SP+12. No selection → FALSE.
-                    0x003C => {
-                        bus.write_word(sp + 12, 0);
-                        cpu.write_reg(Register::A7, sp + 12);
-                    }
-                    // FUNCTION LLastClick(lHandle: ListHandle): Cell;
-                    // IM:IV-263, 269. Stack: sel(2) + lHandle(4)
-                    // + result(4) = 10; pop 6, result@SP+6 (Cell long).
-                    // No prior click → write Cell(-1,-1) = 0xFFFF_FFFF.
-                    0x0040 => {
-                        bus.write_long(sp + 6, 0xFFFF_FFFF);
-                        cpu.write_reg(Register::A7, sp + 6);
-                    }
-                    // FUNCTION LNew(rView, dataBounds: Rect;
-                    //               cSize: Point; theProc: INTEGER;
-                    //               theWindow: WindowPtr;
-                    //               drawIt, hasGrow, scrollHoriz,
-                    //               scrollVert: BOOLEAN): ListHandle;
-                    // IM:IV-269 + MTb 4-70. Rects pass by REFERENCE
-                    // (4-byte ptr) per the QuickDraw Toolbox-wide
-                    // convention reaffirmed by PtInRect at
-                    // quickdraw.rs:1654. Stack: sel(2) + scrollVert(2)
-                    // + scrollHoriz(2) + hasGrow(2) + drawIt(2)
-                    // + theWindow(4) + theProc(2) + cSize(4)
-                    // + dataBounds ptr(4) + rView ptr(4) + result(4)
-                    // = 32; pop 28, result@SP+28 (long, ListHandle).
-                    // Pack1 now mirrors the Pack0 list-record setup so
-                    // callers can obtain a live list handle.
-                    0x0044 => {
-                        let scroll_v = Self::stack_bool_slot(bus, sp + 2);
-                        let scroll_h = Self::stack_bool_slot(bus, sp + 4);
-                        let has_grow = Self::stack_bool_slot(bus, sp + 6);
-                        let draw_it = Self::stack_bool_slot(bus, sp + 8);
-                        let window = bus.read_long(sp + 10);
-                        let proc_id = bus.read_word(sp + 14) as i16;
-                        let cell_size = Self::read_stack_point(bus, sp + 16);
-                        let data_bounds_ptr = bus.read_long(sp + 20);
-                        let view_rect_ptr = bus.read_long(sp + 24);
-                        let result_addr = sp + 28;
-
-                        let view_rect = Self::read_rect_ptr(bus, view_rect_ptr);
-                        let data_bounds = Self::read_rect_ptr(bus, data_bounds_ptr);
-                        let resolved_cell_size =
-                            self.compute_list_cell_size(view_rect, data_bounds, cell_size);
-                        let visible = Self::compute_list_visible_rect(
-                            view_rect,
-                            data_bounds,
-                            resolved_cell_size,
-                        );
-
-                        let list_ptr = bus.alloc(Self::LIST_RECORD_SIZE);
-                        let list_handle = bus.alloc(4);
-                        let cells_handle = bus.alloc(4);
-
-                        let list_def_proc_handle = self
-                            .find_or_load_resource_any(bus, *b"LDEF", proc_id)
-                            .map(|(_, ptr)| {
-                                self.get_or_create_resource_handle(bus, *b"LDEF", proc_id, ptr)
-                            })
-                            .unwrap_or(0);
-
-                        if list_handle != 0 {
-                            bus.write_long(list_handle, list_ptr);
-                        }
-                        if cells_handle != 0 {
-                            bus.write_long(cells_handle, 0);
-                        }
-
-                        let state = super::dispatch::ListState {
-                            handle: list_handle,
-                            cells_handle,
-                            view_rect,
-                            data_bounds,
-                            cell_size: resolved_cell_size,
-                            visible,
-                            port: window,
-                            draw_enabled: draw_it,
-                            active: true,
-                            cells: std::collections::HashMap::new(),
-                            selected: std::collections::BTreeSet::new(),
-                            last_click: Self::list_no_click_cell(),
-                            last_click_tick: 0,
-                            definition: 0,
-                            definition_messages: Default::default(),
-                        };
-
-                        let (v_scroll, v_scroll_ptr) = if scroll_v {
-                            self.create_list_scrollbar(bus, &state, true)
-                        } else {
-                            (0, 0)
-                        };
-                        let (h_scroll, h_scroll_ptr) = if scroll_h {
-                            self.create_list_scrollbar(bus, &state, false)
-                        } else {
-                            (0, 0)
-                        };
-
-                        if list_ptr != 0 {
-                            Self::write_rect_words(
-                                bus,
-                                list_ptr + Self::LIST_RVIEW_OFFSET,
-                                view_rect,
-                            );
-                            bus.write_long(list_ptr + Self::LIST_PORT_OFFSET, window);
-                            Self::write_point_words(
-                                bus,
-                                list_ptr + Self::LIST_INDENT_OFFSET,
-                                (0, 0),
-                            );
-                            Self::write_point_words(
-                                bus,
-                                list_ptr + Self::LIST_CELL_SIZE_OFFSET,
-                                resolved_cell_size,
-                            );
-                            Self::write_rect_words(
-                                bus,
-                                list_ptr + Self::LIST_VISIBLE_OFFSET,
-                                visible,
-                            );
-                            bus.write_long(list_ptr + Self::LIST_VSCROLL_OFFSET, v_scroll);
-                            bus.write_long(list_ptr + Self::LIST_HSCROLL_OFFSET, h_scroll);
-                            bus.write_byte(list_ptr + Self::LIST_SEL_FLAGS_OFFSET, 0);
-                            bus.write_byte(list_ptr + Self::LIST_ACTIVE_OFFSET, 1);
-                            bus.write_byte(list_ptr + Self::LIST_RESERVED_OFFSET, 0);
-                            bus.write_byte(list_ptr + Self::LIST_FLAGS_OFFSET, 0);
-                            bus.write_long(list_ptr + Self::LIST_CLICK_TIME_OFFSET, 0);
-                            Self::write_point_words(
-                                bus,
-                                list_ptr + Self::LIST_CLICK_LOC_OFFSET,
-                                (-32768, -32768),
-                            );
-                            Self::write_point_words(
-                                bus,
-                                list_ptr + Self::LIST_MOUSE_LOC_OFFSET,
-                                (-1, -1),
-                            );
-                            bus.write_long(list_ptr + Self::LIST_CLICK_LOOP_OFFSET, 0);
-                            Self::write_point_words(
-                                bus,
-                                list_ptr + Self::LIST_LAST_CLICK_OFFSET,
-                                (-1, -1),
-                            );
-                            bus.write_long(list_ptr + Self::LIST_REFCON_OFFSET, 0);
-                            bus.write_long(
-                                list_ptr + Self::LIST_DEF_PROC_OFFSET,
-                                list_def_proc_handle,
-                            );
-                            bus.write_long(list_ptr + Self::LIST_USER_HANDLE_OFFSET, 0);
-                            Self::write_rect_words(
-                                bus,
-                                list_ptr + Self::LIST_DATA_BOUNDS_OFFSET,
-                                data_bounds,
-                            );
-                            bus.write_long(list_ptr + Self::LIST_CELLS_OFFSET, cells_handle);
-                            let rows = (data_bounds.2 - data_bounds.0).max(0) as i32;
-                            let cols = (data_bounds.3 - data_bounds.1).max(0) as i32;
-                            bus.write_word(
-                                list_ptr + Self::LIST_MAX_INDEX_OFFSET,
-                                rows.saturating_mul(cols).saturating_mul(2) as u16,
-                            );
-                            bus.write_word(list_ptr + Self::LIST_CELL_ARRAY_OFFSET, 0);
-                        }
-
-                        if list_handle != 0 {
-                            self.list_states.insert_record(list_handle, state);
-                        }
-                        if draw_it {
-                            if v_scroll_ptr != 0 {
-                                self.draw_control(cpu, bus, v_scroll_ptr);
-                            }
-                            if h_scroll_ptr != 0 {
-                                self.draw_control(cpu, bus, h_scroll_ptr);
-                            }
-                        }
-
-                        if trace_list_manager_enabled() {
-                            eprintln!(
-                                "[LIST] LNew handle=${:08X} ptr=${:08X} proc={} draw={} grow={} scroll_h={} scroll_v={} view=({},{},{},{}) bounds=({},{},{},{}) cell=({}, {})",
-                                list_handle,
-                                list_ptr,
-                                proc_id,
-                                draw_it,
-                                has_grow,
-                                scroll_h,
-                                scroll_v,
-                                view_rect.0,
-                                view_rect.1,
-                                view_rect.2,
-                                view_rect.3,
-                                data_bounds.0,
-                                data_bounds.1,
-                                data_bounds.2,
-                                data_bounds.3,
-                                resolved_cell_size.0,
-                                resolved_cell_size.1,
-                            );
-                        }
-
-                        bus.write_long(result_addr, list_handle);
-                        cpu.write_reg(Register::A7, result_addr);
                     }
                     // FUNCTION LNextCell(hNext, vNext: BOOLEAN;
                     //                    VAR theCell: Cell;
@@ -15326,47 +14926,6 @@ impl super::TrapDispatcher {
                         }
                         cpu.write_reg(Register::A7, sp + 14);
                     }
-                    // PROCEDURE LScroll(dCols, dRows: INTEGER;
-                    //                   lHandle: ListHandle);
-                    // IM:IV-263, 269. Stack: sel(2) + lHandle(4)
-                    // + dRows(2) + dCols(2) = 10.
-                    0x0050 => {
-                        let list_handle = bus.read_long(sp + 2);
-                        let d_rows = bus.read_word(sp + 6) as i16;
-                        let d_cols = bus.read_word(sp + 8) as i16;
-                        // "LScroll ... scrolls the list ... and redraws the
-                        // cells that scroll into view" — Inside Macintosh
-                        // Volume IV, p. IV-269. Moving the origin without
-                        // redrawing leaves the previously visible cells on
-                        // screen, so a scrolled list looks frozen: the scroll
-                        // bar and the list's own state advance while the
-                        // picture does not.
-                        //
-                        // Cythera's portrait picker is a one-cell view onto a
-                        // 3x2 list, so every portrait past the first is only
-                        // ever reachable by scrolling, and none of them
-                        // appeared.
-                        let mut draw_state = None;
-                        self.list_states.with_record_mut(list_handle, |state| {
-                            let before = state.visible;
-                            Self::set_list_visible_origin(
-                                state,
-                                state.visible.0.saturating_add(d_rows),
-                                state.visible.1.saturating_add(d_cols),
-                            );
-                            Self::sync_list_state_to_guest(bus, list_handle, state);
-                            if state.draw_enabled && state.visible != before {
-                                draw_state = Some(state.clone());
-                            }
-                        });
-                        if let Some(state) = draw_state {
-                            if self.draw_list_with_ldef(cpu, bus, list_handle, &state, None, 10) {
-                                return Some(Ok(()));
-                            }
-                            self.draw_list_fallback(cpu, bus, &state, None);
-                        }
-                        cpu.write_reg(Register::A7, sp + 10);
-                    }
                     // FUNCTION LSearch(dataPtr: Ptr; dataLen: INTEGER;
                     //                  searchProc: Ptr;
                     //                  VAR theCell: Cell;
@@ -15379,74 +14938,6 @@ impl super::TrapDispatcher {
                     0x0054 => {
                         bus.write_word(sp + 20, 0);
                         cpu.write_reg(Register::A7, sp + 20);
-                    }
-                    // PROCEDURE LSetCell(dataPtr: Ptr;
-                    //                    dataLen: INTEGER;
-                    //                    theCell: Cell;
-                    //                    lHandle: ListHandle);
-                    // IM:IV-263, 269. Stack: sel(2) + lHandle(4)
-                    // + theCell(4) + dataLen(2) + dataPtr(4) = 16.
-                    0x0058 => {
-                        cpu.write_reg(Register::A7, sp + 16);
-                    }
-                    // PROCEDURE LSetSelect(setIt: BOOLEAN;
-                    //                      theCell: Cell;
-                    //                      lHandle: ListHandle);
-                    // IM:IV-263, 269. Stack: sel(2) + lHandle(4)
-                    // + theCell(4) + setIt(2) = 12.
-                    0x005C => {
-                        cpu.write_reg(Register::A7, sp + 12);
-                    }
-                    // PROCEDURE LSize(listWidth, listHeight: INTEGER;
-                    //                 lHandle: ListHandle);
-                    // IM:IV-263, 269. Stack: sel(2) + lHandle(4)
-                    // + listHeight(2) + listWidth(2) = 10.
-                    0x0060 => {
-                        let list_handle = bus.read_long(sp + 2);
-                        let height = bus.read_word(sp + 6) as i16;
-                        let width = bus.read_word(sp + 8) as i16;
-                        self.list_states.with_record_mut(list_handle, |state| {
-                            let old_origin = (state.visible.0, state.visible.1);
-                            state.view_rect.2 = state.view_rect.0.saturating_add(height.max(0));
-                            state.view_rect.3 = state.view_rect.1.saturating_add(width.max(0));
-                            state.visible = Self::compute_list_visible_rect(
-                                state.view_rect,
-                                state.data_bounds,
-                                state.cell_size,
-                            );
-                            Self::set_list_visible_origin(state, old_origin.0, old_origin.1);
-                            Self::sync_list_state_to_guest(bus, list_handle, state);
-                        });
-                        cpu.write_reg(Register::A7, sp + 10);
-                    }
-                    // PROCEDURE LUpdate(theRgn: RgnHandle;
-                    //                   lHandle: ListHandle);
-                    // IM:IV-263, 269. Stack: sel(2) + lHandle(4)
-                    // + theRgn(4) = 10.
-                    0x0064 => {
-                        let list_handle = bus.read_long(sp + 2);
-                        let mut cdef_calls = Vec::new();
-                        if let Some(state) = self.list_states.get_record(list_handle) {
-                            if state.draw_enabled {
-                                cdef_calls = self.draw_list_scrollbars(cpu, bus, list_handle);
-                                if self.draw_list_with_ldef(cpu, bus, list_handle, &state, None, 10)
-                                {
-                                    // Armed after the cell chain: the
-                                    // last chain armed is the first the
-                                    // guest runs, and the scroll bars go
-                                    // under the cells.
-                                    self.arm_deferred_control_def_calls(
-                                        cpu,
-                                        bus,
-                                        &cdef_calls,
-                                    );
-                                    return Some(Ok(()));
-                                }
-                                self.draw_list_fallback(cpu, bus, &state, None);
-                            }
-                        }
-                        cpu.write_reg(Register::A7, sp + 10);
-                        self.arm_deferred_control_def_calls(cpu, bus, &cdef_calls);
                     }
                     _ => {
                         // Unknown / undocumented selector — pop just
@@ -15754,6 +15245,8 @@ impl super::TrapDispatcher {
                     }
                 }
 
+                // DateForm and Boolean occupy the high byte of their two-byte
+                // Pascal stack slots. The low byte is padding.
                 match selector {
                     // PROCEDURE IUDateString(dateTime: LongInt;
                     //                        form: DateForm;
@@ -15762,7 +15255,7 @@ impl super::TrapDispatcher {
                     // + form(2) + dateTime(4) = 12.
                     crate::text_utils::PACK6_IU_DATE_STRING_SELECTOR => {
                         let result_ptr = bus.read_long(sp + 2);
-                        let form = bus.read_word(sp + 6) as i16;
+                        let form = i16::from(bus.read_byte(sp + 6));
                         let date_time = bus.read_long(sp + 8);
                         let resource =
                             super::TrapDispatcher::system_intl_default_body(if form == 0 {
@@ -15788,7 +15281,7 @@ impl super::TrapDispatcher {
                     // + wantSec(2) + dateTime(4) = 12.
                     crate::text_utils::PACK6_IU_TIME_STRING_SELECTOR => {
                         let result_ptr = bus.read_long(sp + 2);
-                        let want_seconds = bus.read_word(sp + 6) != 0;
+                        let want_seconds = bus.read_byte(sp + 6) != 0;
                         let date_time = bus.read_long(sp + 8);
                         let resource = super::TrapDispatcher::system_intl_default_body(0);
                         if let Some(bytes) = resource.and_then(|r| {
@@ -15911,7 +15404,7 @@ impl super::TrapDispatcher {
                     crate::text_utils::PACK6_IU_DATE_P_STRING_SELECTOR => {
                         let intl_handle = bus.read_long(sp + 2);
                         let result_ptr = bus.read_long(sp + 6);
-                        let form = bus.read_word(sp + 10) as i16;
+                        let form = i16::from(bus.read_byte(sp + 10));
                         let date_time = bus.read_long(sp + 12);
                         let resource = resolve_68k_intl_resource(
                             bus,
@@ -15940,7 +15433,7 @@ impl super::TrapDispatcher {
                     crate::text_utils::PACK6_IU_TIME_P_STRING_SELECTOR => {
                         let intl_handle = bus.read_long(sp + 2);
                         let result_ptr = bus.read_long(sp + 6);
-                        let want_seconds = bus.read_word(sp + 10) != 0;
+                        let want_seconds = bus.read_byte(sp + 10) != 0;
                         let date_time = bus.read_long(sp + 12);
                         let resource = resolve_68k_intl_resource(bus, intl_handle, 0, 32);
                         if let Some(bytes) = resource.and_then(|r| {
@@ -15964,7 +15457,7 @@ impl super::TrapDispatcher {
                     crate::text_utils::PACK6_IU_L_DATE_STRING_SELECTOR => {
                         let intl_handle = bus.read_long(sp + 2);
                         let result_ptr = bus.read_long(sp + 6);
-                        let form = bus.read_word(sp + 10) as i16;
+                        let form = i16::from(bus.read_byte(sp + 10));
                         let date_time_ptr = bus.read_long(sp + 12);
                         let seconds = if date_time_ptr != 0 {
                             bus.read_long(date_time_ptr + 4)
@@ -15998,7 +15491,7 @@ impl super::TrapDispatcher {
                     crate::text_utils::PACK6_IU_L_TIME_STRING_SELECTOR => {
                         let intl_handle = bus.read_long(sp + 2);
                         let result_ptr = bus.read_long(sp + 6);
-                        let want_seconds = bus.read_word(sp + 10) != 0;
+                        let want_seconds = bus.read_byte(sp + 10) != 0;
                         let date_time_ptr = bus.read_long(sp + 12);
                         let seconds = if date_time_ptr != 0 {
                             bus.read_long(date_time_ptr + 4)

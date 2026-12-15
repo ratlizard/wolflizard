@@ -194,7 +194,7 @@ pub(super) struct PpcDialogDispatchContext<'a> {
     pub(super) toolbox_startup: &'a mut PpcToolboxStartupState,
     pub(super) event_queue: &'a mut EventQueue,
     pub(super) dialog_callback_stack: &'a mut Vec<PpcDialogCallbackState>,
-    pub(super) vfs_resources: &'a mut [PpcVfsResourceRecord],
+    pub(super) vfs_resources: &'a mut ProcessVfsResourceRecords,
     pub(super) current_resource_refnum: i16,
     pub(super) last_resource_error: &'a mut i16,
     pub(super) param_text: &'a SharedProcessDialogText,
@@ -3998,6 +3998,18 @@ fn ppc_new_dialog(
     // first eight parameters construct its window; the ninth installs the
     // caller-owned DITL handle in the DialogRecord, whose editing state starts
     // closed with no selected edit field and item 1 as the default button.
+    // Like NewCWindow, a new dialog window clips every window behind it out of
+    // its visRgn (Inside Macintosh: Macintosh Toolbox Essentials, p. 4-13), so
+    // a backdrop window's later update drawing cannot paint over the dialog.
+    ppc_recalculate_window_vis_regions(
+        process_memory_manager,
+        memory,
+        window_list,
+        heap_cursor,
+        heap_limit,
+        last_mem_error,
+        handles,
+    );
     *last_mem_error = PPC_NO_ERR;
     dialog
 }
@@ -6741,7 +6753,48 @@ fn ppc_modal_dialog(
     };
     *current_gworld = dialog;
     *current_gdevice = ppc_gworld_device(gworlds, dialog).unwrap_or(*current_gdevice);
+    // ModalDialog tracks standard buttons until mouse-up. Invert only when
+    // crossing its boundary or releasing, so a drag out restores the face
+    // without repainting option labels, the default ring or user items.
+    let track_button = |memory: &mut PpcSectionMem,
+                        item_no: u16,
+                        pressed: bool,
+                        input: PpcInputSnapshot| {
+        let inside = ppc_dialog_item_at_global_point(
+            memory, controls, &items, bounds, input.mouse_v, input.mouse_h,
+        ) == Some(item_no);
+        if pressed != (input.mouse_button && inside) {
+            let item = &items[usize::from(item_no) - 1];
+            let rect = memory
+                .read_u32_be(item.handle)
+                .filter(|&control| control != 0)
+                .and_then(|control| ppc_read_rect(memory, control.wrapping_add(PPC_CONTROL_RECT_OFFSET)))
+                .unwrap_or(item.rect);
+            let proc_id = match dialog_item_base_type(item.item_type) {
+                DIALOG_ITEM_CHECKBOX => 1,
+                DIALOG_ITEM_RADIO => 2,
+                _ => 0,
+            };
+            let (top, rows) = ppc_button_feedback_rows(rect, proc_id);
+            ppc_invert_rows(memory, gworlds, dialog, top, rows);
+        }
+        inside
+    };
     if event.is_none() {
+        if let Some((owner, item_no, pressed)) = startup.modal_dialog_button.take() {
+            if owner == dialog && usize::from(item_no) <= items.len() {
+                let tracking = ppc_button_tracking_input(event_queue, input);
+                let inside = track_button(memory, item_no, pressed, tracking);
+                if tracking.mouse_button {
+                    startup.modal_dialog_button = Some((dialog, item_no, inside));
+                    return Done(PpcImportAction::Yield(u64::MAX));
+                }
+                if inside {
+                    let _ = memory.write_u16_be(params.item_hit_ptr(), item_no);
+                    return Done(PpcImportAction::ReturnPreserve);
+                }
+            }
+        }
         // A pop-up menu opened by an earlier mouse-down is still being
         // tracked; keep following it instead of reading new events.
         if let Some(action) = ppc_resume_modal_dialog_popup(
@@ -6906,6 +6959,15 @@ fn ppc_modal_dialog(
                 handled_edit_event = true;
                 None
             } else {
+                if input.mouse_button && matches!(
+                    dialog_item_base_type(item.item_type),
+                    DIALOG_ITEM_BUTTON | DIALOG_ITEM_CHECKBOX | DIALOG_ITEM_RADIO
+                ) {
+                    let inside = track_button(memory, hit, false, input);
+                    startup.modal_dialog_button = Some((dialog, hit, inside));
+                    popup_action = Some(PpcImportAction::Yield(u64::MAX));
+                    return None;
+                }
                 if item.is_resource_control() {
                     // ModalDialog tracks a pop-up control with TrackControl,
                     // which opens the pop-up menu and follows the mouse until

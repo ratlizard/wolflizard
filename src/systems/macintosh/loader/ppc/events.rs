@@ -5,6 +5,44 @@ use super::*;
 use crate::event_queue::{EventProbeResult, EventRecordSnapshot};
 use std::collections::VecDeque;
 
+pub(super) fn ppc_button_tracking_input(
+    event_queue: &mut VecDeque<PpcQueuedEvent>,
+    input: PpcInputSnapshot,
+) -> PpcInputSnapshot {
+    // The pointer can move again before tracking resumes. Consume
+    // this press's mouseUp, stopping before any subsequent click.
+    let mut tracking = input;
+    let release = event_queue
+        .iter()
+        .position(|e| matches!(e.what, 1 | 2))
+        .filter(|&index| event_queue[index].what == 2)
+        .and_then(|index| event_queue.remove(index));
+    if let Some(release) = release {
+        tracking.mouse_v = release.where_v;
+        tracking.mouse_h = release.where_h;
+        tracking.mouse_button = false;
+    }
+    tracking
+}
+
+pub(crate) fn ppc_encode_event_record(
+    what: u16,
+    message: u32,
+    when: u32,
+    where_v: i16,
+    where_h: i16,
+    modifiers: u16,
+) -> [u8; 16] {
+    let mut record = [0u8; 16];
+    record[0..2].copy_from_slice(&what.to_be_bytes());
+    record[2..6].copy_from_slice(&message.to_be_bytes());
+    record[6..10].copy_from_slice(&when.to_be_bytes());
+    record[10..12].copy_from_slice(&where_v.to_be_bytes());
+    record[12..14].copy_from_slice(&where_h.to_be_bytes());
+    record[14..16].copy_from_slice(&modifiers.to_be_bytes());
+    record
+}
+
 pub(crate) fn ppc_write_event_record(
     memory: &mut PpcSectionMem,
     event_ptr: u32,
@@ -18,13 +56,7 @@ pub(crate) fn ppc_write_event_record(
     if event_ptr == 0 || !ppc_memory_can_write_bytes(memory, event_ptr, 16) {
         return false;
     }
-    let mut record = [0u8; 16];
-    record[0..2].copy_from_slice(&what.to_be_bytes());
-    record[2..6].copy_from_slice(&message.to_be_bytes());
-    record[6..10].copy_from_slice(&when.to_be_bytes());
-    record[10..12].copy_from_slice(&where_v.to_be_bytes());
-    record[12..14].copy_from_slice(&where_h.to_be_bytes());
-    record[14..16].copy_from_slice(&modifiers.to_be_bytes());
+    let record = ppc_encode_event_record(what, message, when, where_v, where_h, modifiers);
     memory.write_bytes(event_ptr, &record).is_some()
 }
 

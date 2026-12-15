@@ -180,7 +180,7 @@ pub(super) struct PpcWindowDispatchContext<'a> {
     pub(super) input: PpcInputSnapshot,
     pub(super) tick_count: u32,
     pub(super) event_queue: &'a mut EventQueue,
-    pub(super) vfs_resources: &'a mut [PpcVfsResourceRecord],
+    pub(super) vfs_resources: &'a mut ProcessVfsResourceRecords,
     pub(super) current_resource_refnum: i16,
     pub(super) last_resource_error: &'a mut i16,
 }
@@ -1154,6 +1154,7 @@ pub(super) fn dispatch_window_import(
         PpcImportDispatcherTarget::PaintOne => {
             let params =
                 crate::window_manager::evaluate_paint_one_parameters(cpu.gpr[3], cpu.gpr[4]);
+            let before = ppc_window_update_bboxes(memory, gworlds, window_list);
             let mut allocator = PpcProcessAllocatorView {
                 memory_manager: process_memory_manager,
             };
@@ -1170,11 +1171,21 @@ pub(super) fn dispatch_window_import(
                 last_mem_error,
                 handles,
             );
+            ppc_post_grown_window_updates(
+                memory,
+                gworlds,
+                window_list,
+                &before,
+                event_queue,
+                tick_count,
+                input,
+            );
             Some(PpcImportAction::ReturnPreserve)
         }
         PpcImportDispatcherTarget::PaintBehind => {
             let params =
                 crate::window_manager::evaluate_paint_behind_parameters(cpu.gpr[3], cpu.gpr[4]);
+            let before = ppc_window_update_bboxes(memory, gworlds, window_list);
             let mut allocator = PpcProcessAllocatorView {
                 memory_manager: process_memory_manager,
             };
@@ -1190,6 +1201,15 @@ pub(super) fn dispatch_window_import(
                 heap_limit,
                 last_mem_error,
                 handles,
+            );
+            ppc_post_grown_window_updates(
+                memory,
+                gworlds,
+                window_list,
+                &before,
+                event_queue,
+                tick_count,
+                input,
             );
             Some(PpcImportAction::ReturnPreserve)
         }
@@ -4463,6 +4483,51 @@ pub(super) fn ppc_paint_behind(
     *last_mem_error = PPC_NO_ERR;
 }
 
+/// The update-region bounding box of every visible process window.
+fn ppc_window_update_bboxes(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    window_list: &SharedProcessWindowList,
+) -> Vec<(u32, Option<(i16, i16, i16, i16)>)> {
+    let mut bboxes = Vec::new();
+    for port in gworlds.iter().map(|record| record.port) {
+        if !window_list.contains_window(port) || !ppc_window_is_visible(memory, port) {
+            continue;
+        }
+        let bbox = memory
+            .read_u32_be(port.wrapping_add(PPC_CWINDOW_UPDATE_RGN_OFFSET))
+            .and_then(|rgn| ppc_read_rgn_bbox(memory, rgn))
+            .filter(|&(top, left, bottom, right)| top < bottom && left < right);
+        bboxes.push((port, bbox));
+    }
+    bboxes
+}
+
+/// Posts an updateEvt for each window whose update region grew since
+/// `before`. The Event Manager reports an update event for any visible window
+/// with a nonempty update region (Macintosh Toolbox Essentials, 1992,
+/// pp. 2-28 and 4-117--4-119: PaintOne and PaintBehind add exposed content to
+/// update regions "so that the application receives update events").
+fn ppc_post_grown_window_updates(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    window_list: &SharedProcessWindowList,
+    before: &[(u32, Option<(i16, i16, i16, i16)>)],
+    event_queue: &mut EventQueue,
+    tick_count: u32,
+    input: PpcInputSnapshot,
+) {
+    for (window, bbox) in ppc_window_update_bboxes(memory, gworlds, window_list) {
+        let previous = before
+            .iter()
+            .find(|(port, _)| *port == window)
+            .and_then(|(_, bbox)| *bbox);
+        if bbox.is_some() && bbox != previous {
+            ppc_enqueue_window_update_event(event_queue, window, tick_count, input);
+        }
+    }
+}
+
 pub(super) fn ppc_window_is_visible(memory: &mut PpcSectionMem, window: u32) -> bool {
     // Classic Window Manager calls write 0xFF for TRUE; native calls write 1.
     let raw = memory
@@ -5988,23 +6053,34 @@ pub(super) fn ppc_dispatch_legacy_window(
             input,
         )),
         PpcLegacyWindowOperation::TrackBox => {
-            let inside = if let Some(params) = crate::window_manager::evaluate_track_box_parameters(
+            let Some(params) = crate::window_manager::evaluate_track_box_parameters(
                 cpu.gpr[3],
                 cpu.gpr[4],
                 cpu.gpr[5] as u16 as i16,
-            ) {
+            ) else {
+                return Some(PpcImportAction::Return(0));
+            };
+            let mut inside = |(v, h)| {
                 ppc_window_part_contains_point(
                     memory,
                     gworlds,
                     params.window_ptr(),
                     params.part_code(),
-                    input.mouse_v,
-                    input.mouse_h,
+                    v,
+                    h,
                 )
-            } else {
-                false
             };
-            Some(PpcImportAction::Return(u32::from(inside)))
+            if !inside(params.point()) {
+                return Some(PpcImportAction::Return(0));
+            }
+            // TrackBox is synchronous. Keep the import pending until mouseUp,
+            // even when the pointer leaves the box and comes back.
+            let input = ppc_button_tracking_input(event_queue, input);
+            if input.mouse_button {
+                return Some(PpcImportAction::Yield(u64::MAX));
+            }
+            let hit = inside((input.mouse_v, input.mouse_h));
+            Some(PpcImportAction::Return(u32::from(hit)))
         }
         PpcLegacyWindowOperation::TrackGoAway => Some(ppc_dispatch_track_go_away(
             cpu,
@@ -8624,6 +8700,8 @@ pub(super) fn ppc_dispatch_drag_window(
             return PpcImportAction::ReturnPreserve;
         }
 
+        // Motion after mouse-up must not change the final window position.
+        let input = ppc_button_tracking_input(event_queue, input);
         if input.mouse_button {
             let mut state = startup.drag_window_tracking.take().unwrap();
             ppc_refresh_drag_window_outline(
@@ -8638,9 +8716,6 @@ pub(super) fn ppc_dispatch_drag_window(
 
         let state = startup.drag_window_tracking.take().unwrap();
         ppc_restore_drag_window_outline(memory, &state);
-        if let Some(index) = event_queue.iter().position(|event| event.what == 2) {
-            event_queue.remove(index);
-        }
         let release = (input.mouse_v, input.mouse_h);
         let start = params.start_point();
         if release != start && ppc_point_in_rect(release, state.bounds) {
@@ -8896,6 +8971,8 @@ pub(super) fn ppc_dispatch_grow_window(
             ppc_restore_grow_window_outline(memory, &state);
             return PpcImportAction::Return(0);
         }
+        // Finish at mouseUp even if the pointer moved or another press began before resume.
+        let input = ppc_button_tracking_input(event_queue, input);
         if input.mouse_button {
             let mut state = startup.grow_window_tracking.take().unwrap();
             ppc_refresh_grow_window_outline(
@@ -8911,9 +8988,6 @@ pub(super) fn ppc_dispatch_grow_window(
 
         let state = startup.grow_window_tracking.take().unwrap();
         ppc_restore_grow_window_outline(memory, &state);
-        if let Some(index) = event_queue.iter().position(|event| event.what == 2) {
-            event_queue.remove(index);
-        }
         let (height, width) = crate::window_manager::grow_dimensions_from_drag(
             state.original_content,
             state.size_limits,
@@ -9219,6 +9293,8 @@ pub(super) fn ppc_dispatch_track_go_away(
             return PpcImportAction::Return(0);
         }
 
+        // A later pointer move must not change whether the release hit the close box.
+        let input = ppc_button_tracking_input(event_queue, input);
         let inside = ppc_window_part_contains_point(
             memory,
             gworlds,
@@ -9239,9 +9315,6 @@ pub(super) fn ppc_dispatch_track_go_away(
 
         let state = startup.go_away_tracking.take().unwrap();
         ppc_draw_go_away_tracking_feedback(memory, &state, false);
-        if let Some(index) = event_queue.iter().position(|event| event.what == 2) {
-            event_queue.remove(index);
-        }
         return PpcImportAction::Return(u32::from(inside));
     }
 

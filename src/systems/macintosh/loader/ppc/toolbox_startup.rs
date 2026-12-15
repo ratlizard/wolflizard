@@ -41,6 +41,10 @@ pub struct PpcToolboxStartupState {
     pub(super) definition_globals: u32,
     /// The rectangle an application LDEF message points lRect at.
     pub(super) list_definition_rect: u32,
+    /// Standard button handle and inverted face or indicator while TrackControl is suspended.
+    pub(super) tracked_button: Option<(u32, bool)>,
+    /// Dialog, DITL item number and current pressed appearance.
+    pub(super) modal_dialog_button: Option<(u32, u16, bool)>,
     /// A ModalDialog slider drag still in progress: the dialog, the item
     /// number and its control handle.
     pub(super) modal_dialog_slider: Option<(u32, u16, u32)>,
@@ -116,6 +120,14 @@ pub struct PpcToolboxStartupState {
     pub(crate) event_queue_probe: EventQueueProbeSnapshot,
     /// Empty event polls seen in the current tick, kept across execution slices.
     pub(super) event_idle_poll: PpcEventIdlePollState,
+    /// Counts `EventAvail` / `OSEventAvail` calls that returned an event,
+    /// performed side-effecting queue/menu work, or wrote a changed
+    /// `EventRecord` destination/contents.
+    pub(super) event_avail_work_epoch: u64,
+    /// Last destination address and 16-byte `EventRecord` written by
+    /// `EventAvail` / `OSEventAvail`, used to invalidate `TickCount` idle
+    /// waits whenever the destination or written bytes change.
+    pub(super) last_idle_event_avail_record: Option<(u32, [u8; 16])>,
     /// Unvalidated `updateEvt` polls seen in the current tick, kept across slices.
     pub(super) recurring_update_poll: PpcRecurringUpdatePollState,
     pub(super) event_loop_timers: Vec<PpcEventLoopTimerRecord>,
@@ -224,6 +236,8 @@ impl Default for PpcToolboxStartupState {
             definition_stack: Vec::new(),
             definition_globals: 0,
             list_definition_rect: 0,
+            tracked_button: None,
+            modal_dialog_button: None,
             modal_dialog_slider: None,
             definition_clips_free: Vec::new(),
             window_definition_messages: VecDeque::new(),
@@ -268,6 +282,8 @@ impl Default for PpcToolboxStartupState {
             last_event_record: None,
             event_queue_probe: EventQueueProbeSnapshot::default(),
             event_idle_poll: PpcEventIdlePollState::default(),
+            event_avail_work_epoch: 0,
+            last_idle_event_avail_record: None,
             recurring_update_poll: PpcRecurringUpdatePollState::default(),
             event_loop_timers: Vec::new(),
             next_event_loop_timer_ref: 0x100,

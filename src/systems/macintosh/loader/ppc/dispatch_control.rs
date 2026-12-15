@@ -2,6 +2,26 @@
 
 use super::*;
 
+pub(super) fn ppc_button_feedback_rows(
+    rect: (i16, i16, i16, i16),
+    proc_id: i16,
+) -> (i16, Vec<Vec<i16>>) {
+    match proc_id {
+        1 => {
+            let indicator = crate::control_manager::standard_checkbox_layout(rect).indicator;
+            (indicator.0, ppc_round_rect_rows(indicator, 0, 0))
+        }
+        2 => {
+            let indicator = crate::control_manager::standard_radio_button_layout(rect).indicator;
+            (indicator.0, ppc_oval_rows(indicator))
+        }
+        _ => {
+            let oval = crate::control_manager::STANDARD_BUTTON_OVAL;
+            (rect.0, ppc_round_rect_rows(rect, oval, oval))
+        }
+    }
+}
+
 pub(super) struct PpcControlDispatchContext<'a> {
     pub(super) binding: &'a PpcImportBinding,
     pub(super) cpu: &'a mut PpcCpu,
@@ -18,8 +38,9 @@ pub(super) struct PpcControlDispatchContext<'a> {
     pub(super) screen_clut: &'a [[u16; 3]; 256],
     pub(super) current_gworld: u32,
     pub(super) toolbox_startup: &'a mut PpcToolboxStartupState,
+    pub(super) event_queue: &'a mut EventQueue,
     pub(super) input: PpcInputSnapshot,
-    pub(super) vfs_resources: &'a mut [PpcVfsResourceRecord],
+    pub(super) vfs_resources: &'a mut ProcessVfsResourceRecords,
     pub(super) current_resource_refnum: i16,
     pub(super) last_resource_error: &'a mut i16,
 }
@@ -43,6 +64,7 @@ pub(super) fn dispatch_control_import(
         screen_clut,
         current_gworld,
         toolbox_startup,
+        event_queue,
         input,
         vfs_resources,
         current_resource_refnum,
@@ -207,6 +229,7 @@ pub(super) fn dispatch_control_import(
             gworlds,
             screen_clut,
             toolbox_startup,
+            event_queue,
             input,
             vfs_resources,
             current_resource_refnum,
@@ -282,6 +305,7 @@ pub(super) fn dispatch_control_import(
                         gworlds,
                         screen_clut,
                         toolbox_startup,
+                        event_queue,
                         input,
                         vfs_resources,
                         current_resource_refnum,
@@ -314,6 +338,7 @@ pub(super) fn dispatch_control_import(
                         gworlds,
                         screen_clut,
                         toolbox_startup,
+                        event_queue,
                         input,
                         vfs_resources,
                         current_resource_refnum,
@@ -336,6 +361,7 @@ pub(super) fn dispatch_control_import(
                         gworlds,
                         screen_clut,
                         toolbox_startup,
+                        event_queue,
                         input,
                         vfs_resources,
                         current_resource_refnum,
@@ -516,18 +542,33 @@ pub(super) fn ppc_dispatch_popup_track_control(
             right.saturating_sub(18).saturating_sub(left.saturating_add(title_width))
         })
         .unwrap_or(0);
-    let action = ppc_dispatch_pop_up_menu_select_with_min_width(
-        &popup_cpu,
-        memory,
-        gworlds,
-        screen_clut,
-        menu_colors,
-        startup,
-        input,
-        vfs_resources,
-        current_resource_refnum,
-        box_width,
-    );
+    // A popupUseWFont control opens its menu in the window font, exactly as
+    // its closed box is drawn (PopupCDEF DoUseWFont stuffs SysFontFam and
+    // SysFontSize around PopUpMenuSelect).
+    let menu_font = controls
+        .iter()
+        .find(|record| record.handle == control_handle)
+        .filter(|record| record.proc_id & 8 != 0)
+        .and_then(|record| {
+            let owner = memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET)?;
+            let (font, size, _face) = ppc_popup_control_font(memory, owner, record.proc_id);
+            Some((font, size))
+        })
+        .filter(|font| *font != (PPC_QD_TEXT_FONT_DEFAULT, PPC_QD_TEXT_SIZE_SYSTEM));
+    let action = super::menu::with_ppc_popup_menu_font(menu_font, || {
+        ppc_dispatch_pop_up_menu_select_with_min_width(
+            &popup_cpu,
+            memory,
+            gworlds,
+            screen_clut,
+            menu_colors,
+            startup,
+            input,
+            vfs_resources,
+            current_resource_refnum,
+            box_width,
+        )
+    });
     Some(match action {
         PpcImportAction::Return(result) => {
             let item = result as u16 as i16;
@@ -689,6 +730,7 @@ pub(super) fn ppc_dispatch_legacy_control(
     gworlds: &[PpcGWorldRecord],
     screen_clut: &[[u16; 3]; 256],
     toolbox_startup: &mut PpcToolboxStartupState,
+    event_queue: &mut EventQueue,
     input: PpcInputSnapshot,
     vfs_resources: &mut [PpcVfsResourceRecord],
     current_resource_refnum: i16,
@@ -1477,52 +1519,71 @@ pub(super) fn ppc_dispatch_legacy_control(
             }
             // TrackControl keeps control until the button is released; a caller that
             // resumes early sees the held button as a second click.
-            // Releasing outside the control still counts as a hit; dragging away
-            // does not cancel.
-            let is_popup = controls
+            let proc_id = controls
                 .iter()
-                .any(|record| record.handle == cpu.gpr[3] && crate::control_manager::is_popup_button_proc(record.proc_id));
-            let pushes = part != 0 && part != 129 && !is_popup && action_proc == 0;
-            if pushes {
-                // The part is highlighted while the pointer is held inside the
-                // control and unhighlighted when it leaves or the button is
-                // released (Macintosh Toolbox Essentials (1992), p. 5-79).
-                let inside = input.mouse_button
-                    && ppc_control_ptr(memory, cpu.gpr[3]).is_some_and(|control| {
-                        let owner =
-                            memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET).unwrap_or(0);
-                        let origin = memory
-                            .read_u32_be(owner.wrapping_add(2))
-                            .and_then(|pixmap| memory.read_u32_be(pixmap))
-                            .and_then(|pixmap| ppc_read_rect(memory, pixmap.wrapping_add(6)))
-                            .map_or((0, 0), |(top, left, _, _)| (top, left));
-                        let (pv, ph) = (
-                            input.mouse_v.wrapping_add(origin.0),
-                            input.mouse_h.wrapping_add(origin.1),
-                        );
-                        ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET).is_some_and(
-                            |(top, left, bottom, right)| {
-                                pv >= top && pv < bottom && ph >= left && ph < right
-                            },
-                        )
-                    });
-                let hilite = if inside { part as u8 } else { 0 };
-                if let Some(control) = ppc_control_ptr(memory, cpu.gpr[3]) {
-                    if memory.read_u8(control + PPC_CONTROL_HILITE_OFFSET) != Some(hilite) {
-                        let _ = memory.write_u8(control + PPC_CONTROL_HILITE_OFFSET, hilite);
-                        let _ = ppc_draw_control(
-                            memory,
-                            handles,
-                            controls,
-                            gworlds,
-                            vfs_resources,
-                            current_resource_refnum,
-                            cpu.gpr[3],
-                        );
+                .find(|record| record.handle == cpu.gpr[3])
+                .map(|record| record.proc_id);
+            let is_popup = proc_id.is_some_and(crate::control_manager::is_popup_button_proc);
+            // Keep the start point for re-entry. Use live motion for feedback
+            // and the queued release point for the final hit when available.
+            let handle = cpu.gpr[3];
+            let tracking = toolbox_startup.tracked_button.filter(|&(h, _)| h == handle);
+            let input = if tracking.is_some() {
+                ppc_button_tracking_input(event_queue, input)
+            } else {
+                input
+            };
+            // Standard push buttons return part 10, checkboxes and radios return 11.
+            let kind = proc_id.map_or(-1, |id| crate::control_manager::standard_control_kind(id).0);
+            if matches!(part, 10 | 11)
+                && action_proc == 0
+                && (input.mouse_button || tracking.is_some())
+                && matches!(kind, 0..=2)
+            {
+                let control = ppc_control_ptr(memory, handle)?;
+                let owner = memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET)?;
+                if let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, owner) {
+                    let (left, top) = surface.local_point((0, 0));
+                    let live_v = ppc_i32_to_i16_saturating(i32::from(input.mouse_v) - top);
+                    let live_h = ppc_i32_to_i16_saturating(i32::from(input.mouse_h) - left);
+                    let inside = ppc_control_part_at_point(memory, controls, handle, live_v, live_h)
+                        == Some(part);
+                    let pressed = input.mouse_button && inside;
+                    // The part is highlighted while the pointer is held inside
+                    // the control and unhighlighted when it leaves or the
+                    // button is released (Macintosh Toolbox Essentials (1992),
+                    // p. 5-79). A push button in Mac OS 8's look is redrawn
+                    // with the highlight set, which draws it pressed (a dark
+                    // face and turned-over bevels); other controls invert.
+                    let platinum_push_button = kind == 0
+                        && (super::platinum::ppc_window_is_platinum(memory, owner)
+                            || super::platinum::ppc_window_is_classic_dbox(memory, owner));
+                    if platinum_push_button {
+                        let hilite = if pressed { part as u8 } else { 0 };
+                        if memory.read_u8(control + PPC_CONTROL_HILITE_OFFSET) != Some(hilite) {
+                            let _ = memory.write_u8(control + PPC_CONTROL_HILITE_OFFSET, hilite);
+                            let _ = ppc_draw_control(
+                                memory,
+                                handles,
+                                controls,
+                                gworlds,
+                                vfs_resources,
+                                current_resource_refnum,
+                                handle,
+                            );
+                        }
+                    } else if pressed != tracking.is_some_and(|(_, inverted)| inverted) {
+                        let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
+                        let (top, rows) = ppc_button_feedback_rows(rect, kind);
+                        ppc_invert_rows(memory, gworlds, owner, top, rows);
+                    }
+                    toolbox_startup.tracked_button = input.mouse_button.then_some((handle, pressed));
+                    if !input.mouse_button && !inside {
+                        return Some(PpcImportAction::Return(0));
                     }
                 }
             }
-            if pushes && input.mouse_button {
+            if part != 0 && part != 129 && !is_popup && action_proc == 0 && input.mouse_button {
                 // Re-entry after release cannot re-derive a start point from the held mouse.
                 cpu.gpr[4] = (u32::from(v as u16) << 16) | u32::from(h as u16);
                 return Some(PpcImportAction::Yield(u64::MAX));
@@ -1531,6 +1592,40 @@ pub(super) fn ppc_dispatch_legacy_control(
             // Arrow/page value changes belong to the action procedure.
             // A nil action only returns the hit part to the caller.
             if part == 129 {
+                if kind == 16 {
+                    // Classic scroll bars commit on mouse-up. Keep the original
+                    // local grab point in r4 while TrackControl is suspended.
+                    let input = ppc_button_tracking_input(event_queue, input);
+                    if input.mouse_button {
+                        return Some(PpcImportAction::Yield(u64::MAX));
+                    }
+                    let control = ppc_control_ptr(memory, handle)?;
+                    let owner = memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET)?;
+                    let surface = ppc_live_quickdraw_surface(memory, gworlds, owner)?;
+                    let (start_h, start_v) = surface.local_point((i32::from(h), i32::from(v)));
+                    let dv = i32::from(input.mouse_v) - start_v;
+                    let dh = i32::from(input.mouse_h) - start_h;
+                    let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
+                    let (top, left, bottom, right) = rect;
+                    // Match the classic scroll box's 30-pixel drag tolerance.
+                    if !(i32::from(top) - 30..i32::from(bottom) + 30).contains(&(i32::from(v) + dv))
+                        || !(i32::from(left) - 30..i32::from(right) + 30).contains(&(i32::from(h) + dh))
+                    {
+                        return Some(PpcImportAction::Return(0));
+                    }
+                    let vertical = bottom.saturating_sub(top) > right.saturating_sub(left);
+                    let delta = if vertical { dv } else { dh };
+                    let length = if vertical { bottom.saturating_sub(top) } else { right.saturating_sub(left) };
+                    let thumb = ppc_scroll_thumb(memory, control, i32::from(length) - 32)?;
+                    if let Some(next) = thumb.dragged_value(delta) {
+                        memory.write_u16_be(control + PPC_CONTROL_VALUE_OFFSET, next as u16)?;
+                        let _ = ppc_draw_control(
+                            memory, handles, controls, gworlds, vfs_resources,
+                            current_resource_refnum, handle,
+                        );
+                    }
+                    return Some(PpcImportAction::Return(129));
+                }
                 // Slider thumbs follow the mouse while the button is held and
                 // settle at the release point. Re-entry keeps the original
                 // start point in r4 so the part stays the thumb.
@@ -2336,6 +2431,10 @@ pub(super) fn ppc_new_control_record_values(
         let menu = ppc_get_menu_handle(memory, menu_list, min);
         let _ = memory.write_u32_be(data, menu);
         let _ = memory.write_u16_be(data + 4, min as u16);
+        // The CDEF keeps the creation value (title justification in the low
+        // byte, title style in the high byte) in mPrivate; contrlValue is
+        // free for the selected item (Inside Macintosh VI, pp. 3-17--3-18).
+        let _ = memory.write_u16_be(data + 6, value as u16);
         data_handle
     } else {
         0
@@ -3306,6 +3405,55 @@ pub(super) fn ppc_clamp_control_value(memory: &mut PpcSectionMem, control: u32) 
     );
 }
 
+// Match the 16-pixel box and integer placement used by scrollbar_thumb_rect.
+struct PpcScrollThumb {
+    value: i32,
+    offset: i32,
+    size: i32,
+    travel: i32,
+    min: i32,
+    range: i32,
+}
+
+impl PpcScrollThumb {
+    fn dragged_value(&self, delta: i32) -> Option<i16> {
+        if delta == 0 || self.travel == 0 {
+            return None;
+        }
+        // Preserve the fractional starting position. Mapping the floored
+        // display pixel back to a value can move a grabbed edge out from
+        // under the pointer and turn a return drag into a page click.
+        let position = self.offset + delta;
+        let next = if position <= 0 {
+            self.min
+        } else if position >= self.travel {
+            self.min + self.range
+        } else {
+            let change = (delta.abs() * self.range + self.travel / 2) / self.travel;
+            (self.value + delta.signum() * change).clamp(self.min, self.min + self.range)
+        };
+        (next != self.value).then_some(next as i16)
+    }
+}
+
+fn ppc_scroll_thumb(
+    memory: &mut PpcSectionMem,
+    control: u32,
+    track: i32,
+) -> Option<PpcScrollThumb> {
+    let min = i32::from(memory.read_u16_be(control + PPC_CONTROL_MIN_OFFSET)? as i16);
+    let max = i32::from(memory.read_u16_be(control + PPC_CONTROL_MAX_OFFSET)? as i16);
+    let value = i32::from(memory.read_u16_be(control + PPC_CONTROL_VALUE_OFFSET)? as i16);
+    let range = max - min;
+    if range <= 0 || track <= 0 {
+        return None;
+    }
+    let size = track.min(16);
+    let travel = track - size;
+    let offset = (value - min).clamp(0, range) * travel / range;
+    Some(PpcScrollThumb { value, offset, size, travel, min, range })
+}
+
 pub(super) fn ppc_control_part_at_point(
     memory: &mut PpcSectionMem,
     controls: &[PpcControlRecord],
@@ -3362,23 +3510,14 @@ pub(super) fn ppc_control_part_at_point(
             if coordinate >= axis_end.saturating_sub(arrow) {
                 return Some(21);
             }
-            let min = memory.read_u16_be(control + PPC_CONTROL_MIN_OFFSET)? as i16;
-            let max = memory.read_u16_be(control + PPC_CONTROL_MAX_OFFSET)? as i16;
-            let value = memory.read_u16_be(control + PPC_CONTROL_VALUE_OFFSET)? as i16;
             let track_start = axis_start.saturating_add(arrow);
             let track_end = axis_end.saturating_sub(arrow);
-            let track = i32::from(track_end.saturating_sub(track_start)).max(1);
-            let thumb = 8i32.min(track);
-            let span = i32::from(max).saturating_sub(i32::from(min)).max(1);
-            let relative = i32::from(value)
-                .saturating_sub(i32::from(min))
-                .clamp(0, span);
-            let thumb_start = i32::from(track_start)
-                + relative.saturating_mul(track.saturating_sub(thumb)) / span;
-            let coordinate = i32::from(coordinate);
-            if coordinate < thumb_start {
+            let track = i32::from(track_end.saturating_sub(track_start));
+            let thumb = ppc_scroll_thumb(memory, control, track)?;
+            let position = i32::from(coordinate) - i32::from(track_start);
+            if position < thumb.offset {
                 Some(22)
-            } else if coordinate < thumb_start + thumb {
+            } else if position < thumb.offset + thumb.size {
                 Some(129)
             } else {
                 Some(23)
@@ -3502,14 +3641,8 @@ pub(super) fn ppc_track_scroll_control_value(
         21 => i32::from(value) + 1,
         22 => i32::from(value) - page,
         23 => i32::from(value) + page,
-        129 => {
-            let track = i32::from(track_end.saturating_sub(track_start)).max(1);
-            let thumb = 8i32.min(track);
-            let travel = track.saturating_sub(thumb).max(1);
-            let coord = if vertical { v } else { h };
-            let rel = (i32::from(coord) - i32::from(track_start)).clamp(0, travel);
-            i32::from(min) + (rel * i32::from(max.saturating_sub(min)) + travel / 2) / travel
-        }
+        // A dialog hit alone supplies no drag displacement.
+        129 => i32::from(value),
         _ => return None,
     };
     let next = next.clamp(i32::from(min.min(max)), i32::from(min.max(max))) as i16;
@@ -3552,13 +3685,46 @@ pub(super) fn ppc_find_control_at_point(
 /// rectangle's height when sizing the box: it uses the menu item height plus
 /// `popupSlopV` (3) and centres that box on the rectangle, so a short DITL
 /// rectangle still gets a full-height box instead of clipping the item text.
-pub(super) fn ppc_popup_box_vertical_bounds(top: i16, bottom: i16) -> (i16, i16) {
+pub(super) fn ppc_popup_box_vertical_bounds(
+    top: i16,
+    bottom: i16,
+    font: (i16, i16),
+) -> (i16, i16) {
     const POPUP_SLOP_V: i16 = 3;
-    let metrics = get_font_metrics(PPC_QD_TEXT_FONT_DEFAULT, PPC_QD_TEXT_SIZE_SYSTEM);
+    let metrics = get_font_metrics(font.0, font.1);
     let line_height = metrics.ascent + metrics.descent + metrics.leading;
     let box_height = line_height + POPUP_SLOP_V;
     let box_top = top.saturating_add((bottom.saturating_sub(top) - box_height) >> 1);
     (box_top, box_top.saturating_add(box_height))
+}
+
+/// Text font, size and face a standard pop-up control draws with. The
+/// `popupUseWFont` variant (8) draws its title, selected item and menu in the
+/// owning window's font; otherwise the CDEF uses the system font named by
+/// SysFontFam/SysFontSize. Apple PopupCDEF.c DoUseWFont; Macintosh Toolbox
+/// Essentials (1992), p. 5-24.
+pub(super) fn ppc_popup_control_font(
+    memory: &mut PpcSectionMem,
+    owner: u32,
+    proc_id: i16,
+) -> (i16, i16, u8) {
+    const POPUP_USE_W_FONT: i16 = 8;
+    if proc_id & POPUP_USE_W_FONT != 0 && owner != 0 {
+        let font = memory
+            .read_u16_be(owner + PPC_CGRAF_PORT_TX_FONT_OFFSET)
+            .unwrap_or(0) as i16;
+        let size = memory
+            .read_u16_be(owner + PPC_CGRAF_PORT_TX_SIZE_OFFSET)
+            .unwrap_or(0) as i16;
+        let face = memory
+            .read_u8(owner + PPC_CGRAF_PORT_TX_FACE_OFFSET)
+            .unwrap_or(0);
+        let (font, size) = ppc_resolve_system_font(memory, font, size);
+        return (font, size, face);
+    }
+    let (font, size) =
+        ppc_resolve_system_font(memory, PPC_QD_TEXT_FONT_DEFAULT, PPC_QD_TEXT_SIZE_SYSTEM);
+    (font, size, 0)
 }
 
 pub(super) fn ppc_popup_control_selected_text(
@@ -3596,6 +3762,18 @@ pub(super) fn ppc_popup_control_selected_text(
     .and_then(|(_, _, items)| selected.checked_sub(1).and_then(|i| items.get(i).cloned()))
     .map(|item| item.text)
     .unwrap_or_default()
+}
+
+const PPC_POPUP_TITLE_INSET: i16 = 4;
+
+/// Low byte of the popup creation value kept in popupPrivateData.mPrivate:
+/// 0 left, 1 centre, anything else (popupTitleRightJust = $FF) right.
+fn ppc_popup_control_title_justification(memory: &mut PpcSectionMem, control: u32) -> u8 {
+    let data = memory
+        .read_u32_be(control + PPC_CONTROL_DATA_OFFSET)
+        .and_then(|handle| ppc_control_ptr(memory, handle));
+    data.and_then(|data| memory.read_u16_be(data + 6))
+        .map_or(0, |value| (value & 0xff) as u8)
 }
 
 pub(super) fn ppc_popup_control_display_title(
@@ -3928,6 +4106,65 @@ pub(super) fn ppc_blit_theme_bitmap_masked(
     )
 }
 
+#[inline]
+fn ppc_for_each_region_interval(
+    base_l: i32,
+    base_r: i32,
+    intervals: regions::PpcRegionRowIntervals<'_>,
+    mut f: impl FnMut(i32, i32),
+) {
+    if base_l >= base_r {
+        return;
+    }
+    match intervals {
+        regions::PpcRegionRowIntervals::All => f(base_l, base_r),
+        regions::PpcRegionRowIntervals::Rect(l, r) => {
+            let lo = base_l.max(i32::from(l));
+            let hi = base_r.min(i32::from(r));
+            if lo < hi {
+                f(lo, hi);
+            }
+        }
+        regions::PpcRegionRowIntervals::Intervals(pairs) => {
+            for pair in pairs.chunks_exact(2) {
+                let lo = base_l.max(i32::from(pair[0]));
+                let hi = base_r.min(i32::from(pair[1]));
+                if lo < hi {
+                    f(lo, hi);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn ppc_cached_indexed_pixel(
+    key: (u8, u8, u8),
+    clut: &[[u16; 3]; 256],
+    entry_count: usize,
+    last: &mut Option<((u8, u8, u8), u8)>,
+    cache: &mut HashMap<(u8, u8, u8), u8>,
+) -> u8 {
+    if let Some((last_key, last_val)) = *last {
+        if last_key == key {
+            return last_val;
+        }
+    }
+    let val = *cache.entry(key).or_insert_with(|| {
+        ppc_rgb_color_to_index_in_clut(
+            PpcRgbColor {
+                red: u16::from(key.0) * 0x0101,
+                green: u16::from(key.1) * 0x0101,
+                blue: u16::from(key.2) * 0x0101,
+            },
+            clut,
+            entry_count,
+        )
+    });
+    *last = Some((key, val));
+    val
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ppc_blit_theme_bitmap_excluding_rect(
     memory: &mut PpcSectionMem,
@@ -3948,88 +4185,282 @@ pub(super) fn ppc_blit_theme_bitmap_excluding_rect(
     let vis_storage = memory
         .read_u32_be(port.wrapping_add(PPC_CGRAF_PORT_VIS_RGN_OFFSET))
         .and_then(|vis_rgn| ppc_region_storage(memory, vis_rgn));
-    let band_bottom = i32::from(top)
-        .saturating_add(i32::try_from(bitmap.height()).unwrap_or(i32::MAX))
-        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-    let mut vis_rows =
-        regions::PpcRegionRowCache::for_band(vis_storage.as_deref(), top, band_bottom);
-    let mut clip_rows =
-        regions::PpcRegionRowCache::for_band(clip_storage.as_deref(), top, band_bottom);
-    let mut pixels = HashMap::new();
-    let rgba = bitmap.rgba();
-    let mut wrote = false;
-    for y in 0..bitmap.height() {
-        for x in 0..bitmap.width() {
-            let offset = ((y * bitmap.width() + x) * 4) as usize;
-            let rgb = Rgb8 {
-                r: rgba[offset],
-                g: rgba[offset + 1],
-                b: rgba[offset + 2],
+    let frame = surface.front_buffer;
+    let row_pixel_cap = match frame.depth {
+        depth @ (1 | 2 | 4) => frame.row_bytes.saturating_mul(8 / depth),
+        8 => frame.row_bytes,
+        16 => frame.row_bytes / 2,
+        32 => frame.row_bytes / 4,
+        _ => return false,
+    };
+    let max_px_x = frame.width.min(row_pixel_cap);
+    if bitmap.width() == 0 || bitmap.height() == 0 || max_px_x == 0 || frame.height == 0 {
+        return false;
+    }
+
+    let mut v_start = i64::from(top)
+        .max(i64::from(surface.top))
+        .max(i64::from(i16::MIN));
+    let mut v_end = (i64::from(top) + i64::from(bitmap.height()))
+        .min(i64::from(surface.top) + i64::from(frame.height))
+        .min(i64::from(i16::MAX) + 1);
+    let mut h_start = i64::from(left)
+        .max(i64::from(surface.left))
+        .max(i64::from(i16::MIN));
+    let mut h_end = (i64::from(left) + i64::from(bitmap.width()))
+        .min(i64::from(surface.left) + i64::from(max_px_x))
+        .min(i64::from(i16::MAX) + 1);
+
+    for storage in [vis_storage.as_deref(), clip_storage.as_deref()] {
+        if let Some(bytes) = storage {
+            let Some((r_top, r_left, r_bottom, r_right)) = regions::ppc_region_storage_bbox(bytes)
+            else {
+                return false;
             };
-            if transparent == Some(rgb) {
-                continue;
-            }
-            let port_h = i32::from(left) + x as i32;
-            let port_v = i32::from(top) + y as i32;
-            if excluded.is_some_and(|(t, l, b, r)| {
-                i32::from(t) <= port_v
-                    && port_v < i32::from(b)
-                    && i32::from(l) <= port_h
-                    && port_h < i32::from(r)
-            }) {
-                continue;
-            }
-            let point = surface.local_point((port_h, port_v));
-            let port_h = point.0 + i32::from(surface.left);
-            let port_v = point.1 + i32::from(surface.top);
-            if i16::try_from(port_h)
-                .ok()
-                .zip(i16::try_from(port_v).ok())
-                .is_some_and(|(h, v)| vis_rows.contains(v, h) && clip_rows.contains(v, h))
-            {
-                if surface.front_buffer.depth == 32 {
-                    let frame = surface.front_buffer;
-                    let (Ok(px), Ok(py)) = (u32::try_from(point.0), u32::try_from(point.1)) else {
-                        continue;
-                    };
-                    if px >= frame.width || py >= frame.height {
-                        continue;
-                    }
-                    let Some(column) = px.checked_mul(4).filter(|column| {
-                        column
-                            .checked_add(4)
-                            .is_some_and(|end| end <= frame.row_bytes)
-                    }) else {
-                        continue;
-                    };
-                    let Some(address) = py
-                        .checked_mul(frame.row_bytes)
-                        .and_then(|row| row.checked_add(column))
-                        .and_then(|offset| frame.base_addr.checked_add(offset))
-                    else {
-                        continue;
-                    };
-                    // QuickDraw direct pixels are big-endian 0RGB, not RGB555.
-                    let pixel =
-                        (u32::from(rgb.r) << 16) | (u32::from(rgb.g) << 8) | u32::from(rgb.b);
-                    wrote |= memory.write_u32_be(address, pixel).is_some();
-                } else {
-                    let pixel = *pixels.entry((rgb.r, rgb.g, rgb.b)).or_insert_with(|| {
-                        ppc_quickdraw_surface_color_pixel(
-                            memory,
-                            surface,
-                            PpcRgbColor {
-                                red: u16::from(rgb.r) * 0x0101,
-                                green: u16::from(rgb.g) * 0x0101,
-                                blue: u16::from(rgb.b) * 0x0101,
-                            },
-                        )
-                        .unwrap_or(0)
-                    });
-                    wrote |=
-                        ppc_quickdraw_write_raw_pixel(memory, surface.front_buffer, point, pixel);
+            v_start = v_start.max(i64::from(r_top));
+            v_end = v_end.min(i64::from(r_bottom));
+            h_start = h_start.max(i64::from(r_left));
+            h_end = h_end.min(i64::from(r_right));
+        }
+    }
+    if v_start >= v_end || h_start >= h_end {
+        return false;
+    }
+
+    let band_top = v_start as i16;
+    let band_bottom = v_end.min(i64::from(i16::MAX)) as i16;
+    let mut vis_rows =
+        regions::PpcRegionRowCache::for_band(vis_storage.as_deref(), band_top, band_bottom);
+    let mut clip_rows =
+        regions::PpcRegionRowCache::for_band(clip_storage.as_deref(), band_top, band_bottom);
+
+    let h_start = h_start as i32;
+    let h_end = h_end as i32;
+    let rgba = bitmap.rgba();
+    let bitmap_width = bitmap.width() as usize;
+    let mut indexed_clut: Option<([[u16; 3]; 256], usize)> = None;
+    let mut last_indexed: Option<((u8, u8, u8), u8)> = None;
+    let mut indexed_pixels: HashMap<(u8, u8, u8), u8> = HashMap::new();
+    let mut row_buf: Vec<u8> = Vec::new();
+    let mut wrote = false;
+
+    for port_v in (v_start as i32)..(v_end as i32) {
+        let mut seg_buf = [(0i32, 0i32); 2];
+        let seg_count = if let Some((et, el, eb, er)) = excluded {
+            if i32::from(et) <= port_v && port_v < i32::from(eb) && el < er {
+                let mut count = 0usize;
+                let left_hi = h_end.min(i32::from(el));
+                if h_start < left_hi {
+                    seg_buf[count] = (h_start, left_hi);
+                    count += 1;
                 }
+                let right_lo = h_start.max(i32::from(er));
+                if right_lo < h_end {
+                    seg_buf[count] = (right_lo, h_end);
+                    count += 1;
+                }
+                count
+            } else {
+                seg_buf[0] = (h_start, h_end);
+                1
             }
+        } else {
+            seg_buf[0] = (h_start, h_end);
+            1
+        };
+        if seg_count == 0 {
+            continue;
+        }
+
+        let py = (port_v - i32::from(surface.top)) as u32;
+        let Some(row_base) = py
+            .checked_mul(frame.row_bytes)
+            .and_then(|row| frame.base_addr.checked_add(row))
+        else {
+            continue;
+        };
+        let v_i16 = port_v as i16;
+        let vis_iv = vis_rows.row_intervals(v_i16);
+        let clip_iv = clip_rows.row_intervals(v_i16);
+        let y = (port_v - i32::from(top)) as usize;
+        let row_rgba_offset = y * bitmap_width * 4;
+
+        for &(seg_l, seg_r) in &seg_buf[..seg_count] {
+            ppc_for_each_region_interval(seg_l, seg_r, vis_iv, |vl, vr| {
+                ppc_for_each_region_interval(vl, vr, clip_iv, |sl, sr| {
+                    let x_start = (sl - i32::from(left)) as u32;
+                    let x_end = (sr - i32::from(left)) as u32;
+                    let px_base = (sl - i32::from(surface.left)) as u32;
+                    let mut x = x_start;
+                    while x < x_end {
+                        if let Some(trans) = transparent {
+                            while x < x_end {
+                                let off = row_rgba_offset + (x as usize) * 4;
+                                if rgba[off] != trans.r
+                                    || rgba[off + 1] != trans.g
+                                    || rgba[off + 2] != trans.b
+                                {
+                                    break;
+                                }
+                                x += 1;
+                            }
+                            if x >= x_end {
+                                break;
+                            }
+                        }
+                        let run_start = x;
+                        if let Some(trans) = transparent {
+                            while x < x_end {
+                                let off = row_rgba_offset + (x as usize) * 4;
+                                if rgba[off] == trans.r
+                                    && rgba[off + 1] == trans.g
+                                    && rgba[off + 2] == trans.b
+                                {
+                                    break;
+                                }
+                                x += 1;
+                            }
+                        } else {
+                            x = x_end;
+                        }
+                        let run_end = x;
+                        let run_px0 = px_base + (run_start - x_start);
+                        let run_len = (run_end - run_start) as usize;
+                        match frame.depth {
+                            32 => {
+                                let Some(addr) = run_px0
+                                    .checked_mul(4)
+                                    .and_then(|col| row_base.checked_add(col))
+                                else {
+                                    continue;
+                                };
+                                row_buf.clear();
+                                row_buf.reserve(run_len * 4);
+                                for rx in run_start..run_end {
+                                    let off = row_rgba_offset + (rx as usize) * 4;
+                                    // QuickDraw direct pixels are big-endian 0RGB, not RGB555.
+                                    row_buf.extend_from_slice(&[
+                                        0,
+                                        rgba[off],
+                                        rgba[off + 1],
+                                        rgba[off + 2],
+                                    ]);
+                                }
+                                if memory.write_bytes(addr, &row_buf).is_some() {
+                                    wrote = true;
+                                } else {
+                                    for (i, chunk) in row_buf.chunks_exact(4).enumerate() {
+                                        let Some(pixel_addr) = (run_px0 + i as u32)
+                                            .checked_mul(4)
+                                            .and_then(|col| row_base.checked_add(col))
+                                        else {
+                                            break;
+                                        };
+                                        let pixel = u32::from_be_bytes([
+                                            chunk[0], chunk[1], chunk[2], chunk[3],
+                                        ]);
+                                        wrote |= memory.write_u32_be(pixel_addr, pixel).is_some();
+                                    }
+                                }
+                            }
+                            16 => {
+                                let Some(addr) = run_px0
+                                    .checked_mul(2)
+                                    .and_then(|col| row_base.checked_add(col))
+                                else {
+                                    continue;
+                                };
+                                row_buf.clear();
+                                row_buf.reserve(run_len * 2);
+                                for rx in run_start..run_end {
+                                    let off = row_rgba_offset + (rx as usize) * 4;
+                                    let pixel = (u16::from(rgba[off] >> 3) << 10)
+                                        | (u16::from(rgba[off + 1] >> 3) << 5)
+                                        | u16::from(rgba[off + 2] >> 3);
+                                    row_buf.extend_from_slice(&pixel.to_be_bytes());
+                                }
+                                if memory.write_bytes(addr, &row_buf).is_some() {
+                                    wrote = true;
+                                } else {
+                                    for (i, chunk) in row_buf.chunks_exact(2).enumerate() {
+                                        let px = (run_px0 + i as u32) as i32;
+                                        let pixel = u16::from_be_bytes([chunk[0], chunk[1]]);
+                                        wrote |= ppc_quickdraw_write_raw_pixel(
+                                            memory,
+                                            frame,
+                                            (px, py as i32),
+                                            pixel,
+                                        );
+                                    }
+                                }
+                            }
+                            8 => {
+                                let Some(addr) = row_base.checked_add(run_px0) else {
+                                    continue;
+                                };
+                                let (clut, entry_count) = indexed_clut.get_or_insert_with(|| {
+                                    (
+                                        ppc_quickdraw_surface_clut(memory, surface, 8),
+                                        ppc_indexed_depth_entry_count(8).unwrap_or(256),
+                                    )
+                                });
+                                row_buf.clear();
+                                row_buf.reserve(run_len);
+                                for rx in run_start..run_end {
+                                    let off = row_rgba_offset + (rx as usize) * 4;
+                                    let idx = ppc_cached_indexed_pixel(
+                                        (rgba[off], rgba[off + 1], rgba[off + 2]),
+                                        clut,
+                                        *entry_count,
+                                        &mut last_indexed,
+                                        &mut indexed_pixels,
+                                    );
+                                    row_buf.push(idx);
+                                }
+                                if memory.write_bytes(addr, &row_buf).is_some() {
+                                    wrote = true;
+                                } else {
+                                    for (i, &idx) in row_buf.iter().enumerate() {
+                                        let px = (run_px0 + i as u32) as i32;
+                                        wrote |= ppc_quickdraw_write_raw_pixel(
+                                            memory,
+                                            frame,
+                                            (px, py as i32),
+                                            u16::from(idx),
+                                        );
+                                    }
+                                }
+                            }
+                            depth @ (1 | 2 | 4) => {
+                                let (clut, entry_count) = indexed_clut.get_or_insert_with(|| {
+                                    (
+                                        ppc_quickdraw_surface_clut(memory, surface, depth),
+                                        ppc_indexed_depth_entry_count(depth).unwrap_or(1),
+                                    )
+                                });
+                                for rx in run_start..run_end {
+                                    let off = row_rgba_offset + (rx as usize) * 4;
+                                    let idx = ppc_cached_indexed_pixel(
+                                        (rgba[off], rgba[off + 1], rgba[off + 2]),
+                                        clut,
+                                        *entry_count,
+                                        &mut last_indexed,
+                                        &mut indexed_pixels,
+                                    );
+                                    let px = (run_px0 + (rx - run_start)) as i32;
+                                    wrote |= ppc_quickdraw_write_raw_pixel(
+                                        memory,
+                                        frame,
+                                        (px, py as i32),
+                                        u16::from(idx),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            });
         }
     }
     wrote
@@ -4366,6 +4797,39 @@ pub(super) fn ppc_group_box_layout(
         frame_top,
         title_gap: (gap_left < gap_right).then_some((gap_left, gap_right)),
     }
+}
+
+/// Resolve QuickDraw's system-font placeholders through the SysFontFam and
+/// SysFontSize low-memory globals ($0BA6/$0BA8). Font 0 names the system
+/// font and size 0 its size; applications such as the Quake demo's Options
+/// dialog swap these globals so standard control titles draw in Geneva 10.
+/// Inside Macintosh: Text (1993), pp. 4-11 and 4-89; Apple PopupCDEF.c
+/// DoUseWFont stuffs the same globals before calling the Menu Manager.
+pub(super) fn ppc_resolve_system_font(
+    memory: &mut PpcSectionMem,
+    font: i16,
+    size: i16,
+) -> (i16, i16) {
+    use crate::memory::globals::{DEFAULT_SYS_FONT_SIZE, addr};
+    let mut resolved = (font, size);
+    if font == PPC_QD_TEXT_FONT_DEFAULT {
+        let family = memory.read_u16_be(addr::SYS_FONT_FAM).unwrap_or(0) as i16;
+        if family > 0 {
+            resolved.0 = family;
+            // A substituted family needs an explicit size: size 0 would
+            // otherwise mean the default size of that family's face table.
+            if size == PPC_QD_TEXT_SIZE_SYSTEM {
+                resolved.1 = DEFAULT_SYS_FONT_SIZE as i16;
+            }
+        }
+    }
+    if size == PPC_QD_TEXT_SIZE_SYSTEM {
+        let system_size = memory.read_u16_be(addr::SYS_FONT_SIZE).unwrap_or(0) as i16;
+        if system_size > 0 && system_size != DEFAULT_SYS_FONT_SIZE as i16 {
+            resolved.1 = system_size;
+        }
+    }
+    resolved
 }
 
 pub(super) fn ppc_control_title_style(
@@ -4940,7 +5404,12 @@ fn ppc_draw_control_with_pen_normal(
                     );
                 }
                 let draw_left = draw_left.saturating_add(title_width);
-                let (draw_top, draw_bottom) = ppc_popup_box_vertical_bounds(draw_top, draw_bottom);
+                let popup_font = ppc_popup_control_font(memory, owner, proc_id);
+                let (draw_top, draw_bottom) = ppc_popup_box_vertical_bounds(
+                    draw_top,
+                    draw_bottom,
+                    (popup_font.0, popup_font.1),
+                );
                 let draw_right = draw_right.saturating_sub(1);
                 let mut wrote;
                 let enabled = memory
@@ -5056,17 +5525,22 @@ fn ppc_draw_control_with_pen_normal(
                 let display_title = ppc_popup_control_display_title(
                     &selected_text,
                     text_right.saturating_sub(text_left),
-                    PPC_QD_TEXT_FONT_DEFAULT,
-                    PPC_QD_TEXT_SIZE_SYSTEM,
+                    popup_font.0,
+                    popup_font.1,
                 );
                 if !display_title.is_empty() {
                     let _ = ppc_draw_text_bytes(
                         memory,
                         gworlds,
                         draw_owner,
-                        (text_left, draw_top.saturating_add(1).saturating_add(get_font_metrics(PPC_QD_TEXT_FONT_DEFAULT, PPC_QD_TEXT_SIZE_SYSTEM).ascent)),
-                        PPC_QD_TEXT_FONT_DEFAULT,
-                        PPC_QD_TEXT_SIZE_SYSTEM,
+                        (
+                            text_left,
+                            draw_top
+                                .saturating_add(1)
+                                .saturating_add(get_font_metrics(popup_font.0, popup_font.1).ascent),
+                        ),
+                        popup_font.0,
+                        popup_font.1,
                         PPC_QD_TEXT_MODE_SRC_OR,
                         ppc_theme_rgb(palette.frame_dark),
                         None,
@@ -5174,7 +5648,12 @@ fn ppc_draw_control_with_pen_normal(
             .collect::<Vec<_>>();
         let font_style = record.and_then(|record| record.font_style.as_ref());
         let mut title_style = ppc_control_title_style(proc_id, font_style);
-        if use_window_font && font_style.is_none() {
+        if crate::control_manager::is_popup_button_proc(proc_id) && font_style.is_none() {
+            let (font, size, face) = ppc_popup_control_font(memory, owner, proc_id);
+            title_style.font = font;
+            title_style.size = size;
+            title_style.face = face | title_style.face;
+        } else if use_window_font && font_style.is_none() {
             // useWFont titles use the owning port's text font, size and
             // face at draw time (PowerPlant sets them from a Txtr first).
             title_style.font = memory
@@ -5190,6 +5669,10 @@ fn ppc_draw_control_with_pen_normal(
                 title_style.size = size;
             }
         }
+        if matches!(proc_id, 0..=2) {
+            (title_style.font, title_style.size) =
+                ppc_resolve_system_font(memory, title_style.font, title_style.size);
+        }
         let advance =
             ppc_text_width_bytes(title_style.font, title_style.size, title_style.face, &title);
         let metrics = get_font_metrics(title_style.font, title_style.size);
@@ -5200,29 +5683,58 @@ fn ppc_draw_control_with_pen_normal(
             metrics.descent,
         );
         let popup = crate::control_manager::is_popup_button_proc(proc_id);
+        let mut title_clip_right = right;
         let (title_h, title) = if compact_custom {
             (centered_h, title)
         } else if popup {
-            // Popup CDEF labels are right-aligned immediately before the
-            // button's reserved title-width region, matching the 68K
-            // draw_popup_control_label path. Keep the label out of the
-            // selected-item content area.
+            // The popup CDEF draws its label inside the reserved title-width
+            // region, justified by the creation value (popupTitleLeftJust 0,
+            // CenterJust 1, RightJust -1) and clipped to that region with no
+            // ellipsis: Mac OS 8.1 draws "Loadout:" in a 60-pixel title area
+            // as "Loadout" (sheepshaver-ppc/34-popup-lists.png), cutting the
+            // text at the title area's inset right edge.
             let title_width = record
                 .and_then(|record| record.popup_title_width)
                 .unwrap_or(0)
                 .max(0);
             let popup_left = left.saturating_add(title_width);
-            let text_right = popup_left.saturating_sub(6);
-            let available_width = text_right.saturating_sub(left);
-            (
-                text_right.saturating_sub(advance).max(left),
-                ppc_popup_control_display_title(
-                    &title,
-                    available_width,
-                    title_style.font,
-                    title_style.size,
-                ),
-            )
+            let text_left = left.saturating_add(PPC_POPUP_TITLE_INSET);
+            let text_right = popup_left
+                .saturating_sub(PPC_POPUP_TITLE_INSET)
+                .max(text_left);
+            title_clip_right = text_right;
+            // The CDEF erases the whole title area (one text line high,
+            // centred like the title) to the port background before drawing
+            // the label: Mac OS 8.1 shows a white strip behind "Loadout" and
+            // "Theme:" on the grey group box (sheepshaver-ppc/34-popup-lists.png).
+            if title_width > 0 {
+                let color_port = memory
+                    .read_u16_be(owner.wrapping_add(6))
+                    .is_some_and(|version| version & 0xc000 == 0xc000);
+                let back = color_port
+                    .then(|| ppc_read_rgb_color(memory, owner + PPC_CGRAF_PORT_RGB_BK_COLOR_OFFSET))
+                    .flatten()
+                    .unwrap_or(PPC_RGB_WHITE);
+                let erase_top = centered_v.saturating_sub(metrics.ascent).max(top);
+                let erase_bottom = centered_v.saturating_add(metrics.descent).min(bottom);
+                if erase_top < erase_bottom {
+                    let _ = ppc_paint_rect_bounds(
+                        memory,
+                        gworlds,
+                        owner,
+                        (erase_top, left, erase_bottom, popup_left.min(right)),
+                        back,
+                        None,
+                    );
+                }
+            }
+            let slack = text_right.saturating_sub(text_left).saturating_sub(advance).max(0);
+            let title_h = match ppc_popup_control_title_justification(memory, control) {
+                0 => text_left,
+                1 => text_left.saturating_add(slack / 2),
+                _ => text_left.saturating_add(slack),
+            };
+            (title_h, title)
         } else {
             let title_h = match proc_id {
                 0 => centered_h,
@@ -5256,7 +5768,7 @@ fn ppc_draw_control_with_pen_normal(
         // Control titles are confined to the control rectangle. This matters
         // for compact custom CDEFs whose title is metadata rather than text
         // intended to be painted beside the control.
-        let title_clip = Some((top, left, bottom, right));
+        let title_clip = Some((top, left, bottom, title_clip_right));
         if matches!(proc_id, 0 | 1 | 2) && title.contains(&b'\r') {
             let lines: Vec<_> = title.split(|byte| *byte == b'\r').collect();
             let widths: Vec<_> = lines
@@ -5474,6 +5986,413 @@ mod theme_clip_row_tests {
             }
         }
         assert!(regions::PpcRegionRowCache::for_band(None, -1, 1).contains(0, 0));
+    }
+
+    fn write_test_region_handle(memory: &mut PpcSectionMem, handle: u32, body: u32, storage: &[u8]) {
+        memory.write_u32_be(handle, body).unwrap();
+        memory.write_bytes(body, storage).unwrap();
+    }
+
+    fn make_test_surface(
+        depth: u32,
+        width: u32,
+        height: u32,
+        surf_top: i16,
+        surf_left: i16,
+        fb_mapped_bytes: Option<usize>,
+        vis_storage: Option<&[u8]>,
+        clip_storage: Option<&[u8]>,
+    ) -> (PpcSectionMem, Vec<PpcGWorldRecord>, u32, u32, u32) {
+        const PORT: u32 = PPC_MAIN_GWORLD;
+        const PIXMAP_HANDLE: u32 = 0x0020_0000;
+        const PIXMAP: u32 = 0x0020_0100;
+        const VIS_HANDLE: u32 = 0x0020_0200;
+        const VIS_BODY: u32 = 0x0020_0300;
+        const CLIP_HANDLE: u32 = 0x0020_0400;
+        const CLIP_BODY: u32 = 0x0020_0500;
+        const FB_BASE: u32 = 0x0030_0000;
+
+        let row_bytes = match depth {
+            1 | 2 | 4 => width.div_ceil(8 / depth),
+            8 => width,
+            16 => width * 2,
+            32 => width * 4,
+            _ => unreachable!(),
+        };
+        let fb_len = (row_bytes * height) as usize;
+        let mapped_len = fb_mapped_bytes.unwrap_or(fb_len);
+
+        let mut memory = PpcSectionMem::new();
+        memory.add_region(PORT, vec![0u8; 0x100]);
+        memory.add_region(PIXMAP_HANDLE, vec![0u8; 0x1000]);
+        memory.add_region(FB_BASE, vec![0x5Au8; mapped_len]);
+
+        // CGrafPort header: portPixMap handle at +2, portVersion (0xC000) at +6.
+        memory.write_u32_be(PORT + 2, PIXMAP_HANDLE).unwrap();
+        memory.write_u16_be(PORT + 6, 0xC000).unwrap();
+        memory.write_u32_be(PIXMAP_HANDLE, PIXMAP).unwrap();
+
+        // PixMap fields: baseAddr(+0), rowBytes(+4, high bit set), bounds(+6..+14), pixelSize(+32).
+        memory.write_u32_be(PIXMAP, FB_BASE).unwrap();
+        memory
+            .write_u16_be(PIXMAP + 4, 0x8000 | (row_bytes as u16))
+            .unwrap();
+        memory.write_u16_be(PIXMAP + 6, surf_top as u16).unwrap();
+        memory.write_u16_be(PIXMAP + 8, surf_left as u16).unwrap();
+        memory
+            .write_u16_be(PIXMAP + 10, (surf_top + height as i16) as u16)
+            .unwrap();
+        memory
+            .write_u16_be(PIXMAP + 12, (surf_left + width as i16) as u16)
+            .unwrap();
+        memory.write_u16_be(PIXMAP + 32, depth as u16).unwrap();
+
+        if let Some(vis) = vis_storage {
+            write_test_region_handle(&mut memory, VIS_HANDLE, VIS_BODY, vis);
+            memory
+                .write_u32_be(PORT + PPC_CGRAF_PORT_VIS_RGN_OFFSET, VIS_HANDLE)
+                .unwrap();
+        }
+        if let Some(clip) = clip_storage {
+            write_test_region_handle(&mut memory, CLIP_HANDLE, CLIP_BODY, clip);
+            memory
+                .write_u32_be(PORT + PPC_CGRAF_PORT_CLIP_RGN_OFFSET, CLIP_HANDLE)
+                .unwrap();
+        }
+
+        let gworlds = vec![PpcGWorldRecord {
+            ui_theme: crate::ui_theme::UiThemeId::ClassicSystem7,
+            port: PORT,
+            pixmap_handle: PIXMAP_HANDLE,
+            pixmap: PIXMAP,
+            base_addr: FB_BASE,
+            gdevice: 0,
+            width,
+            height,
+            depth,
+            row_bytes,
+            pixels_locked: true,
+            pixels_no_purge: false,
+            private_gdevice: false,
+        }];
+        (memory, gworlds, PORT, FB_BASE, mapped_len as u32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reference_blit_theme_bitmap_excluding_rect(
+        memory: &mut PpcSectionMem,
+        gworlds: &[PpcGWorldRecord],
+        port: u32,
+        top: i16,
+        left: i16,
+        bitmap: &ThemeBitmap,
+        transparent: Option<Rgb8>,
+        excluded: Option<(i16, i16, i16, i16)>,
+    ) -> bool {
+        let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, port) else {
+            return false;
+        };
+        let clip_storage = memory
+            .read_u32_be(port.wrapping_add(PPC_CGRAF_PORT_CLIP_RGN_OFFSET))
+            .and_then(|clip_rgn| ppc_region_storage(memory, clip_rgn));
+        let vis_storage = memory
+            .read_u32_be(port.wrapping_add(PPC_CGRAF_PORT_VIS_RGN_OFFSET))
+            .and_then(|vis_rgn| ppc_region_storage(memory, vis_rgn));
+        let band_bottom = i32::from(top)
+            .saturating_add(i32::try_from(bitmap.height()).unwrap_or(i32::MAX))
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let mut vis_rows =
+            regions::PpcRegionRowCache::for_band(vis_storage.as_deref(), top, band_bottom);
+        let mut clip_rows =
+            regions::PpcRegionRowCache::for_band(clip_storage.as_deref(), top, band_bottom);
+        let mut pixels = HashMap::new();
+        let rgba = bitmap.rgba();
+        let mut wrote = false;
+        for y in 0..bitmap.height() {
+            for x in 0..bitmap.width() {
+                let offset = ((y * bitmap.width() + x) * 4) as usize;
+                let rgb = Rgb8 {
+                    r: rgba[offset],
+                    g: rgba[offset + 1],
+                    b: rgba[offset + 2],
+                };
+                if transparent == Some(rgb) {
+                    continue;
+                }
+                let port_h = i32::from(left) + x as i32;
+                let port_v = i32::from(top) + y as i32;
+                if excluded.is_some_and(|(t, l, b, r)| {
+                    i32::from(t) <= port_v
+                        && port_v < i32::from(b)
+                        && i32::from(l) <= port_h
+                        && port_h < i32::from(r)
+                }) {
+                    continue;
+                }
+                let point = surface.local_point((port_h, port_v));
+                let port_h = point.0 + i32::from(surface.left);
+                let port_v = point.1 + i32::from(surface.top);
+                if i16::try_from(port_h)
+                    .ok()
+                    .zip(i16::try_from(port_v).ok())
+                    .is_some_and(|(h, v)| vis_rows.contains(v, h) && clip_rows.contains(v, h))
+                {
+                    if surface.front_buffer.depth == 32 {
+                        let frame = surface.front_buffer;
+                        let (Ok(px), Ok(py)) = (u32::try_from(point.0), u32::try_from(point.1))
+                        else {
+                            continue;
+                        };
+                        if px >= frame.width || py >= frame.height {
+                            continue;
+                        }
+                        let Some(column) = px.checked_mul(4).filter(|column| {
+                            column
+                                .checked_add(4)
+                                .is_some_and(|end| end <= frame.row_bytes)
+                        }) else {
+                            continue;
+                        };
+                        let Some(address) = py
+                            .checked_mul(frame.row_bytes)
+                            .and_then(|row| row.checked_add(column))
+                            .and_then(|offset| frame.base_addr.checked_add(offset))
+                        else {
+                            continue;
+                        };
+                        let pixel =
+                            (u32::from(rgb.r) << 16) | (u32::from(rgb.g) << 8) | u32::from(rgb.b);
+                        wrote |= memory.write_u32_be(address, pixel).is_some();
+                    } else {
+                        let pixel = *pixels.entry((rgb.r, rgb.g, rgb.b)).or_insert_with(|| {
+                            ppc_quickdraw_surface_color_pixel(
+                                memory,
+                                surface,
+                                PpcRgbColor {
+                                    red: u16::from(rgb.r) * 0x0101,
+                                    green: u16::from(rgb.g) * 0x0101,
+                                    blue: u16::from(rgb.b) * 0x0101,
+                                },
+                            )
+                            .unwrap_or(0)
+                        });
+                        wrote |= ppc_quickdraw_write_raw_pixel(
+                            memory,
+                            surface.front_buffer,
+                            point,
+                            pixel,
+                        );
+                    }
+                }
+            }
+        }
+        wrote
+    }
+
+    #[test]
+    fn span_blit_matches_pixel_reference_across_depths_regions_transparency_and_exclusion() {
+        let mut bitmap = ThemeBitmap::new(20, 14, Rgb8 { r: 220, g: 220, b: 220 });
+        let palette = [
+            Rgb8 { r: 0, g: 0, b: 0 },
+            Rgb8 { r: 255, g: 255, b: 255 },
+            Rgb8 { r: 255, g: 0, b: 255 }, // transparent key
+            Rgb8 { r: 30, g: 120, b: 240 },
+            Rgb8 { r: 240, g: 80, b: 20 },
+        ];
+        {
+            let mut ctx = crate::ui_theme::ThemeDrawCtx::new(&mut bitmap);
+            for y in 0..14i16 {
+                for x in 0..20i16 {
+                    let c = palette[((x as usize * 3 + y as usize * 5)) % palette.len()];
+                    ctx.fill_rect(
+                        crate::ui_theme::ThemeRect {
+                            top: y,
+                            left: x,
+                            bottom: y + 1,
+                            right: x + 1,
+                        },
+                        c,
+                    );
+                }
+            }
+        }
+        let complex_vis = regions::ppc_region_storage_from_rows(
+            -3,
+            &[
+                vec![-4, 2, 5, 14],
+                vec![-4, 2, 5, 14],
+                vec![-2, 12],
+                vec![],
+                vec![-5, 1, 3, 7, 9, 15],
+                vec![-5, 1, 3, 7, 9, 15],
+                vec![-1, 13],
+                vec![-3, 16],
+                vec![0, 4, 8, 12],
+                vec![-2, 14],
+            ],
+        )
+        .unwrap();
+        let rect_clip = vec![0, 10, 0xff, 0xfd, 0xff, 0xfd, 0, 10, 0, 13];
+        let trans_key = Some(Rgb8 { r: 255, g: 0, b: 255 });
+
+        for depth in [1u32, 2, 4, 8, 16, 32] {
+            for &(transparent, excluded) in &[
+                (None, None),
+                (trans_key, Some((-1, 1, 6, 9))),
+                (None, Some((0, 10, 8, 5))), // empty excluded rect (l >= r)
+            ] {
+                let (mut fast_mem, gworlds, port, fb_base, fb_len) = make_test_surface(
+                    depth,
+                    16,
+                    12,
+                    -2,
+                    -3,
+                    None,
+                    Some(&complex_vis),
+                    Some(&rect_clip),
+                );
+                let (mut ref_mem, _, _, _, _) = make_test_surface(
+                    depth,
+                    16,
+                    12,
+                    -2,
+                    -3,
+                    None,
+                    Some(&complex_vis),
+                    Some(&rect_clip),
+                );
+                let fast_wrote = ppc_blit_theme_bitmap_excluding_rect(
+                    &mut fast_mem,
+                    &gworlds,
+                    port,
+                    -4,
+                    -5,
+                    &bitmap,
+                    transparent,
+                    excluded,
+                );
+                let ref_wrote = reference_blit_theme_bitmap_excluding_rect(
+                    &mut ref_mem,
+                    &gworlds,
+                    port,
+                    -4,
+                    -5,
+                    &bitmap,
+                    transparent,
+                    excluded,
+                );
+                assert_eq!(fast_wrote, ref_wrote, "depth={depth} excluded={excluded:?}");
+                let mut fast_bytes = vec![0u8; fb_len as usize];
+                let mut ref_bytes = vec![0u8; fb_len as usize];
+                fast_mem.read_bytes_into(fb_base, &mut fast_bytes).unwrap();
+                ref_mem.read_bytes_into(fb_base, &mut ref_bytes).unwrap();
+                assert_eq!(
+                    fast_bytes, ref_bytes,
+                    "framebuffer mismatch at depth={depth} transparent={transparent:?} excluded={excluded:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn span_blit_falls_back_cleanly_across_partial_unmapped_row_tail() {
+        let mut bitmap = ThemeBitmap::new(12, 4, Rgb8 { r: 100, g: 150, b: 200 });
+        {
+            let mut ctx = crate::ui_theme::ThemeDrawCtx::new(&mut bitmap);
+            for x in 0..12i16 {
+                ctx.fill_rect(
+                    crate::ui_theme::ThemeRect {
+                        top: 1,
+                        left: x,
+                        bottom: 2,
+                        right: x + 1,
+                    },
+                    Rgb8 {
+                        r: (x * 20) as u8,
+                        g: 80,
+                        b: 210,
+                    },
+                );
+            }
+        }
+        for (depth, mapped_bytes) in [(8u32, 18usize), (16, 36), (32, 72)] {
+            let (mut fast_mem, gworlds, port, fb_base, fb_len) =
+                make_test_surface(depth, 12, 4, 0, 0, Some(mapped_bytes), None, None);
+            let (mut ref_mem, _, _, _, _) =
+                make_test_surface(depth, 12, 4, 0, 0, Some(mapped_bytes), None, None);
+            let fast_wrote = ppc_blit_theme_bitmap_excluding_rect(
+                &mut fast_mem,
+                &gworlds,
+                port,
+                0,
+                0,
+                &bitmap,
+                None,
+                None,
+            );
+            let ref_wrote = reference_blit_theme_bitmap_excluding_rect(
+                &mut ref_mem,
+                &gworlds,
+                port,
+                0,
+                0,
+                &bitmap,
+                None,
+                None,
+            );
+            assert!(fast_wrote);
+            assert_eq!(fast_wrote, ref_wrote);
+            let mut fast_bytes = vec![0u8; fb_len as usize];
+            let mut ref_bytes = vec![0u8; fb_len as usize];
+            fast_mem.read_bytes_into(fb_base, &mut fast_bytes).unwrap();
+            ref_mem.read_bytes_into(fb_base, &mut ref_bytes).unwrap();
+            assert_eq!(fast_bytes, ref_bytes, "partial-row fallback mismatch at depth={depth}");
+        }
+    }
+
+    #[test]
+    fn retained_dialog_frame_chrome_skips_excluded_interior_and_batches_spans() {
+        use crate::memory::write_log;
+
+        // Fullscreen plainDBox whose 1-px frame lies outside the 64x32 surface:
+        // excluding content=(0, 0, 32, 64) leaves zero writable pixels.
+        let (mut mem, gworlds, _, _, _) = make_test_surface(16, 64, 32, 0, 0, None, None, None);
+        write_log::start();
+        assert!(theme::ppc_draw_retained_dialog_frame_chrome(
+            &mut mem,
+            &gworlds,
+            (0, 0, 32, 64),
+            (-1, -1, 33, 65),
+            2,
+        ));
+        let offscreen_writes = write_log::take();
+        assert!(
+            offscreen_writes.is_empty(),
+            "excluded fullscreen interior must issue zero writes, got {}",
+            offscreen_writes.len()
+        );
+
+        // On-screen plainDBox with fill_content=true (20x10): each row must be
+        // written as a single 40-byte span (10 writes total, not 200 scalar writes).
+        write_log::start();
+        assert!(theme::ppc_draw_retained_dialog_frame(
+            &mut mem,
+            &gworlds,
+            (5, 10, 13, 28),
+            (4, 9, 14, 29),
+            2,
+        ));
+        let span_writes = write_log::take();
+        assert_eq!(
+            span_writes.len(),
+            10,
+            "expected one batched span write per row (10), got {}",
+            span_writes.len()
+        );
+        assert!(
+            span_writes.iter().all(|&(_, len)| len == 40),
+            "expected 40-byte (20x16bpp) spans, got {span_writes:?}"
+        );
     }
 }
 

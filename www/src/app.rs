@@ -156,9 +156,19 @@ fn LibraryPage(
     let category = RwSignal::new(None::<&'static str>);
     let alphabetical = RwSignal::new(false);
     let popularity = RwSignal::new(crate::popularity::Popularity::default());
+    // Hold the popularity-sorted list until rankings arrive so the A-Z
+    // fallback order never flashes first, but stop waiting after a bound.
+    let popularity_ready = RwSignal::new(false);
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         popularity.set(crate::popularity::fetch().await);
+        popularity_ready.set(true);
     });
+    set_timeout(
+        move || {
+            let _ = popularity_ready.try_set(true);
+        },
+        POPULARITY_WAIT,
+    );
     let install_on_macos = RwSignal::new(true);
     let total = library_games(show_unapproved).count();
 
@@ -312,6 +322,11 @@ fn LibraryPage(
                 </div>
                 <div class="library-list">
                     {move || {
+                        if !alphabetical.get() && !popularity_ready.get() {
+                            return view! {
+                                <p class="library-empty">"Loading titles…"</p>
+                            }.into_any();
+                        }
                         let mut games = filtered_library_games(
                             show_unapproved,
                             &query.get(),
@@ -331,10 +346,11 @@ fn LibraryPage(
                                 <p class="library-empty">{message}</p>
                             }.into_any()
                         } else {
-                            games.into_iter().map(|game| {
+                            games.into_iter().enumerate().map(|(index, game)| {
                                 view! {
                                     <LibraryGameCard
                                         game=game
+                                        eager_thumb=index < EAGER_LIBRARY_THUMBS
                                         show_unapproved=show_unapproved
                                         set_active_game=set_active_game
                                         set_view=set_view
@@ -349,9 +365,19 @@ fn LibraryPage(
     }
 }
 
+/// How long the library waits for popularity rankings before falling back
+/// to A-Z order.
+const POPULARITY_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Library cards whose thumbnails load eagerly: the first two rows of the
+/// widest (four-column) layout, which are visible on first paint. The rest
+/// load lazily as they approach the viewport.
+const EAGER_LIBRARY_THUMBS: usize = 8;
+
 #[component]
 fn LibraryGameCard(
     game: &'static Game,
+    eager_thumb: bool,
     show_unapproved: bool,
     set_active_game: WriteSignal<&'static Game>,
     set_view: WriteSignal<&'static str>,
@@ -378,7 +404,7 @@ fn LibraryGameCard(
                 set_document_head_for_game(game);
             }
         >
-            <span class="library-card__thumb"><GameThumb game=game/></span>
+            <span class="library-card__thumb"><GameThumb game=game eager=eager_thumb/></span>
             <span class="library-card__title">{game.title}</span>
             <span class="library-card__tags" aria-label="Game tags">
                 {game.architectures.iter().copied().map(|architecture| view! {

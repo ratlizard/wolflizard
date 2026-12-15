@@ -1,5 +1,5 @@
     use super::super::test_helpers::{setup, setup_with_port, MockCpu, TEST_SP};
-    use super::DialogItemTextStyle;
+    use super::{DialogItemTextStyle, DIALOG_ITEM_CHECKBOX, DIALOG_ITEM_RADIO};
     use crate::cpu::{CpuOps, Register};
     use crate::memory::{MacMemoryBus, MemoryBus};
     use crate::mac_roman::decode_mac_roman;
@@ -2142,6 +2142,201 @@
     }
 
     #[test]
+    fn control_hierarchy_dialog_returns_static_text_items_as_controls() {
+        // Klondike 7.7.1's About dialog has a 'dlgx' requesting
+        // kDialogFlagsUseControlHierarchy and calls GetDialogItemAsControl
+        // on statText item 6, then sets its text through the control. The
+        // 68K path returned paramErr and the game showed an error alert.
+        // Appearance Manager 1.0, "Dialog items as controls".
+        let (mut disp, mut cpu, mut bus) = setup();
+        let screen_base = bus.alloc((640 * 480) as u32);
+        bus.write_long(0x0824, screen_base);
+        disp.screen_mode = (screen_base, 640, 640, 480, 8);
+        let ditl = build_test_ditl_items(&[
+            (8 | 0x80, (10, 10, 30, 200), b"v7.0"),
+            (16 | 0x80, (40, 10, 60, 200), b"0"),
+        ]);
+        disp.install_test_resource(&mut bus, *b"DITL", 1931, &ditl);
+        disp.install_test_resource(
+            &mut bus,
+            *b"DLOG",
+            1930,
+            &build_test_dlog((40, 50, 120, 240), 1931, 0),
+        );
+        disp.install_test_resource(
+            &mut bus,
+            *b"DLOG",
+            1940,
+            &build_test_dlog((40, 50, 120, 240), 1931, 0),
+        );
+        disp.install_test_resource(&mut bus, *b"dlgx", 1930, &[0, 0, 0, 0, 0, 0x0B]);
+
+        let new_dialog = |disp: &mut TrapDispatcher,
+                          cpu: &mut MockCpu,
+                          bus: &mut MacMemoryBus,
+                          id: u16| {
+            bus.write_long(TEST_SP, 0xFFFF_FFFF);
+            bus.write_long(TEST_SP + 4, 0);
+            bus.write_word(TEST_SP + 8, id);
+            cpu.write_reg(Register::A7, TEST_SP);
+            disp.dispatch_dialog(true, 0x17C, cpu, bus).unwrap().unwrap();
+            bus.read_long(TEST_SP + 10)
+        };
+        let as_control = |disp: &mut TrapDispatcher,
+                          cpu: &mut MockCpu,
+                          bus: &mut MacMemoryBus,
+                          dialog: u32,
+                          item: u16| {
+            let out = bus.alloc(4);
+            bus.write_long(TEST_SP, out);
+            bus.write_word(TEST_SP + 4, item);
+            bus.write_long(TEST_SP + 6, dialog);
+            bus.write_word(TEST_SP + 10, 0xBEEF);
+            cpu.write_reg(Register::A7, TEST_SP);
+            cpu.write_reg(Register::D0, 0x050F);
+            disp.dispatch_dialog(true, 0x268, cpu, bus).unwrap().unwrap();
+            (bus.read_word(TEST_SP + 10) as i16, bus.read_long(out))
+        };
+
+        // Without the hierarchy flag statText is not a control.
+        let plain = new_dialog(&mut disp, &mut cpu, &mut bus, 1940);
+        assert_eq!(
+            as_control(&mut disp, &mut cpu, &mut bus, plain, 1),
+            (crate::dialog_manager::DIALOG_PARAM_ERR, 0)
+        );
+
+        let dialog = new_dialog(&mut disp, &mut cpu, &mut bus, 1930);
+        let (err, control) = as_control(&mut disp, &mut cpu, &mut bus, dialog, 1);
+        assert_eq!(err, 0);
+        assert_ne!(control, 0);
+        assert_eq!(
+            as_control(&mut disp, &mut cpu, &mut bus, dialog, 1),
+            (0, control)
+        );
+        let ctrl_ptr = bus.read_long(control);
+        assert_eq!(bus.read_long(ctrl_ptr + 4), dialog);
+        assert_eq!(bus.read_word(ctrl_ptr + 8) as i16, 10);
+        assert_eq!(bus.read_word(ctrl_ptr + 14) as i16, 200);
+
+        // GetControlData('text') reads the item's live text.
+        let buffer = bus.alloc(64);
+        let actual = bus.alloc(4);
+        let get_text = |disp: &mut TrapDispatcher,
+                        cpu: &mut MockCpu,
+                        bus: &mut MacMemoryBus| {
+            bus.write_long(TEST_SP, actual);
+            bus.write_long(TEST_SP + 4, buffer);
+            bus.write_long(TEST_SP + 8, 64);
+            bus.write_long(TEST_SP + 12, u32::from_be_bytes(*b"text"));
+            bus.write_word(TEST_SP + 16, 0);
+            bus.write_long(TEST_SP + 18, control);
+            cpu.write_reg(Register::A7, TEST_SP);
+            cpu.write_reg(Register::D0, 0x0013);
+            disp.dispatch_control(true, 0x273, cpu, bus).unwrap().unwrap();
+            assert_eq!(bus.read_word(TEST_SP + 22), 0);
+            let len = bus.read_long(actual);
+            bus.read_bytes(buffer, len as usize)
+        };
+        assert_eq!(get_text(&mut disp, &mut cpu, &mut bus), b"v7.0");
+
+        // SetControlData('text') replaces the dialog item's text.
+        let text = bus.alloc(8);
+        bus.write_bytes(text, b"v7.7.1");
+        bus.write_long(TEST_SP, text);
+        bus.write_long(TEST_SP + 4, 6);
+        bus.write_long(TEST_SP + 8, u32::from_be_bytes(*b"text"));
+        bus.write_word(TEST_SP + 12, 0);
+        bus.write_long(TEST_SP + 14, control);
+        cpu.write_reg(Register::A7, TEST_SP);
+        cpu.write_reg(Register::D0, 0x0012);
+        disp.dispatch_control(true, 0x273, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.read_word(TEST_SP + 18), 0);
+        assert_eq!(disp.dialog_items[&dialog][0].text, "v7.7.1");
+        assert_eq!(get_text(&mut disp, &mut cpu, &mut bus), b"v7.7.1");
+
+        // editText items are controls too (Klondike's Scores dialog), and
+        // SetDialogItemText accepts the control handle in place of the
+        // item handle.
+        let (err, edit_control) = as_control(&mut disp, &mut cpu, &mut bus, dialog, 2);
+        assert_eq!(err, 0);
+        assert_ne!(edit_control, 0);
+        assert_ne!(edit_control, control);
+        let pstr = bus.alloc(8);
+        bus.write_bytes(pstr, b"\x03123");
+        bus.write_long(TEST_SP, pstr);
+        bus.write_long(TEST_SP + 4, edit_control);
+        cpu.write_reg(Register::A7, TEST_SP);
+        disp.dispatch_dialog(true, 0x18F, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        assert_eq!(disp.dialog_items[&dialog][1].text, "123");
+        let item_handle = TrapDispatcher::dialog_item_handle(&bus, dialog, 2);
+        let item_ptr = bus.read_long(item_handle);
+        assert_eq!(bus.read_bytes(item_ptr, 3), b"123");
+    }
+
+    #[test]
+    fn push_button_default_tag_makes_the_dialog_default_item() {
+        // Klondike 7.7.1 marks its About dialog's "Later" button default
+        // with SetControlData(kControlPushButtonDefaultTag) instead of
+        // SetDialogDefaultItem; the ring was missing on 68K.
+        // Appearance Manager ControlDefinitions.h.
+        let (mut disp, mut cpu, mut bus) = setup();
+        let screen_base = bus.alloc((640 * 480) as u32);
+        bus.write_long(0x0824, screen_base);
+        disp.screen_mode = (screen_base, 640, 640, 480, 8);
+        let ditl = build_test_ditl_items(&[
+            (4, (50, 20, 70, 100), b"Register"),
+            (4, (50, 120, 70, 200), b"Later"),
+        ]);
+        disp.install_test_resource(&mut bus, *b"DITL", 1951, &ditl);
+        disp.install_test_resource(
+            &mut bus,
+            *b"DLOG",
+            1950,
+            &build_test_dlog((40, 50, 120, 260), 1951, 0),
+        );
+        bus.write_long(TEST_SP, 0xFFFF_FFFF);
+        bus.write_long(TEST_SP + 4, 0);
+        bus.write_word(TEST_SP + 8, 1950);
+        cpu.write_reg(Register::A7, TEST_SP);
+        disp.dispatch_dialog(true, 0x17C, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        let dialog = bus.read_long(TEST_SP + 10);
+        assert!(!disp.dialog_default_outlines.contains(&dialog));
+
+        let button = TrapDispatcher::dialog_item_handle(&bus, dialog, 2);
+        assert_eq!(disp.dialog_control_handles.get(&button), Some(&(dialog, 2)));
+        let flag = bus.alloc(2);
+        let set_default = |disp: &mut TrapDispatcher,
+                           cpu: &mut MockCpu,
+                           bus: &mut MacMemoryBus,
+                           value: u8| {
+            bus.write_byte(flag, value);
+            bus.write_long(TEST_SP, flag);
+            bus.write_long(TEST_SP + 4, 1);
+            bus.write_long(TEST_SP + 8, u32::from_be_bytes(*b"dflt"));
+            bus.write_word(TEST_SP + 12, 0);
+            bus.write_long(TEST_SP + 14, button);
+            cpu.write_reg(Register::A7, TEST_SP);
+            cpu.write_reg(Register::D0, 0x0012);
+            disp.dispatch_control(true, 0x273, cpu, bus).unwrap().unwrap();
+            assert_eq!(bus.read_word(TEST_SP + 18), 0);
+        };
+        set_default(&mut disp, &mut cpu, &mut bus, 1);
+        assert!(disp.dialog_default_outlines.contains(&dialog));
+        assert_eq!(
+            bus.read_word(dialog + crate::dialog_manager::DIALOG_DEFAULT_ITEM_OFFSET),
+            2
+        );
+        set_default(&mut disp, &mut cpu, &mut bus, 0);
+        assert!(!disp.dialog_default_outlines.contains(&dialog));
+    }
+
+    #[test]
     fn get_new_dialog_keeps_dlog_go_away_flag_and_ref_con() {
         // GetNewDialog passes the DLOG's goAwayFlag and refCon to NewDialog
         // (Inside Macintosh Volume I, I-413 and I-425). TacOps closes its
@@ -2566,6 +2761,47 @@
             0x77,
             "visible GetNewDialog should draw the standard dialog background immediately"
         );
+    }
+
+    #[test]
+    fn showing_initially_hidden_dialog_preserves_background_palette() {
+        for visible in [false, true] {
+            let (mut disp, mut cpu, mut bus) = setup();
+            let screen_base = bus.alloc(320 * 240);
+            bus.write_long(0x0824, screen_base);
+            disp.screen_mode = (screen_base, 320, 320, 240, 8);
+            let before = *disp.device_clut;
+            let mut dlog = build_test_dlog((40, 50, 120, 250), 129, 0);
+            dlog[10] = u8::from(visible);
+            let ditl = build_test_ditl_item(8, (8, 8, 24, 80), b"Mission");
+            // One tolerant color absent from the device table.
+            let mut palette = [0u8; 32];
+            palette[1] = 1;
+            palette[16..22].copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]);
+            palette[23] = 2;
+            disp.install_test_resource(&mut bus, *b"DLOG", 128, &dlog);
+            disp.install_test_resource(&mut bus, *b"DITL", 129, &ditl);
+            disp.install_test_resource(&mut bus, *b"pltt", 128, &palette);
+            bus.write_long(TEST_SP, u32::MAX);
+            bus.write_long(TEST_SP + 4, 0);
+            bus.write_word(TEST_SP + 8, 128);
+            disp.dispatch_dialog(true, 0x17C, &mut cpu, &mut bus)
+                .unwrap()
+                .unwrap();
+            let dialog = bus.read_long(TEST_SP + 10);
+            assert_ne!(dialog, 0);
+            if visible {
+                assert!(disp.window_palettes.contains_key(&dialog));
+                assert!(disp.device_clut.contains(&[0x1234, 0x5678, 0x9ABC]));
+            } else {
+                // GetNewDialog leaves its result on the stack for ShowWindow.
+                disp.dispatch_window(true, 0x115, &mut cpu, &mut bus)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(disp.front_window, dialog);
+                assert_eq!(*disp.device_clut, before);
+            }
+        }
     }
 
     #[test]
@@ -6417,6 +6653,83 @@
         }
     }
 
+    #[test]
+    fn dialog_select_key_draws_typed_text_in_edit_item() {
+        // IM:I I-417: DialogSelect passes a keyDown for the active editText
+        // item to TEKey, and TEKey redraws the text before returning
+        // (IM:I I-385). Sigma Chess types its analysis time through
+        // DialogSelect; the characters must appear without an update event.
+        let (mut disp, mut cpu, mut bus) = setup_with_port();
+        let dialog_ptr = 0x181000u32; // the port from setup_with_port
+        let screen_base = bus.read_long(dialog_ptr + 2);
+        let row_bytes = u32::from(bus.read_word(dialog_ptr + 6) & 0x3FFF);
+        let event_ptr = 0x300000u32;
+        let dialog_out_ptr = 0x300100u32;
+        let item_hit_ptr = 0x300104u32;
+        let items_handle = bus.alloc(4);
+        let ditl_ptr = bus.alloc(16);
+        let item_text_handle = bus.alloc(4);
+        let text_h = TrapDispatcher::allocate_te_handle(&mut bus);
+        let rect = (20i16, 30i16, 40i16, 110i16);
+
+        disp.front_window = dialog_ptr;
+        bus.write_long(dialog_ptr + 156, items_handle);
+        bus.write_long(dialog_ptr + 160, text_h);
+        bus.write_word(dialog_ptr + 164, 0); // editField = first item
+        bus.write_long(items_handle, ditl_ptr);
+        bus.write_word(ditl_ptr, 0); // one item
+        bus.write_long(ditl_ptr + 2, item_text_handle);
+        bus.write_word(ditl_ptr + 6, rect.0 as u16);
+        bus.write_word(ditl_ptr + 8, rect.1 as u16);
+        bus.write_word(ditl_ptr + 10, rect.2 as u16);
+        bus.write_word(ditl_ptr + 12, rect.3 as u16);
+        bus.write_byte(ditl_ptr + 14, 16); // editText
+        bus.write_byte(ditl_ptr + 15, 0);
+        bus.write_long(item_text_handle, 0); // empty text handle
+
+        disp.current_port.with_mut(|current_port| *current_port = dialog_ptr);
+        disp.tx_font = 4;
+        disp.tx_size = 10;
+        disp.initialize_te_record(&mut bus, text_h, rect, rect);
+        let te_ptr = bus.read_long(text_h);
+        bus.write_word(te_ptr + TrapDispatcher::TE_ACTIVE_OFFSET, 1);
+        disp.dialog_items.insert(
+            dialog_ptr,
+            vec![DialogItem {
+                item_type: 16,
+                rect,
+                text: String::new(),
+                resource_id: 0,
+                proc_ptr: 0,
+                sel_start: 0,
+                sel_end: 0,
+            }],
+        );
+        assert_eq!(
+            count_set_pixels(&bus, screen_base, row_bytes, rect.0, rect.1, rect.2, rect.3),
+            0
+        );
+
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_word(event_ptr, 3); // keyDown
+        bus.write_long(event_ptr + 2, u32::from(b'W'));
+        bus.write_long(TEST_SP, item_hit_ptr);
+        bus.write_long(TEST_SP + 4, dialog_out_ptr);
+        bus.write_long(TEST_SP + 8, event_ptr);
+        disp.dispatch_dialog(true, 0x180, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(bus.read_byte(TEST_SP + 12), 1, "DialogSelect reports the edit item");
+        assert_eq!(bus.read_word(te_ptr + TrapDispatcher::TE_LENGTH_OFFSET), 1);
+        assert_eq!(TrapDispatcher::te_text_bytes(&bus, text_h)[0], b'W');
+        assert_eq!(text_handle_bytes(&bus, item_text_handle), b"W");
+        assert!(
+            count_set_pixels(&bus, screen_base, row_bytes, rect.0, rect.1, rect.2, rect.3) > 0,
+            "the typed character is drawn inside the editText item"
+        );
+    }
+
     fn dialog_select_edit_text_key_results_for_theme(
         theme_id: UiThemeId,
     ) -> DialogSelectEditTextKeySnapshot {
@@ -9573,6 +9886,71 @@
     }
 
     #[test]
+    fn modal_dialog_draws_replaced_picture_without_repainting_other_items() {
+        let (mut disp, mut cpu, mut bus) = setup();
+        let screen = bus.alloc(800 * 600);
+        bus.write_long(0x0824, screen);
+        disp.set_screen_mode_for_test(screen, 800, 800, 600, 8);
+        let bounds = (100, 100, 180, 260);
+        let rect = (8, 8, 24, 24);
+        let item_type = 0x80 | super::DIALOG_ITEM_PICTURE;
+        let mut dlog = build_test_dlog(bounds, 1711, 0);
+        dlog[10] = 1;
+        let ditl = build_test_ditl_items(&[(item_type, rect, &128i16.to_be_bytes())]);
+        disp.install_test_resource(&mut bus, *b"DLOG", 1710, &dlog);
+        disp.install_test_resource(&mut bus, *b"DITL", 1711, &ditl);
+        let mut placeholder = solid_fill_pict_resource(16, 16);
+        placeholder[13..21].fill(0);
+        disp.install_test_resource(&mut bus, *b"PICT", 128, &placeholder);
+
+        bus.write_long(TEST_SP, u32::MAX);
+        bus.write_long(TEST_SP + 4, 0);
+        bus.write_word(TEST_SP + 8, 1710);
+        disp.dispatch_dialog(true, 0x17C, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        let dialog_ptr = bus.read_long(TEST_SP + 10);
+        assert!(disp.dialog_visible_snapshots.contains_key(&dialog_ptr));
+        let picture_pixel = screen + 116 * 800 + 116;
+        assert_eq!(bus.read_byte(picture_pixel), 0);
+
+        let replacement = solid_fill_pict_resource(16, 16);
+        let replacement_ptr = bus.alloc(replacement.len() as u32);
+        bus.write_bytes(replacement_ptr, &replacement);
+        let replacement_handle = bus.alloc(4);
+        bus.write_long(replacement_handle, replacement_ptr);
+        let box_ptr = bus.alloc(8);
+        for (offset, coordinate) in [(0, rect.0), (2, rect.1), (4, rect.2), (6, rect.3)] {
+            bus.write_word(box_ptr + offset, coordinate as u16);
+        }
+
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, box_ptr);
+        bus.write_long(TEST_SP + 4, replacement_handle);
+        bus.write_word(TEST_SP + 8, u16::from(item_type));
+        bus.write_word(TEST_SP + 10, 1);
+        bus.write_long(TEST_SP + 12, dialog_ptr);
+        disp.dispatch_dialog(true, 0x18E, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+
+        let separate_artwork = screen + 140 * 800 + 140;
+        bus.write_byte(separate_artwork, 0x42);
+        disp.refresh_visible_dialog_snapshot_region_for_port(&bus, dialog_ptr, (140, 140, 141, 141));
+
+        cpu.write_reg(Register::A7, TEST_SP);
+        let item_hit_ptr = bus.alloc(2);
+        bus.write_long(TEST_SP, item_hit_ptr);
+        bus.write_long(TEST_SP + 4, 0);
+        disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(bus.read_byte(picture_pixel), 255);
+        assert_eq!(bus.read_byte(separate_artwork), 0x42);
+    }
+
+    #[test]
     fn dialog_picture_items_clip_without_rescaling_the_destination() {
         for theme in [UiThemeId::ClassicSystem7, UiThemeId::SystemlessDefault] {
             let (mut disp, _cpu, mut bus) = setup();
@@ -10158,6 +10536,54 @@
     }
 
     #[test]
+    fn inactive_dialog_radio_uses_device_gray_for_outline_and_dot() {
+        check_inactive_dialog_indicator(DIALOG_ITEM_RADIO);
+    }
+
+    #[test]
+    fn inactive_dialog_checkbox_uses_device_gray_for_outline_and_cross() {
+        check_inactive_dialog_indicator(DIALOG_ITEM_CHECKBOX);
+    }
+
+    fn check_inactive_dialog_indicator(item_type: u8) {
+        let (mut disp, _cpu, mut bus) = setup();
+        let base = bus.alloc(320 * 240);
+        disp.set_screen_mode_for_test(base, 320, 320, 240, 8);
+        disp.device_clut.set_entry(42, [0x7FFF; 3]);
+        let bounds = (40, 40, 120, 220);
+        let dialog = bus.alloc(170);
+        let control = bus.alloc(296);
+        let handle = bus.alloc(4);
+        bus.write_long(handle, control);
+        bus.write_byte(control + 16, 255);
+        bus.write_byte(control + 17, 255);
+        bus.write_word(control + 18, 1);
+        disp.dialog_control_handles.insert(handle, (dialog, 1));
+        disp.dialog_control_values.insert((dialog, 1), 1);
+        let items = [DialogItem {
+            item_type,
+            rect: (20, 20, 40, 160),
+            text: String::new(),
+            resource_id: 0,
+            proc_ptr: 0,
+            sel_start: 0,
+            sel_end: 0,
+        }];
+        let outline = base + 64 * 320 + 66;
+        let center = base + 69 * 320 + 67;
+        disp.draw_dialog(&mut bus, bounds, 1, "", &items, 0, "", 0, false, dialog);
+        assert_eq!(bus.read_byte(outline), 42);
+        assert_eq!(bus.read_byte(center), 42);
+
+        for (hilite, ink) in [(0, 255), (255, 42)] {
+            bus.write_byte(control + 17, hilite);
+            disp.redraw_standard_dialog_items(&mut bus, bounds, &items, 0, "", 0, dialog, None);
+            assert_eq!(bus.read_byte(outline), ink);
+            assert_eq!(bus.read_byte(center), ink);
+        }
+    }
+
+    #[test]
     fn setctlvalue_reaches_drawdialog_and_retained_radio_composition() {
         // ModalDialog refreshes its retained framebuffer by erasing and
         // redrawing standard controls. The live ControlRecord value remains
@@ -10214,6 +10640,40 @@
             screen_pixel_is_set(&bus, screen_base, row_bytes, 67, 69),
             "retained redraw should preserve the selected radio dot"
         );
+    }
+
+    #[test]
+    fn retained_dialog_redraw_preserves_artwork_under_untitled_choice_controls() {
+        let screen_base = 0x300000;
+        let row_bytes = 64;
+        let bounds = (40, 40, 120, 220);
+        let (mut disp, _cpu, mut bus) = setup();
+        let dialog_ptr = bus.alloc(170);
+        disp.set_screen_mode_for_test(screen_base, row_bytes, 512, 342, 1);
+        let items = [
+            DialogItem {
+                item_type: DIALOG_ITEM_CHECKBOX,
+                rect: (10, 20, 30, 160),
+                ..Default::default()
+            },
+            DialogItem {
+                item_type: DIALOG_ITEM_RADIO,
+                rect: (40, 20, 60, 160),
+                ..Default::default()
+            },
+        ];
+
+        // Simulate picture pixels painted inside the hit rectangles, away
+        // from the indicators. The subsequent retained redraw has no pictures.
+        for y in [60, 90] {
+            bus.write_byte(screen_base + y * row_bytes + 100 / 8, 0x08);
+        }
+
+        disp.redraw_standard_dialog_items(&mut bus, bounds, &items, 0, "", 0, dialog_ptr, None);
+
+        for y in [60, 90] {
+            assert!(screen_pixel_is_set(&bus, screen_base, row_bytes, 100, y));
+        }
     }
 
     #[test]
@@ -11064,6 +11524,56 @@
             (44..59).any(|v| bus.read_byte(screen_base + v as u32 * 320 + h as u32) == gray_index)
         });
         assert!(label_ink, "disabled labels should use device-gray ink");
+    }
+
+    #[test]
+    fn pressed_classic_button_inverts_only_the_rounded_interior() {
+        let (mut disp, _cpu, mut bus) = setup();
+        let base = bus.alloc(80 * 48);
+        disp.set_screen_mode_for_test(base, 80, 80, 48, 8);
+        for height in [20, 24] {
+            bus.write_bytes(base, &[37; 80 * 48]);
+            let bottom = 10 + height;
+            disp.draw_button_state(&mut bus, 10, 10, bottom, 70, "", false, true);
+            let before: Vec<_> = (0..80 * 48).map(|i| bus.read_byte(base + i)).collect();
+            let face = bus.read_byte(base + 20 * 80 + 40);
+            assert_ne!(face, 37);
+            for pressed in [true, false] {
+                disp.invert_button_rect(&mut bus, 10, 10, bottom, 70);
+                for (i, &pixel) in before.iter().enumerate() {
+                    let expected = if pressed && pixel == face { !pixel } else { pixel };
+                    assert_eq!(
+                        bus.read_byte(base + i as u32),
+                        expected,
+                        "height {height}, pressed {pressed}, ({}, {})",
+                        i % 80,
+                        i / 80
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_push_buttons_leave_splash_artwork_untouched() {
+        let (mut disp, _cpu, mut bus) = setup();
+        let base = bus.alloc(320 * 200);
+        disp.set_screen_mode_for_test(base, 320, 320, 200, 8);
+        let row = [211; 320];
+        for y in 0..200 {
+            bus.write_bytes(base + y * 320, &row);
+        }
+
+        // Blackjack Deluxe puts a zero-area Cancel control over its splash.
+        disp.draw_button_state(&mut bus, 70, 130, 70, 130, "Cancel", false, false);
+        disp.draw_button_state(&mut bus, 80, 130, 80, 165, "OK", true, false);
+        disp.draw_button_state(&mut bus, 90, 130, 105, 130, "OK", false, true);
+
+        for y in 0..200 {
+            for x in 0..320 {
+                assert_eq!(bus.read_byte(base + y * 320 + x), 211, "({x}, {y})");
+            }
+        }
     }
 
     // At 1 bit there is no gray ink: a disabled push button's title is drawn
@@ -12198,6 +12708,47 @@
             }
         }
         assert!(saw_visible_ink && saw_clipped_ink);
+    }
+
+    #[test]
+    fn te_text_box_uses_classic_geneva_line_spacing() {
+        let (mut disp, mut cpu, mut bus) = setup_with_port();
+        let port = 0x181000;
+        disp.current_port.with_mut(|current_port| *current_port = port);
+        disp.tx_font = 3;
+        disp.tx_face = 1;
+        disp.tx_size = 10;
+        bus.write_word(port + 68, 3);
+        bus.write_byte(port + 70, 1);
+        bus.write_word(port + 74, 10);
+
+        let screen_base = bus.read_long(0x0824);
+        disp.set_screen_mode_for_test(screen_base, 64, 512, 342, 1);
+        let text = bus.alloc(13);
+        let rect = bus.alloc(8);
+        bus.write_bytes(text, b"A\rA\rA\rA\rA\rA\rA");
+        bus.write_word(rect + 4, 91);
+        bus.write_word(rect + 6, 24);
+        let sp = TEST_SP - 14;
+        cpu.write_reg(Register::A7, sp);
+        bus.write_word(sp, 0);
+        bus.write_long(sp + 2, rect);
+        bus.write_long(sp + 6, 13);
+        bus.write_long(sp + 10, text);
+        disp.dispatch_dialog(true, 0x1CE, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+
+        // Bold Geneva 10 uses a 13-pixel line height. The seventh glyph
+        // should match the first, shifted down by six lines.
+        let first: Vec<_> = (0..13)
+            .flat_map(|row| bus.read_bytes(screen_base + row * 64, 3))
+            .collect();
+        let last: Vec<_> = (78..91)
+            .flat_map(|row| bus.read_bytes(screen_base + row * 64, 3))
+            .collect();
+        assert!(first.iter().any(|&byte| byte != 0));
+        assert_eq!(last, first);
     }
 
     #[test]
@@ -15760,6 +16311,51 @@
     }
 
     #[test]
+    fn popup_resctrl_uses_loaded_menu_id_in_private_record() {
+        let (mut disp, _cpu, mut bus) = setup();
+        let dialog_ptr = bus.alloc(170);
+        let items_handle = bus.alloc(4);
+        let ditl_ptr = bus.alloc(18);
+        bus.write_long(items_handle, ditl_ptr);
+        bus.write_long(dialog_ptr + 156, items_handle);
+        bus.write_word(ditl_ptr, 0);
+
+        let mut menu = vec![0; 14];
+        menu[..2].copy_from_slice(&37i16.to_be_bytes());
+        menu[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
+        menu.extend_from_slice(b"\x04Test\x03One\0\0\0\0\x03Two\0\0\0\0\0");
+        disp.install_test_resource(&mut bus, *b"MENU", 4100, &menu);
+        let mut cntl = Vec::new();
+        for word in [0i16, 0, 20, 110, 2, -1, 24, 4100, 1008] {
+            cntl.extend_from_slice(&word.to_be_bytes());
+        }
+        cntl.extend_from_slice(&0u32.to_be_bytes());
+        cntl.push(0);
+        disp.install_test_resource(&mut bus, *b"CNTL", 128, &cntl);
+        let items = vec![DialogItem {
+            item_type: 7,
+            rect: (10, 20, 30, 140),
+            text: String::new(),
+            resource_id: 128,
+            proc_ptr: 0,
+            sel_start: 0,
+            sel_end: 0,
+        }];
+
+        disp.initialize_dialog_item_handles(&mut bus, dialog_ptr, &items);
+
+        let ctrl_ptr = bus.read_long(bus.read_long(ditl_ptr + 2));
+        let private_ptr = bus.read_long(bus.read_long(ctrl_ptr + 28));
+        assert_eq!(bus.read_word(private_ptr + 4), 37);
+        assert_eq!(disp.popup_control_menu_id(&bus, ctrl_ptr, -1), 37);
+        assert_eq!(bus.read_word(ctrl_ptr + 22), 2);
+        assert_eq!(
+            disp.popup_menu_item_title(&bus, 37, 2).as_deref(),
+            Some("Two")
+        );
+    }
+
+    #[test]
     fn popup_resctrl_initializes_contrl_data_private_menu_record() {
         let (mut disp, _cpu, mut bus) = setup();
         let dialog_ptr = bus.alloc(170);
@@ -16564,6 +17160,15 @@
 
     #[test]
     fn modal_dialog_popup_resctrl_tracks_selection_and_returns_item() {
+        check_popup_release(false);
+    }
+
+    #[test]
+    fn modal_dialog_popup_cancels_on_release_outside_highlighted_row() {
+        check_popup_release(true);
+    }
+
+    fn check_popup_release(cancel: bool) {
         let (mut disp, mut cpu, mut bus) = setup();
         let screen_base = bus.alloc((800 * 600) as u32);
         for i in 0..800u32 * 600 {
@@ -16714,8 +17319,8 @@
             .and_then(|tracking| tracking.active_popup.as_ref())
             .map(|popup| popup.dropdown_rect)
             .expect("popup tracking should expose the live dropdown rect");
-        disp.input_state
-            .set_mouse_position_for_test((dropdown_top + 1 + 16 + 1, dropdown_left + 5));
+        let hover_v = dropdown_top + if cancel { 18 } else { 2 };
+        disp.input_state.set_mouse_position_for_test((hover_v, dropdown_left + 5));
         disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
             .unwrap()
             .unwrap();
@@ -16724,23 +17329,26 @@
                 .as_ref()
                 .and_then(|tracking| tracking.active_popup.as_ref())
                 .map(|popup| popup.highlighted_item),
-            Some(2)
+            Some(if cancel { 2 } else { 1 })
         );
 
-        disp.input_state.set_mouse_button_for_test(false);
-        disp.event_queue
-            .push_back(crate::trap::dispatch::QueuedEvent {
-                what: 2,
-                message: 0,
-                when: 0,
-                where_v: 148,
-                where_h: 125,
-                modifiers: 0,
-            });
+        // Release on a different row (or outside), then move back before
+        // the next dialog poll. Neither the hover nor the live point wins.
+        let release_v = if cancel { dropdown_top - 1 } else { dropdown_top + 18 };
+        disp.push_mouse_up(release_v, dropdown_left + 5);
+        disp.input_state.set_mouse_position_for_test((hover_v, dropdown_left + 5));
         disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
             .unwrap()
             .unwrap();
 
+        assert!(!disp.event_queue.iter().any(|event| event.what == 2));
+        if cancel {
+            assert!(disp.dialog_tracking.as_ref().unwrap().active_popup.is_none());
+            assert_eq!(cpu.read_reg(Register::A7), TEST_SP);
+            assert_eq!(bus.read_word(item_hit_addr), 0);
+            assert_eq!(bus.read_word(ctrl_ptr + 18), 1);
+            return;
+        }
         assert!(disp.dialog_tracking.is_none());
         assert_eq!(cpu.read_reg(Register::A7), TEST_SP + 8);
         assert_eq!(bus.read_word(item_hit_addr), 1);
@@ -17709,6 +18317,39 @@
     }
 
     #[test]
+    fn themed_choice_tracking_matches_pressed_and_resting_chrome() {
+        use crate::ui_theme::ControlKind;
+
+        let (mut disp, _, mut bus) = setup();
+        disp.set_ui_theme_id(UiThemeId::SystemlessDefault);
+        let dialog = bus.alloc(170);
+        let (base, stride, _, _, depth) = disp.get_screen_params();
+        assert_eq!(depth, 8);
+        for radio in [false, true] {
+            let kind = if radio { ControlKind::RadioButton } else { ControlKind::Checkbox };
+            for selected in [false, true] {
+                disp.dialog_control_values.insert((dialog, 1), i16::from(selected));
+                for pressed in [true, true, false] {
+                    disp.draw_dialog_choice_tracking(
+                        &mut bus, (120, 230, 160, 310), radio, (dialog, 1), pressed,
+                    );
+                    // Compare against a separate mark drawn directly by the theme.
+                    disp.draw_theme_control_chrome(
+                        &mut bus, kind, 134, 332, 146, 344, true, pressed, selected, false,
+                    );
+                    for y in 134..146 {
+                        for x in 232..244 {
+                            let addr = base + y * stride + x;
+                            assert_eq!(bus.read_byte(addr), bus.read_byte(addr + 100),
+                                "radio={radio} selected={selected} pressed={pressed} at {x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn modal_dialog_tracks_checkbox_and_radio_until_mouse_up() {
         for kind in [5, 6] {
             for (disabled, release_inside) in [(false, true), (false, false), (true, true)] {
@@ -17723,6 +18364,15 @@
                     rect: (20, 30, 60, 110),
                     ..Default::default()
                 });
+                let (base, stride, _, _, depth) = disp.get_screen_params();
+                assert_eq!(depth, 8);
+                let mark = base + 140 * stride + 238;
+                let label = base + 140 * stride + 260;
+                let corner = base + 134 * stride + 232;
+                bus.write_byte(corner, 41);
+                bus.write_byte(mark, 17);
+                bus.write_byte(label, 37);
+                tracking.rendered_pixels = disp.save_dialog_pixels(&bus, tracking.bounds);
                 disp.dialog_tracking = Some(tracking);
                 let down = crate::trap::dispatch::QueuedEvent {
                     what: 1, message: 0, when: 0, where_v: 130, where_h: 240, modifiers: 0,
@@ -17733,6 +18383,17 @@
                 disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus).unwrap().unwrap();
                 assert_eq!(bus.read_word(result), 0);
                 assert!(disp.dialog_tracking.is_some());
+                // Repainting a held choice over the snapshot must preserve
+                // application artwork throughout the clickable label area.
+                for _ in 0..2 {
+                    disp.redraw_chrome(&mut bus);
+                    // The top-left corner belongs to a checkbox but lies
+                    // outside a radio button, over the dialog artwork.
+                    let square = kind == DIALOG_ITEM_CHECKBOX && !disabled;
+                    assert_eq!(bus.read_byte(corner), if square { 214 } else { 41 });
+                    assert_eq!(bus.read_byte(label), 37, "kind {kind} overwrote the label");
+                    assert_eq!(bus.read_byte(mark), if disabled { 17 } else { 238 });
+                }
                 let release_h = if release_inside { 240 } else { 320 };
                 disp.input_state.set_mouse_button_for_test(false);
                 disp.event_queue.push_back(crate::trap::dispatch::QueuedEvent {
@@ -17895,6 +18556,20 @@
 
     #[test]
     fn modal_dialog_button_waits_for_late_mouse_up_before_returning() {
+        check_modal_button_release(240, 240, true);
+    }
+
+    #[test]
+    fn modal_button_accepts_release_inside_before_pointer_moves_out() {
+        check_modal_button_release(240, 310, true);
+    }
+
+    #[test]
+    fn modal_button_cancels_release_outside_before_pointer_moves_back() {
+        check_modal_button_release(310, 240, false);
+    }
+
+    fn check_modal_button_release(release_h: i16, pointer_h: i16, accepted: bool) {
         let (mut disp, mut cpu, mut bus) = setup();
         let dialog_ptr = 0x200000u32;
         let item_hit_ptr = 0x300000u32;
@@ -17959,6 +18634,7 @@
             .and_then(|tracking| tracking.active_button.as_ref())
             .is_some());
 
+        disp.input_state.set_mouse_position_for_test((130, pointer_h));
         disp.input_state.set_mouse_button_for_test(false);
         disp.event_queue
             .push_back(crate::trap::dispatch::QueuedEvent {
@@ -17966,7 +18642,7 @@
                 message: 0,
                 when: 0,
                 where_v: 130,
-                where_h: 240,
+                where_h: release_h,
                 modifiers: 0x0080,
             });
         let result = disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus);
@@ -17979,11 +18655,14 @@
             .is_none());
         assert_eq!(cpu.read_reg(Register::A7), TEST_SP);
 
-        {
-            let tracking = disp.dialog_tracking.as_mut().unwrap();
-            tracking.flash_remaining = 1;
-            tracking.flash_delay = 0;
+        let tracking = disp.dialog_tracking.as_ref().unwrap();
+        if !accepted {
+            assert_eq!(tracking.flash_remaining, 0);
+            assert_eq!(bus.read_word(item_hit_ptr), 0);
+            return;
         }
+        assert_eq!(tracking.flash_item, 1);
+        assert_eq!(tracking.flash_remaining, 1);
         let result = disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus);
         assert!(result.unwrap().is_ok());
         assert_eq!(cpu.read_reg(Register::A7), TEST_SP + 8);
@@ -24356,6 +25035,50 @@
 
         let result = disp.dispatch_dialog(true, 0xFFFF, &mut cpu, &mut bus);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn resource_button_uses_its_dialog_font_on_initial_and_retained_draws() {
+        let (mut disp, _cpu, mut bus) = setup();
+        let screen_base = 0x300000;
+        let bounds = (40, 40, 120, 220);
+        disp.set_screen_mode_for_test(screen_base, 64, 512, 342, 1);
+        let dialog = bus.alloc(170);
+        let control = bus.alloc(296);
+        let handle = bus.alloc(4);
+        bus.write_long(handle, control);
+        bus.write_long(control + 4, dialog);
+        bus.write_byte(control + 16, 0xff);
+        bus.write_byte(control + 40, 1);
+        bus.write_byte(control + 41, b'M');
+        disp.dialog_control_handles.insert(handle, (dialog, 1));
+        let items = [DialogItem {
+            item_type: 7,
+            rect: (10, 10, 50, 45),
+            text: String::new(),
+            resource_id: 1,
+            proc_ptr: 0,
+            sel_start: 0,
+            sel_end: 0,
+        }];
+
+        let mut render = |retained, proc_id, size| {
+            disp.control_manager.set_proc_id(control, proc_id);
+            bus.write_word(dialog + 74, size);
+            bus.fill_bytes(screen_base, 64 * 342, 0);
+            if retained {
+                disp.redraw_standard_dialog_items(
+                    &mut bus, bounds, &items, 0, "", 0, dialog, None,
+                );
+            } else {
+                disp.draw_dialog_items(&mut bus, bounds, 1, &items, 0, "", 0, false, dialog);
+            }
+            bus.read_bytes(screen_base, 64 * 342)
+        };
+        for retained in [false, true] {
+            assert_eq!(render(retained, 0, 12), render(retained, 0, 24));
+            assert_ne!(render(retained, 8, 12), render(retained, 8, 24));
+        }
     }
 
     #[test]

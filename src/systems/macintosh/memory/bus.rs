@@ -1073,7 +1073,7 @@ fn protected_ranges_overlap(ranges: &[(u32, u32)], address: u64, end: u64) -> bo
 /// core. Past the cap the probe is voided on the spot so normal fast paths
 /// resume immediately, and the runner backs off from that site for the rest
 /// of the tick.
-pub(crate) const WRITE_PROBE_MAX_ENTRIES: usize = 4096;
+pub(crate) const WRITE_PROBE_MAX_ENTRIES: usize = 512;
 
 /// Stores a write probe journals before it is voided, counting repeats to
 /// the same word. A wait pass stores little: in the measured titles a cap of
@@ -1858,7 +1858,9 @@ impl MacMemoryBus {
         let src_end = (src as u64).saturating_add(count as u64);
         let dst_end = (dst as u64).saturating_add(count as u64);
         if flat_route
-            && (fast || self.only_write_probe_blocks_fast_path())
+            && (fast
+                || (!self.presentation_active()
+                    && self.only_write_probe_blocks_fast_path_for(dst, count_usize)))
             && translated_src.is_some()
             && translated_dst.is_some()
             && !self.readonly_code_overlaps(dst, count)
@@ -1934,6 +1936,10 @@ impl MacMemoryBus {
             powerpc_regions: None,
         };
         bus.write_word(super::globals::addr::ROM85, 0x7FFF);
+        bus.write_bytes(
+            super::globals::addr::DESK_PATTERN,
+            &crate::window_manager::STANDARD_DESKTOP_PATTERN,
+        );
         bus.write_byte(
             super::globals::addr::KBD_TYPE,
             crate::machine_profile::KEYBOARD_PHYSICAL_TYPE,
@@ -2460,10 +2466,63 @@ impl MacMemoryBus {
         self.ram.read_long_in_bounds(word as usize)
     }
 
+    /// Read a big-endian 16-bit word from guest RAM or a foreign address space
+    /// without invoking read observers or access watches.
+    pub(crate) fn peek_word(&self, address: u32) -> Option<u16> {
+        if self.addressing_32_bit
+            && self.foreign_address_space.is_none()
+            && address < self.ram_size
+            && self.ram_size - address >= 2
+        {
+            return Some(self.ram.read_word_in_bounds(address as usize));
+        }
+        let foreign_address = self.translate_guest_address(address);
+        if let Some(value) = self
+            .foreign_address_space
+            .as_ref()
+            .filter(|_| self.range_translates_contiguously(address, 2).is_some())
+            .and_then(|memory| memory.read_sparse_u16(foreign_address))
+        {
+            return Some(value);
+        }
+        match self.route(address, 2) {
+            GuestMemoryRoute::Flat => Some(self.ram.read_word_in_bounds(foreign_address as usize)),
+            GuestMemoryRoute::Shared
+            | GuestMemoryRoute::SharedReadOnly
+            | GuestMemoryRoute::Sparse => self
+                .foreign_address_space
+                .as_ref()
+                .and_then(|memory| memory.read_routed_u16(foreign_address, Some(self.ram_size))),
+            GuestMemoryRoute::Unmapped | GuestMemoryRoute::Mixed => None,
+        }
+    }
+
+    /// Read a big-endian 32-bit longword from guest RAM or a foreign address
+    /// space without invoking read observers or access watches.
+    pub(crate) fn peek_long(&self, address: u32) -> Option<u32> {
+        let hi = self.peek_word(address)?;
+        let lo = self.peek_word(address.wrapping_add(2))?;
+        Some((u32::from(hi) << 16) | u32::from(lo))
+    }
+
     /// Whether guest addresses in RAM are RAM offsets, so a journaled word
     /// can be rewritten through the ordinary guest store path.
     pub(crate) fn guest_ram_is_identity_mapped(&self) -> bool {
         self.addressing_32_bit && self.foreign_address_space.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn observes_individual_reads(&self) -> bool {
+        self.access_watch.is_some() || mem_read_trace_active()
+    }
+
+    /// Borrow the full flat RAM buffer when guest addresses `0..ram_size` are
+    /// identity-mapped with no foreign address space, access watch, or read
+    /// tracer.
+    #[inline]
+    pub(crate) fn flat_identity_ram_for_unwatched_read(&self) -> Option<&[u8]> {
+        (self.guest_ram_is_identity_mapped() && !self.observes_individual_reads())
+        .then(|| self.ram_slice(0, self.ram_size))
     }
 
     /// Report -- and clear -- whether the most recent probe's journal
@@ -2555,13 +2614,18 @@ impl MacMemoryBus {
     }
 
     /// True when an armed write probe is the only thing keeping a
-    /// multi-byte write off its fast path: no framebuffer-write tracer and
-    /// (in debug builds) no watchpoint, both of which need to observe each
-    /// byte through `write_byte`. The probe only needs the words journaled
-    /// before the write, which the caller does.
+    /// multi-byte write to `[translated_address, translated_address + len)`
+    /// off its fast path: presentation is quiescent for the range, no
+    /// framebuffer-write tracer is active, and (in debug builds) no
+    /// watchpoint is armed. The probe only needs the words journaled before
+    /// the write, which the caller does.
     #[inline]
-    fn only_write_probe_blocks_fast_path(&self) -> bool {
-        if self.presentation_active() {
+    fn only_write_probe_blocks_fast_path_for(&self, translated_address: u32, len: usize) -> bool {
+        if self
+            .presentation
+            .as_ref()
+            .is_some_and(|p| !p.store_is_quiescent(translated_address, len))
+        {
             return false;
         }
         #[cfg(debug_assertions)]
@@ -2611,9 +2675,12 @@ impl MacMemoryBus {
         self.write_probe_stores = self.write_probe_stores.saturating_add(1);
         if !self.write_probe_uncapped && self.write_probe_stores > WRITE_PROBE_MAX_STORES {
             // Many stores, even to a few words, is work rather than a wait:
-            // void the probe as for too many distinct words.
+            // void the probe as for too many distinct words, and refresh the
+            // JIT store filter immediately so direct stores resume within the
+            // active batch.
             self.park_write_probe_journal();
             self.write_probe_overflowed = true;
+            self.refresh_store_filter();
             return;
         }
         let end = u64::from(address) + u64::from(len);
@@ -2623,6 +2690,16 @@ impl MacMemoryBus {
         }
         let last = ((end - 1) as u32) & !3;
         let mut word = address & !3;
+        if !self.write_probe_uncapped
+            && (((last - word) >> 2) as usize + 1) > WRITE_PROBE_MAX_ENTRIES
+        {
+            // This single write covers more distinct words than a wait probe
+            // permits: void it in O(1) without filling the journal first.
+            self.park_write_probe_journal();
+            self.write_probe_overflowed = true;
+            self.refresh_store_filter();
+            return;
+        }
         loop {
             if u64::from(word) + 4 > u64::from(self.ram_size) {
                 self.write_probe_invalid = true;
@@ -2639,10 +2716,11 @@ impl MacMemoryBus {
             journal.entry(word).or_insert((original, 0)).1 |= mask;
             if !self.write_probe_uncapped && journal.len() > WRITE_PROBE_MAX_ENTRIES {
                 // Too much written for a wait cycle: void the probe now so
-                // the fast paths (and fastmem) come back for the work in
-                // progress.
+                // the fast paths (and fastmem / JIT store filter) come back
+                // for the work in progress.
                 self.park_write_probe_journal();
                 self.write_probe_overflowed = true;
+                self.refresh_store_filter();
                 return;
             }
             if word == last {
@@ -3356,7 +3434,9 @@ impl MacMemoryBus {
                 .copy_bytes_in_bounds(src as usize, dst as usize, len as usize);
             return true;
         }
-        if self.only_write_probe_blocks_fast_path() && !self.readonly_code_overlaps(dst, len) {
+        if self.only_write_probe_blocks_fast_path_for(dst, len as usize)
+            && !self.readonly_code_overlaps(dst, len)
+        {
             self.record_write_probe_range(dst, len);
             self.ram
                 .copy_bytes_in_bounds(src as usize, dst as usize, len as usize);
@@ -3446,7 +3526,9 @@ impl MacMemoryBus {
                 .copy_mapped_bytes_in_bounds(src as usize, dst as usize, len as usize, map);
             return true;
         }
-        if self.only_write_probe_blocks_fast_path() && !self.readonly_code_overlaps(dst, len) {
+        if self.only_write_probe_blocks_fast_path_for(dst, len as usize)
+            && !self.readonly_code_overlaps(dst, len)
+        {
             self.record_write_probe_range(dst, len);
             self.ram
                 .copy_mapped_bytes_in_bounds(src as usize, dst as usize, len as usize, map);
@@ -3777,10 +3859,13 @@ impl MacMemoryBus {
     // Preserve the original probe and per-byte observation order.
     #[inline(never)]
     fn write_word_observed(&mut self, address: u32, foreign_address: u32, value: u16) {
-        if self.only_write_probe_blocks_fast_path() {
+        if !self.foreign_ordinary_sparse_overlaps(foreign_address, 2)
+            && self.only_write_probe_blocks_fast_path_for(foreign_address, 2)
+        {
             self.record_write_probe_range(foreign_address, 2);
             self.ram
                 .write_word_in_bounds(foreign_address as usize, value);
+            self.learn_store_page(foreign_address);
             return;
         }
         self.write_byte(address, (value >> 8) as u8);
@@ -3821,10 +3906,13 @@ impl MacMemoryBus {
     // Preserve the original probe and per-byte observation order.
     #[inline(never)]
     fn write_long_observed(&mut self, address: u32, foreign_address: u32, value: u32) {
-        if self.only_write_probe_blocks_fast_path() {
+        if !self.foreign_ordinary_sparse_overlaps(foreign_address, 4)
+            && self.only_write_probe_blocks_fast_path_for(foreign_address, 4)
+        {
             self.record_write_probe_range(foreign_address, 4);
             self.ram
                 .write_long_in_bounds(foreign_address as usize, value);
+            self.learn_store_page(foreign_address);
             return;
         }
         self.write_word(address, (value >> 16) as u16);
@@ -4522,7 +4610,7 @@ impl MemoryBus for MacMemoryBus {
                 self.ram.write_bytes_in_bounds(translated_address as usize, data);
                 return;
             }
-            if self.only_write_probe_blocks_fast_path() {
+            if self.only_write_probe_blocks_fast_path_for(translated_address, data.len()) {
                 self.record_write_probe_range(translated_address, data.len() as u32);
                 self.ram.write_bytes_in_bounds(translated_address as usize, data);
                 return;
@@ -4576,7 +4664,7 @@ impl MemoryBus for MacMemoryBus {
                     .fill_zeros_in_bounds(translated_address as usize, len as usize);
                 return;
             }
-            if self.only_write_probe_blocks_fast_path() {
+            if self.only_write_probe_blocks_fast_path_for(translated_address, len as usize) {
                 self.record_write_probe_range(translated_address, len);
                 self.ram
                     .fill_zeros_in_bounds(translated_address as usize, len as usize);
@@ -4692,7 +4780,7 @@ impl MemoryBus for MacMemoryBus {
                     .fill_bytes_in_bounds(translated_address as usize, len as usize, value);
                 return;
             }
-            if self.only_write_probe_blocks_fast_path() {
+            if self.only_write_probe_blocks_fast_path_for(translated_address, len as usize) {
                 self.record_write_probe_range(translated_address, len);
                 self.ram
                     .fill_bytes_in_bounds(translated_address as usize, len as usize, value);
@@ -5545,6 +5633,19 @@ mod tests {
         assert!(bus.copy_ram_bytes(0x200, 0x204, 4));
 
         assert!(!bus.finish_write_probe_unchanged());
+    }
+
+    #[test]
+    fn write_probe_oversized_range_voids_without_filling_journal() {
+        let mut bus = MacMemoryBus::new(64 * 1024);
+        bus.begin_write_probe();
+        bus.fill_zeros(0x1000, (WRITE_PROBE_MAX_ENTRIES as u32 + 1) * 4);
+        assert!(bus.take_write_probe_overflow());
+        assert_eq!(
+            bus.write_probe_spare.capacity(),
+            0,
+            "an oversized range should void the probe before inserting into the journal"
+        );
     }
 
     #[test]

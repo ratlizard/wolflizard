@@ -64,6 +64,86 @@ fn long_file_completion_resumes_without_changing_foreground_context() {
     assert_eq!(loaded.memory.read_u32_be(parameter_block), Some(0));
 }
 
+/// Inside Macintosh: Files (1992), "Completion Routines": a completion routine
+/// runs at interrupt level, so the interrupted code does not run again before
+/// it returns. Interleaving them let the foreground's calls overwrite the
+/// routine's saved return address on the shared stack (DroidWorks returned to
+/// $43300000 after Test Droid).
+#[test]
+fn long_file_completion_parks_until_it_returns_before_the_foreground_resumes() {
+    let pef = synthetic_pef_with_import(b"PBReadAsync");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    loaded.toolbox_startup.execution.calls().start_native_engine();
+    assert!(loaded.toolbox_startup.execution.calls().bind_task_entry_isa(
+        crate::guest_call::ExecutionTaskId::APPLICATION,
+        crate::guest_procedure::GuestIsa::PowerPc,
+    ));
+    let parameter_block = PPC_DATA_BASE + 0x1000;
+    let callback = PPC_DATA_BASE + 0x2000;
+    loaded.memory.add_region(parameter_block, vec![0xff; 0x100]);
+    loaded.memory.add_region(callback, vec![0; 0x100]);
+    for (index, instruction) in [
+        0x3880_0014u32, // li r4, 20
+        0x3884_ffff,    // addi r4, r4, -1
+        0x2c04_0000,    // cmpwi r4, 0
+        0x4082_fff8,    // bne to addi
+        0x9083_0000,    // stw r4, 0(r3)
+        0x4e80_0020,    // blr
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        loaded
+            .memory
+            .write_u32_be(callback + (index as u32) * 4, instruction)
+            .unwrap();
+    }
+    loaded.cpu.pc = PPC_HALT_PC;
+    loaded.cpu.lr = PPC_HALT_PC;
+    loaded.cpu.gpr[3] = 0x1234_5678;
+    let foreground = loaded.cpu.capture_execution_context();
+    let mut cfm = loaded.cfm.take().unwrap();
+    let mut memory_manager = ProcessMemoryManager::default();
+
+    let first = loaded.run_file_completion_callback_with_process_services(
+        parameter_block,
+        callback,
+        4,
+        false,
+        false,
+        &mut memory_manager,
+        &mut cfm,
+    );
+    loaded.cfm = Some(cfm);
+    assert!(matches!(first.result, PpcRunResult::CycleLimit { .. }));
+    assert!(loaded.parked_interrupt_callback.is_some());
+    assert!(loaded.file_completion_context.is_none());
+    assert!(loaded.interrupts_masked());
+    assert_ne!(
+        loaded.cpu.capture_execution_context().architectural(),
+        foreground.architectural()
+    );
+    assert_eq!(loaded.memory.read_u32_be(parameter_block), Some(0xffff_ffff));
+
+    let mut completed = false;
+    for _ in 0..40 {
+        let next = loaded.run_with_hle_imports(8);
+        assert_eq!(next.unsupported_import_index, None);
+        if loaded.parked_interrupt_callback.is_none() {
+            completed = true;
+            break;
+        }
+        assert!(matches!(next.result, PpcRunResult::CycleLimit { .. }));
+    }
+    assert!(completed, "a finite completion routine must resume and return");
+    assert!(!loaded.interrupts_masked());
+    assert_eq!(
+        loaded.cpu.capture_execution_context().architectural(),
+        foreground.architectural()
+    );
+    assert_eq!(loaded.memory.read_u32_be(parameter_block), Some(0));
+}
+
 #[test]
 fn pb_read_async_queues_completion_on_eof() {
     let pef = synthetic_pef_with_import(b"PBReadAsync");
@@ -7947,6 +8027,169 @@ fn pb_h_rename_sync_moves_both_forks_and_preserves_open_paths() {
         // Nothing lower in the chain: an open file is still found.
         assert_eq!(ppc_vfs_resource_index(&resources, 140, pict, 208, false), Some(3));
         assert_eq!(ppc_vfs_resource_index(&resources, 140, pict, 999, false), None);
+    }
+
+    #[test]
+    fn ppc_vfs_resource_index_cached_matches_linear_and_tracks_mutations() {
+        let pict = u32::from_be_bytes(*b"PICT");
+        let wctb = u32::from_be_bytes(*b"wctb");
+        let record = |ref_num: i16, path: &str, res_type: u32, res_id: i16| PpcVfsResourceRecord {
+            ref_num,
+            path: path.to_string(),
+            res_type,
+            res_id,
+            name: Vec::new(),
+            data: Vec::new().into(),
+            raw_data: None,
+            raw_attrs: None,
+            attrs: 0,
+            handle: 0,
+        };
+        let mut resources = ProcessVfsResourceRecords::from(vec![
+            record(PPC_CLOSED_RESOURCE_REF_NUM, "Closed", pict, 207),
+            record(133, "File 133", pict, 207),
+            record(139, "File 139", pict, 207),
+            record(141, "File 141", pict, 208),
+            record(0, "__system__/wctb", wctb, 0),
+        ]);
+
+        assert!(!resources.has_type_id_index());
+        for current_ref in [0, 133, 135, 139, 140, 141, 145] {
+            for current_only in [false, true] {
+                for (res_type, res_id) in [(pict, 207), (pict, 208), (pict, 999), (wctb, 0)] {
+                    assert_eq!(
+                        ppc_vfs_resource_index_cached(
+                            &resources,
+                            current_ref,
+                            res_type,
+                            res_id,
+                            current_only
+                        ),
+                        ppc_vfs_resource_index(
+                            &resources,
+                            current_ref,
+                            res_type,
+                            res_id,
+                            current_only
+                        ),
+                        "mismatch for ref={current_ref} current_only={current_only} type={res_type:#x} id={res_id}"
+                    );
+                }
+            }
+        }
+        assert!(resources.has_type_id_index());
+
+        // Handle updates and incremental pushes keep the cached index warm.
+        resources.set_handle(2, 0x1234_5678);
+        assert!(resources.has_type_id_index());
+        resources.clear_handle(0x1234_5678);
+        assert!(resources.has_type_id_index());
+        assert_eq!(resources[2].handle, 0);
+
+        resources.push(record(140, "File 140", wctb, 0));
+        assert!(resources.has_type_id_index());
+        // An actual open resource now shadows the cached System fallback.
+        assert_eq!(
+            ppc_vfs_resource_index_cached(&resources, 140, wctb, 0, false),
+            Some(5)
+        );
+        assert_eq!(
+            ppc_vfs_resource_index_cached(&resources, 140, wctb, 0, true),
+            Some(5)
+        );
+
+        // Mutating through DerefMut invalidates the index and updates results.
+        resources[2].ref_num = PPC_CLOSED_RESOURCE_REF_NUM;
+        assert!(!resources.has_type_id_index());
+        assert_eq!(
+            ppc_vfs_resource_index_cached(&resources, 140, pict, 207, false),
+            Some(1)
+        );
+        assert!(resources.has_type_id_index());
+
+        resources.remove(1);
+        assert!(!resources.has_type_id_index());
+        assert_eq!(
+            ppc_vfs_resource_index_cached(&resources, 140, pict, 207, false),
+            None
+        );
+    }
+
+    #[test]
+    fn hle_get_and_release_resource_preserve_vfs_resource_index() {
+        let pef = synthetic_pef_with_import(b"GetResource");
+        let mut loaded = load_pef_application(&pef).unwrap();
+        loaded.set_current_resource_refnum(PPC_FIRST_FILE_REF_NUM);
+        let res_type = u32::from_be_bytes(*b"STR#");
+        loaded.process_file_system.push_vfs_resource(PpcVfsResourceRecord {
+            ref_num: PPC_FIRST_FILE_REF_NUM,
+            path: "Strings".to_string(),
+            res_type,
+            res_id: 128,
+            name: Vec::new(),
+            data: vec![0, 1, 2, b'O', b'K'].into(),
+            raw_data: None,
+            raw_attrs: None,
+            attrs: 0,
+            handle: 0,
+        });
+
+        loaded.cpu.gpr[3] = res_type;
+        loaded.cpu.gpr[4] = 128;
+        let probe = loaded.run_with_hle_imports(64);
+        assert_eq!(probe.handled_import_count, 1);
+        let handle = loaded.cpu.gpr[3];
+        assert_ne!(handle, 0);
+        assert!(
+            loaded
+                .process_file_system
+                .vfs_resources
+                .has_type_id_index(),
+            "GetResource must leave the VFS resource index warm across HLE dispatch"
+        );
+
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::ReleaseResource;
+        loaded.cpu.gpr[3] = handle;
+        let probe = loaded.run_with_hle_imports(64);
+        assert_eq!(probe.handled_import_count, 1);
+        assert!(
+            loaded
+                .process_file_system
+                .vfs_resources
+                .has_type_id_index(),
+            "ReleaseResource must leave the VFS resource index warm"
+        );
+
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::GetResource;
+        loaded.cpu.gpr[3] = res_type;
+        loaded.cpu.gpr[4] = 128;
+        let probe = loaded.run_with_hle_imports(64);
+        assert_eq!(probe.handled_import_count, 1);
+        let reloaded = loaded.cpu.gpr[3];
+        assert_ne!(reloaded, 0);
+
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::RemoveResource;
+        loaded.cpu.gpr[3] = reloaded;
+        let probe = loaded.run_with_hle_imports(64);
+        assert_eq!(probe.handled_import_count, 1);
+        assert!(
+            !loaded
+                .process_file_system
+                .vfs_resources
+                .has_type_id_index(),
+            "RemoveResource mutates the resource list and must invalidate the index"
+        );
+
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::GetResource;
+        loaded.cpu.gpr[3] = res_type;
+        loaded.cpu.gpr[4] = 128;
+        let probe = loaded.run_with_hle_imports(64);
+        assert_eq!(probe.handled_import_count, 1);
+        assert_eq!(loaded.cpu.gpr[3], 0);
     }
 
     #[test]

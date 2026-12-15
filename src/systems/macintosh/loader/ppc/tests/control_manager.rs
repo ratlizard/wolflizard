@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn scrollbar_thumb_tracks_from_either_edge_until_mouse_up() {
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"TrackControl")).unwrap();
+    let bounds = PPC_DATA_BASE + 0x1400;
+    loaded.memory.add_region(bounds, vec![0; 8]);
+    let window = super::window_manager::create_test_cwindow(
+        &mut loaded, bounds, (40, 50, 240, 250), 0, true, u32::MAX,
+    );
+    let (x, y) = ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, window)
+        .unwrap()
+        .local_point((0, 0));
+    let mut error = loaded.last_mem_error();
+    let handle = with_test_controls!(loaded, |controls| ppc_new_control_record_values(
+        None, &mut loaded.memory, test_heap_cursor!(loaded), test_heap_limit!(loaded),
+        &mut error, test_handles!(loaded), controls, window, (0, 0, 148, 16), b"",
+        true, 50, 0, 100, 16, 0,
+    ));
+    let control = ppc_control_ptr(&mut loaded.memory, handle).unwrap();
+    let value = control + PPC_CONTROL_VALUE_OFFSET;
+    loaded.imports[0].dispatcher_target =
+        PpcImportDispatcherTarget::LegacyControl(PpcLegacyControlOperation::TrackControl);
+    // 100 pixels of travel. The rendered thumb covers [66, 82) at value 50.
+    for (start, end, part, expected) in [
+        (66, 66, 129, 50),
+        (81, 56, 129, 25),
+        (41, 190, 0, 25), // Release beyond the drag tolerance cancels.
+        (41, 16, 129, 0),
+        (31, 131, 129, 100),
+    ] {
+        let initial = loaded.memory.read_u16_be(value);
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.gpr[3] = handle;
+        loaded.cpu.gpr[4] = (start << 16) | 8;
+        loaded.cpu.gpr[5] = 0;
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: true,
+            mouse_v: end + y as i16,
+            mouse_h: 8 + x as i16,
+            ..Default::default()
+        });
+        let held = loaded.run_with_hle_imports(64);
+        assert!(!matches!(held.result, PpcRunResult::Halted { .. }));
+        assert_eq!(loaded.memory.read_u16_be(value), initial);
+        loaded.set_event_queue([PpcQueuedEvent {
+            what: 2, message: 0, when: 77, where_v: end + y as i16,
+            where_h: 8 + x as i16, modifiers: 0,
+        }]);
+        loaded.set_input_snapshot(PpcInputSnapshot::default());
+        let released = loaded.run_with_hle_imports(64);
+        assert!(matches!(released.result, PpcRunResult::Halted { .. }));
+        assert_eq!(loaded.cpu.gpr[3], part);
+        assert_eq!(loaded.memory.read_u16_be(value), Some(expected));
+        assert!(!loaded.event_queue().iter().any(|event| event.what == 2));
+    }
+
+    // Showcase's 180-pixel volume bar has 132 pixels of travel. Grab
+    // the last pixel at 70%, drag left 48 pixels and back again.
+    let rect = control + PPC_CONTROL_RECT_OFFSET;
+    loaded.memory.write_u16_be(rect + 4, 16).unwrap();
+    loaded.memory.write_u16_be(rect + 6, 180).unwrap();
+    loaded.memory.write_u16_be(value, 70).unwrap();
+    for (start, end, expected) in [(123, 75, 34), (75, 123, 70)] {
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.gpr[3] = handle;
+        loaded.cpu.gpr[4] = (8 << 16) | start;
+        loaded.cpu.gpr[5] = 0;
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_v: 8 + y as i16,
+            mouse_h: end + x as i16,
+            ..Default::default()
+        });
+        let released = loaded.run_with_hle_imports(64);
+        assert!(matches!(released.result, PpcRunResult::Halted { .. }));
+        assert_eq!(loaded.cpu.gpr[3], 129);
+        assert_eq!(loaded.memory.read_u16_be(value), Some(expected));
+    }
+}
+
+#[test]
 fn scrollbar_tracking_without_action_leaves_arrow_and_page_values_to_the_caller() {
     let mut loaded = load_pef_application(&synthetic_pef_with_import(b"TrackControl")).unwrap();
     let mut last_mem_error = loaded.last_mem_error();
@@ -620,6 +698,82 @@ fn use_window_font_variants_draw_and_hit_as_standard_controls() {
             "procID {use_w_font} title ignored the window font"
         );
     }
+}
+
+#[test]
+fn checkbox_title_follows_low_memory_system_font() {
+    // The Quake demo's Options dialog sets SysFontFam/SysFontSize to Geneva
+    // 10 so its checkbox titles ("Invert Mouse") fit 90-pixel controls.
+    let mut loaded = load_pef_application(&synthetic_pef()).unwrap();
+    let mut last_mem_error = loaded.last_mem_error();
+    let handle = with_test_controls!(
+        loaded,
+        |controls| ppc_new_control_record_values(
+            None,
+            &mut loaded.memory,
+            test_heap_cursor!(loaded),
+            test_heap_limit!(loaded),
+            &mut last_mem_error,
+            test_handles!(loaded),
+            controls,
+            PPC_MAIN_GWORLD,
+            (10, 20, 30, 220),
+            b"Invert Mouse",
+            true,
+            0,
+            0,
+            1,
+            1,
+            0,
+        )
+    );
+    let surface =
+        ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, PPC_MAIN_GWORLD)
+            .unwrap();
+    let title_ink_right = |loaded: &mut PpcLoadedApp| -> i32 {
+        assert!(ppc_paint_rect_bounds(
+            &mut loaded.memory,
+            &loaded.gworlds,
+            PPC_MAIN_GWORLD,
+            (0, 0, 40, 240),
+            PPC_RGB_WHITE,
+            None,
+        ));
+        assert!(ppc_draw_control(
+            &mut loaded.memory,
+            &test_handle_records!(loaded),
+            &loaded.controls.records(),
+            &loaded.gworlds,
+            &loaded.process_file_system.vfs_resources,
+            *loaded.process_file_system.current_resource_file,
+            handle,
+        ));
+        let white =
+            ppc_quickdraw_surface_color_pixel(&mut loaded.memory, surface, PPC_RGB_WHITE)
+                .unwrap();
+        let mut right = 0;
+        for y in 10..30 {
+            for x in 40..220 {
+                if ppc_quickdraw_read_pixel(&mut loaded.memory, surface.front_buffer, (x, y))
+                    != Some(white)
+                {
+                    right = right.max(x);
+                }
+            }
+        }
+        right
+    };
+    let system_right = title_ink_right(&mut loaded);
+    loaded.memory.write_u16_be(crate::memory::globals::addr::SYS_FONT_FAM, 3).unwrap();
+    loaded.memory.write_u16_be(crate::memory::globals::addr::SYS_FONT_SIZE, 10).unwrap();
+    let geneva_right = title_ink_right(&mut loaded);
+    let chicago = ppc_text_width_bytes(0, 0, 0, b"Invert Mouse") as i32;
+    let geneva = ppc_text_width_bytes(3, 10, 0, b"Invert Mouse") as i32;
+    assert!(geneva < chicago);
+    assert!(
+        (system_right - geneva_right - (chicago - geneva)).abs() <= 2,
+        "title ink ended at {geneva_right} with Geneva 10 vs {system_right} with Chicago 12"
+    );
 }
 
 #[test]
@@ -1524,6 +1678,25 @@ fn hle_import_runner_test_control_returns_the_hit_part() {
 
 #[test]
 fn track_control_with_nil_action_returns_only_after_the_button_is_released() {
+    check_button_release(0, false, None, 10);
+    check_button_release(0, true, None, 0);
+}
+
+#[test]
+fn tracked_button_uses_mouse_up_before_later_motion() {
+    check_button_release(0, false, Some(true), 0);
+    check_button_release(0, true, Some(false), 10);
+}
+
+#[test]
+fn tracked_options_cancel_outside_and_accept_inside_at_mouse_up() {
+    for proc_id in [1, 2] {
+        check_button_release(proc_id, false, Some(true), 0);
+        check_button_release(proc_id, true, Some(false), 11);
+    }
+}
+
+fn check_button_release(proc_id: i16, outside: bool, release_outside: Option<bool>, expected: u32) {
     let mut loaded = load_pef_application(&synthetic_pef_with_import(b"TrackControl")).unwrap();
     let bounds = PPC_DATA_BASE + 0x1400;
     loaded.memory.add_region(bounds, vec![0; 8]);
@@ -1562,15 +1735,18 @@ fn track_control_with_nil_action_returns_only_after_the_button_is_released() {
             0,
             0,
             1,
-            0,
+            proc_id,
             0,
         )
     );
     assert_ne!(control_handle, 0);
     // A global start point misses the local rect; only the held mouse resolves the hit.
-    let (origin_h, origin_v) = ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, window)
-        .unwrap()
-        .local_point((0, 0));
+    let surface = ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, window).unwrap();
+    let (origin_h, origin_v) = surface.local_point((0, 0));
+    let pixel = |memory: &mut PpcSectionMem| {
+        ppc_quickdraw_read_pixel(memory, surface.front_buffer, surface.local_point((16, 15))).unwrap()
+    };
+    let idle = pixel(&mut loaded.memory);
     let (global_v, global_h) = (origin_v as i16 + 10, origin_h as i16 + 10);
     loaded.imports[0].dispatcher_target =
         PpcImportDispatcherTarget::LegacyControl(PpcLegacyControlOperation::TrackControl);
@@ -1588,10 +1764,40 @@ fn track_control_with_nil_action_returns_only_after_the_button_is_released() {
     assert!(!matches!(held.result, PpcRunResult::Halted { .. }));
     assert_eq!(loaded.cpu.gpr[3], control_handle);
 
-    loaded.set_input_snapshot(PpcInputSnapshot::default());
+    let pressed = pixel(&mut loaded.memory);
+    assert_ne!(pressed, idle);
+    for (offset, face) in [(80, idle), (0, pressed)] {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: true,
+            mouse_v: global_v,
+            mouse_h: global_h + offset,
+            ..PpcInputSnapshot::default()
+        });
+        let drag = loaded.run_with_hle_imports(64);
+        assert!(matches!(drag.result, PpcRunResult::CycleLimit { .. }));
+        assert_eq!(pixel(&mut loaded.memory), face);
+    }
+
+    if let Some(outside) = release_outside {
+        loaded.set_event_queue([PpcQueuedEvent {
+            what: 2,
+            message: 0,
+            when: 77,
+            where_v: global_v,
+            where_h: if outside { global_h + 80 } else { global_h },
+            modifiers: 0,
+        }]);
+    }
+    loaded.set_input_snapshot(PpcInputSnapshot {
+        mouse_v: global_v,
+        mouse_h: if outside { global_h + 80 } else { global_h },
+        ..PpcInputSnapshot::default()
+    });
     let released = loaded.run_with_hle_imports(64);
     assert!(matches!(released.result, PpcRunResult::Halted { .. }));
-    assert_eq!(loaded.cpu.gpr[3], 10);
+    assert_eq!(loaded.cpu.gpr[3], expected);
+    assert!(!loaded.event_queue().iter().any(|event| event.what == 2));
+    assert_eq!(pixel(&mut loaded.memory), idle);
 }
 
 #[test]
@@ -6582,4 +6788,194 @@ fn a_colour_the_table_holds_exactly_is_that_entry() {
         blue: 0xE3E3,
     };
     assert_eq!(ppc_rgb_color_to_index_in_clut(color, &clut, 256), 7);
+}
+
+#[test]
+fn popup_use_window_font_variant_uses_owning_port_font() {
+    // The showcase's programmatic popup (popupMenuProc + popupFixedWidth +
+    // popupUseWFont) draws "Theme:" and its selected item in the window's
+    // Geneva 9 on Mac OS 8.1 (reference/sheepshaver-ppc/36-popup-lists-*).
+    // The PPC CDEF used Chicago 12 and a 19-pixel box for every popup.
+    let mut loaded = load_pef_application(&synthetic_pef()).unwrap();
+    let port = PPC_MAIN_GWORLD;
+    loaded.memory.write_u16_be(port + PPC_CGRAF_PORT_TX_FONT_OFFSET, 1).unwrap();
+    loaded.memory.write_u8(port + PPC_CGRAF_PORT_TX_FACE_OFFSET, 0).unwrap();
+    loaded.memory.write_u16_be(port + PPC_CGRAF_PORT_TX_SIZE_OFFSET, 9).unwrap();
+
+    assert_eq!(ppc_popup_control_font(&mut loaded.memory, port, 1017), (1, 9, 0));
+    assert_eq!(
+        ppc_popup_control_font(&mut loaded.memory, port, 1009),
+        (PPC_QD_TEXT_FONT_DEFAULT, PPC_QD_TEXT_SIZE_SYSTEM, 0),
+        "popups without useWFont keep the system font"
+    );
+
+    let (system_top, system_bottom) = ppc_popup_box_vertical_bounds(
+        0,
+        20,
+        (PPC_QD_TEXT_FONT_DEFAULT, PPC_QD_TEXT_SIZE_SYSTEM),
+    );
+    let (window_top, window_bottom) = ppc_popup_box_vertical_bounds(0, 20, (1, 9));
+    assert!(window_bottom - window_top < system_bottom - system_top);
+}
+
+#[test]
+fn popup_title_follows_creation_justification_and_clips_to_title_area() {
+    // Mac OS 8.1 draws the showcase's "Loadout:" popup (popupTitleLeftJust,
+    // 60-pixel title width) left-justified and clipped as "Loadout"
+    // (reference/sheepshaver-ppc/34-popup-lists.png). The PPC CDEF always
+    // right-aligned the title and shortened it with an ellipsis.
+    let ink_span = |justification: i16, title: &[u8]| {
+        let mut loaded = load_pef_application(&synthetic_pef()).unwrap();
+        install_test_popup_menu(&mut loaded, PPC_DATA_BASE + 0x1000, 304, b"Popup", b"One;Two");
+        let mut last_mem_error = loaded.last_mem_error();
+        let scratch = ppc_heap_alloc(
+            &mut loaded.memory,
+            test_heap_cursor!(loaded),
+            test_heap_limit!(loaded),
+            64,
+            true,
+        );
+        ppc_write_rect(&mut loaded.memory, scratch, 10, 20, 30, 220).unwrap();
+        write_ppc_pstring(&mut loaded.memory, scratch + 8, title);
+        let handle = with_test_controls!(
+            loaded,
+            |controls| ppc_new_control_values(
+                None,
+                &mut loaded.memory,
+                test_heap_cursor!(loaded),
+                test_heap_limit!(loaded),
+                &mut last_mem_error,
+                test_handles!(loaded),
+                controls,
+                PPC_MAIN_GWORLD,
+                scratch,
+                scratch + 8,
+                true,
+                justification,
+                304,
+                60,
+                1008,
+                0,
+            )
+        );
+        assert_ne!(handle, 0);
+        let surface =
+            ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, PPC_MAIN_GWORLD)
+                .unwrap();
+        let white =
+            ppc_quickdraw_surface_color_pixel(&mut loaded.memory, surface, PPC_RGB_WHITE).unwrap();
+        assert!(ppc_paint_rect_bounds(
+            &mut loaded.memory,
+            &loaded.gworlds,
+            PPC_MAIN_GWORLD,
+            (0, 0, 40, 240),
+            PPC_RGB_WHITE,
+            None,
+        ));
+        assert!(ppc_draw_control(
+            &mut loaded.memory,
+            &test_handle_records!(loaded),
+            &loaded.controls.records(),
+            &loaded.gworlds,
+            &loaded.process_file_system.vfs_resources,
+            *loaded.process_file_system.current_resource_file,
+            handle,
+        ));
+        let mut span: Option<(i32, i32)> = None;
+        for y in 10..30 {
+            // Title area: control left .. left + title width.
+            for x in 20..80 {
+                if ppc_quickdraw_read_pixel(&mut loaded.memory, surface.front_buffer, (x, y))
+                    != Some(white)
+                {
+                    span = Some(span.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
+                }
+            }
+        }
+        span.expect("popup title ink")
+    };
+
+    let (left_min, left_max) = ink_span(0, b"Lo");
+    let (right_min, right_max) = ink_span(-1, b"Lo");
+    assert!((24..=26).contains(&left_min), "left-justified title starts at the inset: {left_min}");
+    assert!(right_min > left_min + 20, "right-justified title sits at the far end");
+    assert!(right_max <= 76 && left_max < right_max);
+
+    let (_, long_max) = ink_span(0, b"Loadout: Expedition");
+    assert!(long_max < 76, "long titles are clipped inside the title area: {long_max}");
+}
+
+#[test]
+fn popup_title_area_is_erased_to_port_background() {
+    // Mac OS 8.1 erases the popup's title area (title width, one text line
+    // high) to the port background before drawing the label: the showcase
+    // shows white strips behind "Loadout" and "Theme:" on its grey group box
+    // (reference/sheepshaver-ppc/34-popup-lists.png). The PPC CDEF drew the
+    // label straight over whatever was behind it.
+    let mut loaded = load_pef_application(&synthetic_pef()).unwrap();
+    install_test_popup_menu(&mut loaded, PPC_DATA_BASE + 0x1000, 304, b"Popup", b"One;Two");
+    let mut last_mem_error = loaded.last_mem_error();
+    let scratch = ppc_heap_alloc(
+        &mut loaded.memory,
+        test_heap_cursor!(loaded),
+        test_heap_limit!(loaded),
+        64,
+        true,
+    );
+    ppc_write_rect(&mut loaded.memory, scratch, 10, 20, 30, 220).unwrap();
+    write_ppc_pstring(&mut loaded.memory, scratch + 8, b"Lo");
+    let handle = with_test_controls!(
+        loaded,
+        |controls| ppc_new_control_values(
+            None,
+            &mut loaded.memory,
+            test_heap_cursor!(loaded),
+            test_heap_limit!(loaded),
+            &mut last_mem_error,
+            test_handles!(loaded),
+            controls,
+            PPC_MAIN_GWORLD,
+            scratch,
+            scratch + 8,
+            true,
+            0,
+            304,
+            60,
+            1008,
+            0,
+        )
+    );
+    assert_ne!(handle, 0);
+    let surface =
+        ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, PPC_MAIN_GWORLD).unwrap();
+    let white =
+        ppc_quickdraw_surface_color_pixel(&mut loaded.memory, surface, PPC_RGB_WHITE).unwrap();
+    let black =
+        ppc_quickdraw_surface_color_pixel(&mut loaded.memory, surface, PPC_RGB_BLACK).unwrap();
+    assert!(ppc_paint_rect_bounds(
+        &mut loaded.memory,
+        &loaded.gworlds,
+        PPC_MAIN_GWORLD,
+        (0, 0, 40, 240),
+        PPC_RGB_BLACK,
+        None,
+    ));
+    assert!(ppc_draw_control(
+        &mut loaded.memory,
+        &test_handle_records!(loaded),
+        &loaded.controls.records(),
+        &loaded.gworlds,
+        &loaded.process_file_system.vfs_resources,
+        *loaded.process_file_system.current_resource_file,
+        handle,
+    ));
+    let pixel = |loaded: &mut PpcLoadedApp, p| {
+        ppc_quickdraw_read_pixel(&mut loaded.memory, surface.front_buffer, p)
+    };
+    // Title area left edge and past the short label are erased...
+    assert_eq!(pixel(&mut loaded, (20, 20)), Some(white));
+    assert_eq!(pixel(&mut loaded, (70, 20)), Some(white));
+    // ...but nothing outside the control or above the text line.
+    assert_eq!(pixel(&mut loaded, (19, 20)), Some(black));
+    assert_eq!(pixel(&mut loaded, (40, 10)), Some(black));
 }

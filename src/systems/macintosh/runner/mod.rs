@@ -1673,7 +1673,7 @@ fn idle_cycle_trap_is_journal_complete(
     system_task_idle: bool,
     sound_command_rejected: bool,
     selector: u32,
-    hilite_menu_noop: bool,
+    pre_dispatch_noop: bool,
 ) -> bool {
     match canonical_trap_number(opcode) {
         (true, 0x0170) | (true, 0x0171) => null_event,
@@ -1691,7 +1691,7 @@ fn idle_cycle_trap_is_journal_complete(
         // argument without touching pixels, menu tracking or host caches.
         // The pre-dispatch fact must survive classification after dispatch;
         // actually clearing a title/dropdown remains excluded.
-        (true, 0x0138) => hilite_menu_noop,
+        (true, 0x0138) => pre_dispatch_noop,
         // Secs2Date is a pure Gregorian conversion of D0 into the fourteen
         // DateTimeRec bytes at A0; every result write passes through the bus.
         (true, 0x01C6) => true,
@@ -1727,8 +1727,8 @@ fn idle_cycle_trap_is_journal_complete(
         // complete state; the journal and resume checks reject changes to the
         // input bytes, and patched dispatch remains a boundary.
         (true, 0x0051) => true,
-        // Pure transforms of a Point on the stack (quickdraw.rs).
-        (true, 0x0070) | (true, 0x0071) => true, // LocalToGlobal, GlobalToLocal
+        // Pure transforms and arithmetic on Points on the stack/RAM (quickdraw.rs).
+        (true, 0x0070) | (true, 0x0071) | (true, 0x007E..=0x0081) => true, // LocalToGlobal, GlobalToLocal, AddPt..=EqualPt
         // These utilities read only guest memory or stack operands and write
         // their results through the bus, where the idle journal observes them.
         (true, 0x0058) | (true, 0x005D) | (true, 0x006B) => true, // BitAnd, BitTst, LoWord
@@ -1746,6 +1746,12 @@ fn idle_cycle_trap_is_journal_complete(
         // Its Boolean result is a journaled stack write; it does not dispatch
         // the event or invoke guest callbacks.
         (true, 0x017F) => true,
+        // DialogSelect ($A980) on a null EventRecord (or NIL event pointer)
+        // only mirrors user-item proc pointers from guest DITL RAM, optionally
+        // delegates to `textedit_idle` (already admitted as TEIdle, $A9DA),
+        // and writes FALSE through the bus (journaled). Non-null events and
+        // input-traced calls remain excluded.
+        (true, 0x0180) => pre_dispatch_noop,
         // PtInRect: reads pt+rect from the stack/RAM, writes a Boolean at
         // sp+8 (journaled) and pops A7 (CPU state the proof compares).
         (true, 0x00AD) => true, // PtInRect
@@ -1793,6 +1799,10 @@ fn idle_cycle_trap_is_journal_complete(
         (false, 0x0093) => true,
         // SANE Pack4/Pack5: pure transforms of stack operands.
         (true, 0x01EB) | (true, 0x01EC) => true,
+        // MoviesTask ($AAAA selector $0005): admitted only after pre-dispatch
+        // proves every movie is already serviced for the current tick with no
+        // pending render/finish transition and `movie_error` is unchanged.
+        (true, 0x02AA) => (selector as u16) == 0x0005,
         (true, 0x01B4) => system_task_idle,
         _ => false,
     }
@@ -2263,6 +2273,12 @@ pub struct FixtureRunner {
     /// slice. A second same-tick visit starts an exact-state cycle probe; no
     /// optimization is enabled by this observation alone.
     idle_cycle_last_seen: Option<(u32, u32)>,
+    /// Number of same-tick arrivals at other poll sites since
+    /// `idle_cycle_last_seen` was recorded. Preserves the original anchor
+    /// across small nested alternating loops (`A → B → A`), while releasing
+    /// a stale pre-loop anchor once execution settles into a different wait
+    /// loop (`B → C → B → C ...`) within the same tick.
+    idle_cycle_other_site_arrivals: u8,
     /// One-cycle proof in progress. The paired memory-bus journal disables
     /// direct fast-memory stores until this call site repeats or the proof is
     /// canceled by a non-quiescent trap.
@@ -2582,6 +2598,7 @@ impl FixtureRunner {
             tick_budget: crate::machine_profile::DEFAULT_HOST_EXECUTION_POLICY
                 .scripted_instructions_per_tick as i32,
             idle_cycle_last_seen: None,
+            idle_cycle_other_site_arrivals: 0,
             idle_cycle_probe: None,
             idle_counter: None,
             idle_cycle_sites: [IdleCycleSiteRecord::default(); IDLE_CYCLE_SITE_SLOTS],
@@ -4595,7 +4612,7 @@ impl FixtureRunner {
         let result = self.m68k.cpu.step(&mut self.bus);
         self.sync_guest_mouse_position(previous_mouse);
         self.dispatcher
-            .retire_returned_native_trap_call(&mut self.m68k.cpu);
+            .retire_returned_native_trap_call(&mut self.m68k.cpu, &self.bus);
         result
     }
 
@@ -7062,6 +7079,7 @@ impl FixtureRunner {
         }
         self.idle_cycle_probe = None;
         self.idle_cycle_last_seen = None;
+        self.idle_cycle_other_site_arrivals = 0;
     }
 
     fn cancel_idle_cycle_detector(&mut self) {
@@ -7072,6 +7090,7 @@ impl FixtureRunner {
         self.idle_counter = None;
         self.idle_cycle_probe = None;
         self.idle_cycle_last_seen = None;
+        self.idle_cycle_other_site_arrivals = 0;
         self.idle_cycle_sleep = None;
     }
 
@@ -7143,6 +7162,7 @@ impl FixtureRunner {
         rec.tick = tick;
         rec.probes = IDLE_CYCLE_MAX_PROBES_PER_TICK + 1;
         self.idle_cycle_last_seen = None;
+        self.idle_cycle_other_site_arrivals = 0;
     }
 
     /// A probe died to a non-admitted trap. One cancel is routine (a
@@ -7209,6 +7229,7 @@ impl FixtureRunner {
         if wait_stats_enabled() {
             WS_PROBE_STARTS.fetch_add(1, AtomicOrdering::Relaxed);
         }
+        let virtual_pass = self.capture_probe_virtual_tracking();
         self.bus.begin_write_probe();
         self.idle_cycle_probe = Some(IdleCycleProbe {
             trap_pc,
@@ -7222,8 +7243,10 @@ impl FixtureRunner {
             menus: Vec::new(),
             arrivals: 0,
             budget: self.tick_budget,
+            virtual_pass,
         });
         self.idle_cycle_last_seen = Some((trap_pc, tick));
+        self.idle_cycle_other_site_arrivals = 0;
     }
 
     /// Whether an M68k Time Manager task falls due within the next `units`
@@ -7266,13 +7289,15 @@ impl FixtureRunner {
         &mut self,
         hits: &[crate::memory::AccessHit],
         changes: &[(u32, u32, u32)],
+        watch: (u32, u32),
         units: i32,
     ) -> Option<bool> {
         let byte_of = |value: u32, word: u32, address: u32| (value >> (24 - 8 * (address - word))) as u8;
         let bus = &self.bus;
-        let Some(counter) = verified_idle_counter(
+        let Some(counter) = idle::verified_idle_counter_in_watch(
             hits,
             changes,
+            Some(watch),
             |pc| bus.read_word(pc),
             |address| {
                 let word = address & !3;
@@ -7368,6 +7393,7 @@ impl FixtureRunner {
         self.bus.cancel_write_probe();
         self.idle_cycle_probe = None;
         self.idle_cycle_last_seen = None;
+        self.idle_cycle_other_site_arrivals = 0;
 
         let tick = self.guest_tick();
         self.idle_cycle_sleep = Some(ProvenIdleCycleSleep {
@@ -7686,7 +7712,7 @@ impl FixtureRunner {
             trap,
             (
                 true,
-                0x0000 | 0x0051 | 0x0058 | 0x013A | 0x0147 | 0x017F | 0x01A0 | 0x022A
+                0x0000 | 0x0051 | 0x0058 | 0x013A | 0x0147 | 0x017F | 0x0180 | 0x01A0 | 0x022A | 0x02AA
             ) | (false, 0x002E | 0x0030 | 0x0046 | 0x0090)
         ) && self.dispatcher.has_native_trap_patch(&self.bus, opcode))
             || (trap == (false, 0x002E)
@@ -7698,6 +7724,15 @@ impl FixtureRunner {
             || (matches!(trap, (false, 0x0030 | 0x0090) | (true, 0x022A))
                 && self.idle_system_query_guard(opcode).is_none())
             || (trap == (true, 0x017F) && !self.dispatcher.guest_calls.is_empty())
+            || (trap == (true, 0x0180)
+                && (!self.dispatcher.guest_calls.is_empty()
+                    || self.dispatcher.input_trace_enabled))
+            || (trap == (true, 0x02AA)
+                && (self.m68k.cpu.read_reg(Register::D0) as u16 != 0x0005
+                    || !self.dispatcher.movies_task_is_noop(
+                        &self.bus,
+                        self.bus.read_long(self.m68k.cpu.core.a(7).wrapping_add(4)),
+                    )))
     }
 
     /// Record whether a returned HLE trap remained quiescent during an exact
@@ -7710,7 +7745,7 @@ impl FixtureRunner {
         &mut self,
         opcode: u16,
         input_selector: u32,
-        hilite_menu_noop: bool,
+        pre_dispatch_noop: bool,
     ) -> bool {
         let null_event_poll = match canonical_trap_number(opcode) {
             (true, 0x0170) | (true, 0x0171) => true,
@@ -7736,15 +7771,21 @@ impl FixtureRunner {
         // SndDoCommand returns its OSErr on the popped stack.
         let sound_command_rejected = canonical_trap_number(opcode) == (true, 0x0003)
             && self.bus.read_word(self.m68k.cpu.core.a(7)) as i16 == SOUND_QUEUE_FULL;
+        let pre_dispatch_noop = pre_dispatch_noop
+            && (canonical_trap_number(opcode) != (true, 0x0180)
+                || self.bus.read_byte(self.m68k.cpu.core.a(7)) == 0);
         let quiescent = idle_cycle_trap_is_journal_complete(
             opcode,
             null_event,
             !self.dispatcher.system_task_has_periodic_work(&self.bus),
             sound_command_rejected,
             input_selector,
-            hilite_menu_noop,
+            pre_dispatch_noop,
         );
         if !quiescent {
+            if self.try_promote_probe_to_virtual_recorder(opcode, null_event, input_selector) {
+                return null_event;
+            }
             ws_note_cancel_trap(opcode);
             self.note_idle_cycle_trap_cancel_site();
             self.cancel_idle_cycle_detector();
@@ -7806,6 +7847,7 @@ impl FixtureRunner {
             {
                 self.bus.cancel_write_probe();
                 self.idle_cycle_last_seen = None;
+                self.idle_cycle_other_site_arrivals = 0;
                 return false;
             }
             let same_site_tick = probe.trap_pc == trap_pc && probe.tick == tick;
@@ -7829,6 +7871,7 @@ impl FixtureRunner {
                 }
                 if memory_unchanged {
                     self.idle_cycle_last_seen = Some((trap_pc, tick));
+                    self.idle_cycle_other_site_arrivals = 0;
                     if tick_cap.is_some_and(|cap| tick >= cap) {
                         self.park_proven_idle_cycle_with_dependencies(trap_pc, wake_tick, probe.resources, probe.trap_queries, probe.memory_guards, probe.menus);
                         return true;
@@ -7868,6 +7911,7 @@ impl FixtureRunner {
                         self.try_skip_counted_idle_passes(
                             counter_hits.as_deref().unwrap_or_default(),
                             &changes,
+                            (candidate.watch_start, candidate.watch_end),
                             units,
                         )
                     } else {
@@ -7899,18 +7943,20 @@ impl FixtureRunner {
                     && !timer_due
                     && !backed_off
                 {
-                    if wait_stats_enabled() {
-                        WS_COUNTER_ARMED.fetch_add(1, AtomicOrdering::Relaxed);
+                    if let Some((watch_start, watch_end)) = idle::idle_counter_watch_span(&changes) {
+                        if wait_stats_enabled() {
+                            WS_COUNTER_ARMED.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                        self.bus.arm_access_watch(watch_start, watch_end);
+                        self.idle_counter = Some(IdleCounterCandidate {
+                            trap_pc,
+                            tick,
+                            changes,
+                            units,
+                            watch_start,
+                            watch_end,
+                        });
                     }
-                    let start = changes[0].0;
-                    let end = changes[changes.len() - 1].0 + 4;
-                    self.bus.arm_access_watch(start, end);
-                    self.idle_counter = Some(IdleCounterCandidate {
-                        trap_pc,
-                        tick,
-                        changes,
-                        units,
-                    });
                 }
                 return false;
             }
@@ -7991,6 +8037,7 @@ impl FixtureRunner {
                 self.begin_idle_cycle_probe(trap_pc, tick, cpu);
             } else {
                 self.idle_cycle_last_seen = Some((trap_pc, tick));
+                self.idle_cycle_other_site_arrivals = 0;
             }
             return false;
         }
@@ -7999,6 +8046,7 @@ impl FixtureRunner {
             self.begin_idle_cycle_probe(trap_pc, tick, cpu);
         } else {
             self.idle_cycle_last_seen = Some((trap_pc, tick));
+            self.idle_cycle_other_site_arrivals = 0;
         }
         false
     }
@@ -8011,6 +8059,7 @@ impl FixtureRunner {
     /// unlike a decoded timeout predicate, arbitrary guest code may begin
     /// tick-dependent work then.
     fn try_exact_null_event_cycle_fastfwd(&mut self, trap_pc: u32, tick_cap: Option<u32>) -> bool {
+        const IDLE_CYCLE_MAX_OTHER_SITE_ARRIVALS: u8 = 8;
         if wait_stats_enabled() {
             WS_ANCHOR_CALLS.fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -8025,8 +8074,14 @@ impl FixtureRunner {
             // anchor across other permitted polling sites. A nested event
             // loop may alternate A → B → A; replacing the anchor at B would
             // prevent the complete A-to-A cycle from ever being observed.
+            // Cap how many consecutive other-site arrivals may be ignored so a
+            // one-shot pre-loop poll at A cannot lock out an inner wait loop
+            // at B/C for the rest of the tick.
             if anchor_pc != trap_pc && anchor_tick == self.guest_tick() {
-                return false;
+                if self.idle_cycle_other_site_arrivals < IDLE_CYCLE_MAX_OTHER_SITE_ARRIVALS {
+                    self.idle_cycle_other_site_arrivals += 1;
+                    return false;
+                }
             }
         }
 
@@ -9204,10 +9259,20 @@ impl FixtureRunner {
             }
             self.dispatcher
                 .append_pending_native_trap_return_pcs(&mut watch_buf);
+            let batch_max = self.dispatcher.native_trap_batch_limit(batch_max);
             watch_buf.extend(self.debug_m68k_breakpoint_addresses());
-            if self.pass_recorder.is_some() && self.active_interrupt_callback.is_some() {
-                // Interrupt code is no part of the observed cycle.
-                self.cancel_pass_recording();
+            if self.active_interrupt_callback.is_some() {
+                if self.pass_recorder.is_some() {
+                    // Interrupt code is no part of the observed cycle.
+                    self.cancel_pass_recording();
+                }
+                if let Some(vp) = self
+                    .idle_cycle_probe
+                    .as_mut()
+                    .and_then(|p| p.virtual_pass.as_mut())
+                {
+                    vp.eligible = false;
+                }
             }
             let previous_mouse = self.bus.read_long(crate::memory::globals::addr::MOUSE_LOC2);
             if per_instruction {
@@ -9228,7 +9293,7 @@ impl FixtureRunner {
             // trap, even when the cursor task was called inside this batch.
             self.sync_guest_mouse_position(previous_mouse);
             self.dispatcher
-                .retire_returned_native_trap_call(&mut self.m68k.cpu);
+                .retire_returned_native_trap_call(&mut self.m68k.cpu, &self.bus);
             if let Some(depth) = batch_trace_depth() {
                 if self.batch_trace.len() >= depth {
                     self.batch_trace.pop_front();
@@ -9254,6 +9319,12 @@ impl FixtureRunner {
                 self.total_instructions = self.total_instructions.wrapping_add(executed as u64);
                 if let Some(recorder) = self.pass_recorder.as_mut() {
                     recorder.executed += executed as u64;
+                } else if let Some(vp) = self
+                    .idle_cycle_probe
+                    .as_mut()
+                    .and_then(|p| p.virtual_pass.as_mut())
+                {
+                    vp.executed += executed as u64;
                 }
                 if !sound_work_only {
                     let charge_units = executed as i32 - i32::from(precharged);
@@ -9366,13 +9437,28 @@ impl FixtureRunner {
                     // Pre-dispatch the null-event and SystemTask outcomes
                     // are not yet known, so they pass here optimistically
                     // and are classified for real after dispatch.
-                    let hilite_menu_noop = canonical_trap_number(opcode) == (true, 0x0138)
-                        && !self.dispatcher.has_native_trap_patch(&self.bus, opcode)
-                        && self.dispatcher.hilite_menu_clear_is_noop(
-                            &self.bus,
-                            self.bus.read_word(self.m68k.cpu.core.a(7)) as i16,
-                        );
                     let unsafe_dispatch = self.idle_query_has_unsafe_dispatch(opcode);
+                    let pre_dispatch_noop = match canonical_trap_number(opcode) {
+                        (true, 0x0138) => {
+                            !self.dispatcher.has_native_trap_patch(&self.bus, opcode)
+                                && self.dispatcher.hilite_menu_clear_is_noop(
+                                    &self.bus,
+                                    self.bus.read_word(self.m68k.cpu.core.a(7)) as i16,
+                                )
+                        }
+                        (true, 0x0180) => {
+                            self.idle_cycle_probe.is_some()
+                                && !unsafe_dispatch
+                                && {
+                                    let sp = self.m68k.cpu.core.a(7);
+                                    let arg_base =
+                                        sp.wrapping_add(if (opcode & 0x0400) != 0 { 4 } else { 0 });
+                                    let event_ptr = self.bus.read_long(arg_base.wrapping_add(8));
+                                    event_ptr == 0 || self.bus.read_word(event_ptr) == 0
+                                }
+                        }
+                        _ => false,
+                    };
                     let resource_safe = if canonical_trap_number(opcode) == (true, 0x01A0)
                         && !unsafe_dispatch
                         && self.idle_cycle_probe.is_some()
@@ -9495,7 +9581,10 @@ impl FixtureRunner {
                         }
                     }
                     if unsafe_idle_query
-                        || matches!(canonical_trap_number(opcode), (false, 0x0030 | 0x0046 | 0x0090) | (true, 0x022A))
+                        || matches!(
+                            canonical_trap_number(opcode),
+                            (false, 0x0030 | 0x0046 | 0x0090) | (true, 0x022A | 0x02AA)
+                        )
                     {
                         // These system queries are admitted only to the exact
                         // journal proof, not virtual-pass recordings, which do
@@ -9504,6 +9593,13 @@ impl FixtureRunner {
                         // A manager return can retire during dispatch, so the
                         // virtual recorder must reject it before that happens.
                         self.cancel_pass_recording();
+                        if let Some(vp) = self
+                            .idle_cycle_probe
+                            .as_mut()
+                            .and_then(|p| p.virtual_pass.as_mut())
+                        {
+                            vp.eligible = false;
+                        }
                     }
                     if self.idle_cycle_probe.is_some()
                         && (unsafe_idle_query
@@ -9513,15 +9609,23 @@ impl FixtureRunner {
                                 true,
                                 true,
                                 self.m68k.cpu.read_reg(Register::D0),
-                                hilite_menu_noop,
+                                pre_dispatch_noop,
                             ))
                     {
-                        if opcode == 0xAB1D {
-                            ws_note_cancel_ab1d_selector(self.m68k.cpu.read_reg(Register::D0));
+                        if unsafe_idle_query
+                            || !self.try_promote_probe_to_virtual_recorder(
+                                opcode,
+                                true,
+                                self.m68k.cpu.read_reg(Register::D0),
+                            )
+                        {
+                            if opcode == 0xAB1D {
+                                ws_note_cancel_ab1d_selector(self.m68k.cpu.read_reg(Register::D0));
+                            }
+                            ws_note_cancel_trap(opcode);
+                            self.note_idle_cycle_trap_cancel_site();
+                            self.cancel_idle_cycle_detector();
                         }
-                        ws_note_cancel_trap(opcode);
-                        self.note_idle_cycle_trap_cancel_site();
-                        self.cancel_idle_cycle_detector();
                     }
 
                     self.dispatcher.yield_for_ui = yield_for_ui;
@@ -9544,7 +9648,7 @@ impl FixtureRunner {
                             let null_event = self.note_idle_cycle_trap_result(
                                 opcode,
                                 input_selector,
-                                hilite_menu_noop,
+                                pre_dispatch_noop,
                             );
                             // TickCount spin-loop acceleration is a post-dispatch
                             // control-flow optimization. The generated trap gateway,
@@ -9882,7 +9986,12 @@ impl FixtureRunner {
             self.cancel_idle_cycle_observation();
         } else if self.idle_cycle_probe.is_some() {
             let host = IdleCycleHostSnapshot::capture(&self.dispatcher);
-            self.idle_cycle_probe.as_mut().unwrap().slice_host = Some(host);
+            let probe = self.idle_cycle_probe.as_mut().unwrap();
+            probe.slice_host = Some(host);
+            // PassRecorder never spans slice boundaries (tick_budget and
+            // frontend state reset across slices), so disallow in-place
+            // promotion once a parking probe crosses a slice boundary.
+            probe.virtual_pass = None;
         }
         self.keep_virtual_idle_cycle_across_slice();
         if finish_frame != FrameFinalization::Deferred {
@@ -10161,6 +10270,11 @@ impl FixtureRunner {
             file_completion_cycles = file_completion_cycles
                 .saturating_add(ppc_run_result_cycles(callback.result));
             if matches!(callback.result, PpcRunResult::CycleLimit { .. }) {
+                // A parked routine finishes in the native slices; only one
+                // held for the next delivery is still pending.
+                if ppc_app.file_completion_context.is_none() {
+                    ppc_app.pending_file_completions.pop_front();
+                }
                 break;
             }
             ppc_app.pending_file_completions.pop_front();
@@ -10672,6 +10786,7 @@ impl FixtureRunner {
             }
             self.dispatcher
                 .append_pending_native_trap_return_pcs(&mut watch_buf);
+            let batch_max = self.dispatcher.native_trap_batch_limit(batch_max);
             watch_buf.extend(self.debug_m68k_breakpoint_addresses());
             self.bus.set_powerpc_region_anchors(
                 self.m68k.cpu.read_reg(Register::PC),
@@ -10679,7 +10794,7 @@ impl FixtureRunner {
             );
             let batch = self.m68k.cpu.run_batch(&mut self.bus, batch_max, &watch_buf);
             self.dispatcher
-                .retire_returned_native_trap_call(&mut self.m68k.cpu);
+                .retire_returned_native_trap_call(&mut self.m68k.cpu, &self.bus);
             let retired = batch.instructions as usize
                 + usize::from(matches!(
                     batch.exit,
@@ -10776,7 +10891,7 @@ impl FixtureRunner {
         // Mixed Mode resumes at the synthesized JSR continuation directly,
         // so retire that Trap Manager frame before the next 68k instruction.
         self.dispatcher
-            .retire_returned_native_trap_call(&mut self.m68k.cpu);
+            .retire_returned_native_trap_call(&mut self.m68k.cpu, &self.bus);
         true
     }
 
@@ -15057,6 +15172,16 @@ impl FixtureRunner {
             return false;
         }
 
+        // A button click or keyboard flash that ModalDialog's default
+        // handling already accepted finishes inside the same ModalDialog
+        // call: TrackControl and the flash run synchronously, and the item
+        // is returned without dequeuing another event. A filter that answers
+        // null events with TRUE would otherwise replace the clicked item.
+        // IM:I 1985 I-415; MTE 1992 6-136.
+        if tracking.active_button.is_some() || tracking.flash_remaining > 0 {
+            return false;
+        }
+
         let dialog_ptr = tracking.dialog_ptr;
         let has_real_event = self.dialog_filter_has_real_event_pending(dialog_ptr);
 
@@ -15472,7 +15597,7 @@ impl FixtureRunner {
 
             let step_result = self.m68k.cpu.step(&mut self.bus);
             self.dispatcher
-                .retire_returned_native_trap_call(&mut self.m68k.cpu);
+                .retire_returned_native_trap_call(&mut self.m68k.cpu, &self.bus);
             match step_result {
                 StepResult::Blocked => return Ok(()),
                 StepResult::Ok => {}

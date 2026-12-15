@@ -283,6 +283,15 @@ fn move_window_carries_visible_content_bits_to_the_new_location() {
 
 #[test]
 fn drag_window_carries_visible_content_bits_to_the_new_location() {
+    check_drag_window_content(false);
+}
+
+#[test]
+fn drag_window_uses_queued_release_before_later_motion() {
+    check_drag_window_content(true);
+}
+
+fn check_drag_window_content(move_after_release: bool) {
     let mut loaded = load_pef_application(&synthetic_pef_with_import(b"NewCWindow")).unwrap();
     loaded.cpu.gpr[3] = PPC_MAIN_GDEVICE;
     loaded.cpu.gpr[4] = 8;
@@ -319,10 +328,21 @@ fn drag_window_carries_visible_content_bits_to_the_new_location() {
     });
     let probe = loaded.run_with_hle_imports(64);
     assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
+    if move_after_release {
+        let release = PpcQueuedEvent {
+            what: 2,
+            message: 0,
+            when: 77,
+            where_v: 140,
+            where_h: 250,
+            modifiers: 0,
+        };
+        loaded.set_event_queue([release, PpcQueuedEvent { what: 1, when: 78, ..release }]);
+    }
     loaded.set_input_snapshot(PpcInputSnapshot {
         mouse_button: false,
-        mouse_v: 140,
-        mouse_h: 250,
+        mouse_v: if move_after_release { 80 } else { 140 },
+        mouse_h: if move_after_release { 150 } else { 250 },
         ..PpcInputSnapshot::default()
     });
     let probe = loaded.run_with_hle_imports(64);
@@ -332,6 +352,10 @@ fn drag_window_carries_visible_content_bits_to_the_new_location() {
         Some((150, 200, 250, 400)),
     );
 
+    if move_after_release {
+        assert!(!loaded.event_queue().iter().any(|event| event.what == 2));
+        assert!(loaded.event_queue().iter().any(|event| event.what == 1 && event.when == 78));
+    }
     assert_eq!(ppc_quickdraw_read_pixel(&mut loaded.memory, front, (250, 200)), drawn);
     assert_eq!(ppc_quickdraw_read_pixel(&mut loaded.memory, front, (251, 200)), plain);
 }
@@ -2435,10 +2459,11 @@ fn hle_import_runner_track_go_away_retains_restores_and_uses_release_point() {
             where_h: 108,
             modifiers: 0,
         });
+        // The pointer moved outside between mouse-up and the next guest slice.
         loaded.set_input_snapshot(PpcInputSnapshot {
             mouse_button: false,
-            mouse_v: 90,
-            mouse_h: 108,
+            mouse_v: 120,
+            mouse_h: 140,
             ..PpcInputSnapshot::default()
         });
         let probe = loaded.run_with_hle_imports(64);
@@ -2823,8 +2848,9 @@ fn hle_import_runner_grow_window_retains_clamps_and_uses_release_size() {
         });
         loaded.set_input_snapshot(PpcInputSnapshot {
             mouse_button: false,
-            mouse_v: 250,
-            mouse_h: 380,
+            // The pointer moved again before GrowWindow resumed.
+            mouse_v: 195,
+            mouse_h: 290,
             ..PpcInputSnapshot::default()
         });
         let probe = loaded.run_with_hle_imports(64);
@@ -3192,6 +3218,58 @@ fn ppc_move_window_front_true_reorders_and_activates_window() {
         (3, back),
         "front=true must update hit testing as well as the list",
     );
+}
+
+#[test]
+fn track_box_waits_for_release_and_uses_queued_point() {
+    for (part, release_h, live_h, expected) in [(7, 200, 290, 0), (8, 290, 200, 1)] {
+        let pef = synthetic_pef_with_import(b"TrackBox");
+        let mut loaded = load_pef_application(&pef).unwrap();
+        let scratch = PPC_DATA_BASE + 0x1000;
+        loaded.memory.add_region(scratch, vec![0; 32]);
+        let window = create_test_cwindow(
+            &mut loaded,
+            scratch,
+            (100, 100, 240, 300),
+            8,
+            true,
+            u32::MAX,
+        );
+        loaded.set_event_queue(std::iter::empty());
+        loaded.imports[0].dispatcher_target =
+            PpcImportDispatcherTarget::LegacyWindow(PpcLegacyWindowOperation::TrackBox);
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = window;
+        loaded.cpu.gpr[4] = (90 << 16) | 290;
+        loaded.cpu.gpr[5] = part;
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: true,
+            mouse_v: 90,
+            mouse_h: 290,
+            ..PpcInputSnapshot::default()
+        });
+        let probe = loaded.run_with_hle_imports(64);
+        assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
+
+        loaded.event_queue.push_back(PpcQueuedEvent {
+            what: 2,
+            message: 0,
+            when: 0,
+            where_v: 90,
+            where_h: release_h,
+            modifiers: 0,
+        });
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_v: 90,
+            mouse_h: live_h,
+            ..PpcInputSnapshot::default()
+        });
+        let probe = loaded.run_with_hle_imports(64);
+        assert!(matches!(probe.result, PpcRunResult::Halted { .. }));
+        assert_eq!(loaded.cpu.gpr[3], expected);
+        assert!(loaded.event_queue.is_empty());
+    }
 }
 
 #[test]
@@ -5310,6 +5388,101 @@ fn paint_one_erases_where_the_visible_region_is_wider_than_it_is_tall() {
         ppc_quickdraw_read_pixel(&mut loaded.memory, front, (210, 110)),
         Some(u16::from(ppc_rgb_color_to_8bpp_index(PPC_RGB_WHITE)))
     );
+}
+
+#[test]
+fn paint_one_posts_an_update_event_for_the_grown_update_region() {
+    // Avernum 3 hides the menu bar with PaintOne(window, menuBarRgn) and
+    // redraws the strip from its update event. Without the event the strip
+    // stayed white behind the Preferences dialog. The Event Manager reports
+    // an updateEvt for any visible window whose update region is not empty
+    // (Macintosh Toolbox Essentials, 1992, pp. 2-28 and 4-118).
+    let pef = synthetic_pef_with_import(b"PaintOne");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let mut last_mem_error = loaded.last_mem_error();
+    let bounds_ptr = PPC_DATA_BASE + 0x1000;
+    loaded.memory.add_region(bounds_ptr, vec![0; 8]);
+    ppc_write_rect(&mut loaded.memory, bounds_ptr, 0, 0, 600, 800).unwrap();
+    let mut window_cpu = loaded.cpu.clone();
+    window_cpu.gpr[3] = 0;
+    window_cpu.gpr[4] = bounds_ptr;
+    window_cpu.gpr[6] = 1;
+    window_cpu.gpr[7] = 2;
+    let window = ppc_new_cwindow(
+        &window_cpu,
+        None,
+        &mut loaded.memory,
+        test_heap_cursor!(loaded),
+        test_heap_limit!(loaded),
+        &mut last_mem_error,
+        test_handles!(loaded),
+        &mut loaded.gworlds,
+        &mut loaded.window_list,
+    );
+    assert_ne!(window, 0);
+    let clobbered_rgn = ppc_new_rgn(
+        &mut loaded.memory,
+        test_heap_cursor!(loaded),
+        test_heap_limit!(loaded),
+        &mut last_mem_error,
+        test_handles!(loaded),
+    );
+    ppc_write_rgn_bbox(&mut loaded.memory, clobbered_rgn, 0, 0, 20, 800).unwrap();
+    loaded.cpu.gpr[3] = window;
+    loaded.cpu.gpr[4] = clobbered_rgn;
+
+    let probe = loaded.run_with_hle_imports(64);
+
+    assert_eq!(probe.handled_import_count, 1);
+    let updates = loaded
+        .event_queue()
+        .iter()
+        .filter(|event| event.what == 6)
+        .map(|event| event.message)
+        .collect::<Vec<_>>();
+    assert_eq!(updates, vec![window]);
+}
+
+#[test]
+fn paint_one_outside_the_window_posts_no_update_event() {
+    let pef = synthetic_pef_with_import(b"PaintOne");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let mut last_mem_error = loaded.last_mem_error();
+    let bounds_ptr = PPC_DATA_BASE + 0x1000;
+    loaded.memory.add_region(bounds_ptr, vec![0; 8]);
+    ppc_write_rect(&mut loaded.memory, bounds_ptr, 100, 100, 200, 200).unwrap();
+    let mut window_cpu = loaded.cpu.clone();
+    window_cpu.gpr[3] = 0;
+    window_cpu.gpr[4] = bounds_ptr;
+    window_cpu.gpr[6] = 1;
+    window_cpu.gpr[7] = 2;
+    let window = ppc_new_cwindow(
+        &window_cpu,
+        None,
+        &mut loaded.memory,
+        test_heap_cursor!(loaded),
+        test_heap_limit!(loaded),
+        &mut last_mem_error,
+        test_handles!(loaded),
+        &mut loaded.gworlds,
+        &mut loaded.window_list,
+    );
+    assert_ne!(window, 0);
+    let clobbered_rgn = ppc_new_rgn(
+        &mut loaded.memory,
+        test_heap_cursor!(loaded),
+        test_heap_limit!(loaded),
+        &mut last_mem_error,
+        test_handles!(loaded),
+    );
+    ppc_write_rgn_bbox(&mut loaded.memory, clobbered_rgn, 0, 0, 20, 800).unwrap();
+    loaded.cpu.gpr[3] = window;
+    loaded.cpu.gpr[4] = clobbered_rgn;
+
+    let probe = loaded.run_with_hle_imports(64);
+
+    assert_eq!(probe.handled_import_count, 1);
+    assert!(loaded.event_queue().iter().all(|event| event.what != 6));
 }
 
 #[test]

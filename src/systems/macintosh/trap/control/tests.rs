@@ -1,4 +1,4 @@
-use super::super::test_helpers::{setup, setup_with_port};
+use super::super::test_helpers::{MockCpu, setup, setup_with_port};
 use crate::cpu::{CpuOps, Register};
 use crate::memory::{MacMemoryBus, MemoryBus};
 use crate::trap::menu::{Menu, MenuItem};
@@ -467,6 +467,38 @@ fn newcontrol_creates_aux_record_and_getauxctl_returns_true() {
 }
 
 #[test]
+fn getauxctl_with_nil_returns_the_shared_default_record() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let aux_out = bus.alloc(4);
+    let sp = 0x300100;
+    let get_default = |disp: &mut TrapDispatcher, cpu: &mut MockCpu, bus: &mut MacMemoryBus| {
+        cpu.write_reg(Register::A7, sp);
+        bus.write_long(sp, aux_out);
+        bus.write_long(sp + 4, 0);
+        bus.write_word(sp + 8, 0);
+        assert!(disp.dispatch_quickdraw(true, 0x244, cpu, bus).unwrap().is_ok());
+        assert_eq!(cpu.read_reg(Register::A7), sp + 8);
+        assert_eq!(bus.read_word(sp + 8), 0x0100);
+        bus.read_long(aux_out)
+    };
+
+    let default_handle = get_default(&mut disp, &mut cpu, &mut bus);
+    assert_ne!(default_handle, 0);
+    let default_record = bus.read_long(default_handle);
+    assert_eq!(bus.read_long(default_record), 0);
+    assert_eq!(bus.read_long(default_record + 4), 0);
+    let default_table = bus.read_long(default_record + 8);
+    assert_ne!(default_table, 0);
+
+    let window_ptr = bus.alloc(200);
+    let control = new_control_handle(&mut disp, &mut cpu, &mut bus, window_ptr, false, 0);
+    let control_record = bus.read_long(disp.control_aux_state(control).unwrap().handle);
+    assert_eq!(bus.read_long(control_record), default_handle);
+    assert_eq!(bus.read_long(control_record + 8), default_table);
+    assert_eq!(get_default(&mut disp, &mut cpu, &mut bus), default_handle);
+}
+
+#[test]
 fn setctlcolor_reuses_aux_record_and_getauxctl_reports_custom_colors() {
     let (mut disp, mut cpu, mut bus) = setup();
     let window_ptr = bus.alloc(200);
@@ -571,8 +603,8 @@ fn disposecontrol_releases_aux_record_and_repairs_auxctl_chain() {
     );
     assert_eq!(
         bus.read_long(second_aux_ptr),
-        0,
-        "DisposeControl should repair the acNext chain when unlinking a non-head aux record"
+        disp.control_aux_state(0).unwrap().handle,
+        "DisposeControl should retain the default tail when unlinking a non-head aux record"
     );
     assert_eq!(
         bus.get_alloc_size(first_state.handle),
@@ -969,6 +1001,51 @@ fn getnewcontrol_parses_cntl_resource_and_links_at_window_head() {
     assert_eq!(bus.read_long(ctrl_ptr + 36), 0x1234_5678);
     assert_eq!(bus.read_byte(ctrl_ptr + 40), 4);
     assert_eq!(bus.read_bytes(ctrl_ptr + 41, 4), b"Play");
+}
+
+#[test]
+fn getnewcontrol_popup_uses_loaded_menu_id_and_item_count() {
+    // The CNTL minimum is a MENU resource ID (IM:Tb 5-119), while
+    // popupPrivateData.mID is the loaded menu's ID.
+    for menu_id in [4100i16, 37] {
+        let (mut disp, mut cpu, mut bus) = setup();
+        let window_ptr = bus.alloc(200);
+        let mut menu = vec![0; 14];
+        menu[..2].copy_from_slice(&menu_id.to_be_bytes());
+        menu[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
+        menu.extend_from_slice(b"\x04Test\x03One\0\0\0\0\x03Two\0\0\0\0\0");
+        disp.install_test_resource(&mut bus, *b"MENU", 4100, &menu);
+        let cntl = build_cntl_resource((10, 20, 30, 160), 2, false, 4100, 24, 1008, 0, b"Mode:");
+        disp.install_test_resource(&mut bus, *b"CNTL", 128, &cntl);
+        let sp = 0x300000;
+        cpu.write_reg(Register::A7, sp);
+        bus.write_long(sp, window_ptr);
+        bus.write_word(sp + 4, 128);
+        disp.dispatch_control(true, 0x1BE, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+
+        let control = bus.read_long(sp + 6);
+        let pointer = bus.read_long(control);
+        assert_ne!(pointer, 0);
+        assert_eq!(bus.read_word(pointer + 18), 2);
+        assert_eq!(bus.read_word(pointer + 20), 1);
+        assert_eq!(
+            bus.read_word(pointer + 22),
+            2,
+            "resource ID differs from menu ID"
+        );
+        assert_eq!(disp.popup_control_title_width(pointer, -1), 24);
+        let private_ptr = bus.read_long(bus.read_long(pointer + 28));
+        let menu_handle = bus.read_long(private_ptr);
+        assert_eq!(bus.read_word(private_ptr + 4) as i16, menu_id);
+        assert_eq!(bus.read_word(bus.read_long(menu_handle)) as i16, menu_id);
+        assert_eq!(disp.popup_control_menu_id(&bus, pointer, -1), menu_id);
+        assert_eq!(
+            disp.popup_menu_item_title(&bus, menu_id, 2).as_deref(),
+            Some("Two")
+        );
+    }
 }
 
 #[test]
@@ -1498,6 +1575,59 @@ fn hilite_control_writes_contrlhilite_and_pops_stack() {
     assert_eq!(cpu.read_reg(Register::A7), sp + 6);
 }
 
+// ControlMgr.a HiliteControl compares the requested state with contrlHilite
+// and returns without calling the control definition when they match.
+#[test]
+fn hilite_control_skips_cdef_draw_when_state_is_unchanged() {
+    let (mut disp, mut cpu, mut bus) = setup_with_port();
+    let sp = 0x300000u32;
+    let return_pc = 0x1234_5678;
+    let owner = bus.read_long(bus.read_long(cpu.read_reg(Register::A5)));
+    let (ctrl_handle, ctrl_ptr) = alloc_control_handle(&mut bus, (10, 20, 30, 60), 255, 255);
+    let cdef_proc = bus.alloc(4);
+    let cdef_handle = bus.alloc(4);
+    bus.write_word(cdef_proc, 0x4E56); // LINK.W A6,#imm
+    bus.write_long(cdef_handle, cdef_proc);
+    bus.write_long(ctrl_ptr + 4, owner);
+    bus.write_long(ctrl_ptr + 24, cdef_handle);
+    disp.control_manager.set_proc_id(ctrl_ptr, 160 << 4);
+
+    cpu.write_reg(Register::A7, sp);
+    cpu.write_reg(Register::PC, return_pc);
+    bus.write_word(sp, 255);
+    bus.write_long(sp + 2, ctrl_handle);
+    disp.dispatch_control(true, 0x15D, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cpu.read_reg(Register::A7), sp + 6);
+    assert_eq!(bus.read_byte(ctrl_ptr + 17), 255);
+    assert_eq!(
+        cpu.read_reg(Register::PC),
+        return_pc,
+        "HiliteControl must not redraw a control already in the requested state"
+    );
+
+    cpu.write_reg(Register::A7, sp);
+    cpu.write_reg(Register::PC, return_pc);
+    bus.write_word(sp, 0);
+    bus.write_long(sp + 2, ctrl_handle);
+    disp.dispatch_control(true, 0x15D, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    let trampoline = disp.control_def_trampoline;
+    assert_eq!(bus.read_byte(ctrl_ptr + 17), 0);
+    assert_ne!(trampoline, 0);
+    assert_eq!(
+        cpu.read_reg(Register::PC),
+        trampoline,
+        "HiliteControl must redraw through the CDEF when the state changes"
+    );
+    assert_eq!(
+        bus.read_word(trampoline + 22),
+        super::super::TrapDispatcher::CDEF_DRAW_CNTL_MSG as u16
+    );
+}
+
 #[test]
 fn hilite_control_255_marks_control_inactive() {
     let (mut disp, mut cpu, mut bus) = setup();
@@ -1583,6 +1713,13 @@ fn inactive_checkbox_and_radio_titles_use_gray_device_index() {
         disp.draw_control(&mut cpu, &mut bus, ctrl_ptr);
         control_ptrs.push(ctrl_ptr);
     }
+
+    // HiliteControl redraws directly through the Control Manager, before
+    // the next DrawDialog. Both the 12x12 frame and its X must dim.
+    assert_eq!(
+        count_pixel_index(&bus, screen_base, row_bytes, 24, 22, 36, 34, 42),
+        44 + 20
+    );
 
     let checkbox_gray = count_pixel_index(&bus, screen_base, row_bytes, 20, 35, 40, 118, 42);
     let checkbox_black = count_pixel_index(&bus, screen_base, row_bytes, 20, 35, 40, 118, 255);
@@ -1780,6 +1917,65 @@ fn active_button_title_uses_the_device_clut_black_index() {
         green, 0,
         "title must not be painted in the GDevice table's mistaken black"
     );
+}
+
+#[test]
+fn push_button_inactive_states_preserve_title_strokes_and_reactivate() {
+    let (mut disp, mut cpu, mut bus) = setup_with_port();
+    let base = bus.alloc(128 * 128);
+    disp.set_screen_mode_for_test(base, 128, 128, 128, 8);
+    disp.device_clut.replace([[0xffff; 3]; 256]);
+    disp.device_clut.set_entry(42, [0x7fff; 3]);
+    disp.device_clut.set_entry(255, [0; 3]);
+    bus.write_long(0x0824, base);
+    bus.write_word(0x0828, 128);
+    let port = bus.read_long(bus.read_long(cpu.read_reg(Register::A5)));
+    disp.set_current_port_for_test(port);
+    bus.write_long(port + 2, base);
+    bus.write_word(port + 6, 128);
+    bus.write_word(port + 12, 128);
+    bus.write_word(port + 14, 128);
+    for (offset, value) in [(8, 0), (10, 0), (16, 0), (18, 0), (20, 128), (22, 128)] {
+        bus.write_word(port + offset, value);
+    }
+    let control = bus.alloc(296);
+    disp.initialize_control_record(
+        &mut bus,
+        control,
+        port,
+        (20, 10, 44, 118),
+        b"Preview",
+        true,
+        0,
+        0,
+        1,
+        0,
+        0,
+    );
+    let mut active_pixels = None;
+    for (hilite, ink, unexpected) in [(0, 255, 42), (254, 42, 255), (255, 42, 255), (0, 255, 42)] {
+        bus.write_byte(control + 17, hilite);
+        disp.draw_control(&mut cpu, &mut bus, control);
+        let frame = if hilite == 255 { 42 } else { 255 };
+        for x in 16..112 {
+            assert_eq!(
+                bus.read_byte(base + 20 * 128 + x),
+                frame,
+                "hilite {hilite}, x {x}"
+            );
+        }
+        let pixels = count_pixel_index(&bus, base, 128, 22, 20, 42, 108, ink);
+        assert_eq!(
+            pixels,
+            *active_pixels.get_or_insert(pixels),
+            "hilite {hilite}"
+        );
+        assert!(pixels > 12);
+        assert_eq!(
+            count_pixel_index(&bus, base, 128, 22, 20, 42, 108, unexpected),
+            0
+        );
+    }
 }
 
 // TrackControl semantics per Macintosh Toolbox Essentials 1992, pp. 5-89 to 5-90.
@@ -4552,38 +4748,68 @@ fn getcvariant_function_protocol_pops_handle_and_writes_integer_result() {
 
 #[test]
 fn track_control_global_live_button_point_preserves_release_cancellation() {
-    for release_inside in [true, false] {
-        let (mut disp, mut cpu, mut bus) = setup_with_port();
-        let window = *disp.current_port;
-        bus.write_word(window + 8, (-100i16) as u16);
-        bus.write_word(window + 10, (-80i16) as u16);
-        let (handle, _) = alloc_button_control(&mut disp, &mut bus, window, (20, 20, 40, 80));
-        disp.input_state.set_mouse_button_for_test(true);
-        disp.input_state.set_mouse_position_for_test((130, 110));
-        let sp = 0x300000;
-        cpu.write_reg(Register::A7, sp);
-        bus.write_long(sp, 0);
-        bus.write_word(sp + 4, 130);
-        bus.write_word(sp + 6, 110);
-        bus.write_long(sp + 8, handle);
-        bus.write_word(sp + 12, 0xbeef);
-        disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
-            .unwrap()
-            .unwrap();
-        assert!(disp.control_tracking.is_some());
-        assert_eq!(cpu.read_reg(Register::A7), sp);
-        if !release_inside {
-            disp.input_state.set_mouse_position_for_test((110, 90));
-        }
+    check_button_release(None, 110, 10);
+    check_button_release(None, 90, 0);
+}
+
+#[test]
+fn track_control_accepts_release_inside_before_move_out() {
+    check_button_release(Some(110), 90, 10);
+}
+
+#[test]
+fn track_control_cancels_release_outside_before_move_in() {
+    check_button_release(Some(90), 110, 0);
+}
+
+#[test]
+fn track_control_finishes_first_release_during_second_press() {
+    check_button_tracking(Some(110), 90, 10, true);
+    check_button_tracking(Some(90), 110, 0, true);
+}
+
+fn check_button_release(release_h: Option<i16>, pointer_h: i16, expected_part: u16) {
+    check_button_tracking(release_h, pointer_h, expected_part, false);
+}
+
+fn check_button_tracking(release_h: Option<i16>, pointer_h: i16, expected_part: u16, press_again: bool) {
+    let (mut disp, mut cpu, mut bus) = setup_with_port();
+    let window = *disp.current_port;
+    bus.write_word(window + 8, (-100i16) as u16);
+    bus.write_word(window + 10, (-80i16) as u16);
+    let (handle, _) = alloc_button_control(&mut disp, &mut bus, window, (20, 20, 40, 80));
+    disp.input_state.set_mouse_button_for_test(true);
+    disp.input_state.set_mouse_position_for_test((130, 110));
+    let sp = 0x300000;
+    cpu.write_reg(Register::A7, sp);
+    bus.write_long(sp, 0);
+    bus.write_word(sp + 4, 130);
+    bus.write_word(sp + 6, 110);
+    bus.write_long(sp + 8, handle);
+    bus.write_word(sp + 12, 0xbeef);
+    disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    assert!(disp.control_tracking.is_some());
+    assert_eq!(cpu.read_reg(Register::A7), sp);
+    if let Some(where_h) = release_h {
+        disp.push_mouse_up(130, where_h);
+    } else {
         disp.input_state.set_mouse_button_for_test(false);
-        bus.write_byte(crate::memory::globals::addr::MB_STATE, 0x80);
-        disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
-            .unwrap()
-            .unwrap();
-        assert_eq!(bus.read_word(sp + 12), if release_inside { 10 } else { 0 });
-        assert_eq!(cpu.read_reg(Register::A7), sp + 12);
-        assert!(disp.control_tracking.is_none());
     }
+    if press_again {
+        disp.push_mouse_down(130, pointer_h);
+        bus.write_byte(crate::memory::globals::addr::MB_STATE, 0);
+    } else {
+        disp.input_state.set_mouse_position_for_test((130, pointer_h));
+        bus.write_byte(crate::memory::globals::addr::MB_STATE, 0x80);
+    }
+    disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bus.read_word(sp + 12), expected_part);
+    assert_eq!(cpu.read_reg(Register::A7), sp + 12);
+    assert!(disp.control_tracking.is_none());
 }
 
 #[test]
@@ -4642,6 +4868,60 @@ fn setctlvalue_preserves_updated_checkbox_in_visible_dialog_snapshot() {
     );
     assert_eq!(bus.read_byte(base + 300 * row_bytes + 60), 0xA5);
 }
+#[test]
+fn classic_indicator_titles_are_clipped_to_the_control_bounds() {
+    for proc_id in [1, 2] {
+        let (mut disp, mut cpu, mut bus) = setup_with_port();
+        let screen = bus.alloc(180 * 100);
+        disp.set_screen_mode_for_test(screen, 180, 180, 100, 8);
+        disp.device_clut.replace([[0xffff, 0xffff, 0xffff]; 256]);
+        disp.device_clut.set_entry(255, [0, 0, 0]);
+        bus.write_long(0x0824, screen);
+        bus.write_word(0x0828, 180);
+        for offset in 0..18000 {
+            bus.write_byte(screen + offset, 0);
+        }
+        let owner = *disp.current_port;
+        bus.write_word(owner + 8, 0);
+        bus.write_word(owner + 10, 0);
+        bus.write_word(owner + 16, 0);
+        bus.write_word(owner + 18, 0);
+        bus.write_word(owner + 20, 100);
+        bus.write_word(owner + 22, 180);
+        let control = bus.alloc(296);
+        disp.initialize_control_record(
+            &mut bus,
+            control,
+            owner,
+            (20, 20, 40, 55),
+            b"Radio Button",
+            true,
+            0,
+            0,
+            1,
+            proc_id,
+            0,
+        );
+        disp.draw_control(&mut cpu, &mut bus, control);
+        for (top, is_dialog) in [(20i16, false), (50i16, true)] {
+            if is_dialog {
+                match proc_id {
+                    1 => disp.draw_checkbox(&mut bus, top, 20, top + 20, 55, "Radio Button", false),
+                    2 => disp.draw_radio(&mut bus, top, 20, top + 20, 55, "Radio Button", false),
+                    _ => unreachable!(),
+                }
+            }
+            let has_ink = |left: u32, right: u32| {
+                (top as u32..(top + 20) as u32).any(|y| {
+                    (left..right).any(|x| bus.read_byte(screen + y * 180 + x) == 255)
+                })
+            };
+            assert!(has_ink(38, 55), "the part of the title within the control is visible");
+            assert!(!has_ink(55, 140), "the title cannot draw over neighboring dialog items");
+        }
+    }
+}
+
 #[test]
 fn multiline_control_titles_draw_two_separate_text_bands() {
     for proc_id in [0, 1, 2] {
@@ -5295,5 +5575,67 @@ fn control_dispatch_declines_selectors_it_does_not_decode() {
             "selector ${selector:04X} must decline rather than pop a guess"
         );
         assert_eq!(cpu.read_reg(Register::A7), sp);
+    }
+}
+
+#[test]
+fn standard_control_titles_use_the_owning_ports_text_only_with_use_w_font() {
+    let render = |proc_id: i16, size: u16, face: u16| {
+        let (mut disp, mut cpu, mut bus) = setup_with_port();
+        let window = bus.read_long(bus.read_long(cpu.read_reg(Register::A5)));
+        let screen_base = bus.read_long(window + 2);
+        disp.set_screen_mode_for_test(screen_base, 64, 512, 342, 1);
+        clear_1bpp_screen(&mut bus, screen_base, 64, 342);
+        let handle = new_control_handle(&mut disp, &mut cpu, &mut bus, window, false, proc_id);
+        let ctrl_ptr = bus.read_long(handle);
+        TrapDispatcher::set_control_title_bytes(&mut bus, ctrl_ptr, b"M");
+        bus.write_long(window + 48, 0x0030_0040);
+        bus.write_word(window + 70, face);
+        bus.write_word(window + 72, 2);
+        bus.write_word(window + 74, size);
+        disp.set_current_port_state(&mut bus, &mut cpu, window, None);
+        let clip = bus.read_long(window + 28);
+
+        let sp = 0x300000;
+        cpu.write_reg(Register::A7, sp);
+        bus.write_long(sp, handle);
+        disp.dispatch_control(true, 0x157, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(bus.read_long(window + 28), clip);
+        assert_eq!(bus.read_long(window + 48), 0x0030_0040);
+        assert_eq!(bus.read_word(window + 70), face);
+        assert_eq!(bus.read_word(window + 72), 2);
+        assert_eq!(bus.read_word(window + 74), size);
+        assert_eq!(
+            disp.standard_testcontrol_part_code(ctrl_ptr),
+            if proc_id & 7 == 0 { 10 } else { 11 },
+        );
+        bus.read_bytes(screen_base, 64 * 342)
+    };
+
+    for proc_id in 0..=2 {
+        assert_eq!(render(proc_id, 12, 0), render(proc_id, 24, 0x0100));
+        assert_ne!(render(proc_id + 8, 12, 0), render(proc_id + 8, 24, 0));
+        assert_ne!(render(proc_id + 8, 24, 0), render(proc_id + 8, 24, 0x0100));
+    }
+}
+
+#[test]
+fn classic_indexed_scrollbar_dims_only_inactive_interior() {
+    let (mut disp, _, mut bus) = setup_with_port();
+    let base = bus.alloc(128 * 128);
+    disp.set_screen_mode_for_test(base, 128, 128, 128, 8);
+    disp.device_clut.replace([[0x2020, 0x4040, 0x6060]; 256]);
+    disp.device_clut.set_entry(0, [0xffff; 3]);
+    disp.device_clut.set_entry(42, [0x7fff; 3]);
+    disp.device_clut.set_entry(255, [0; 3]);
+    for (max, hilite, ink) in [(0, 0, 42), (10, 255, 42), (10, 0, 255)] {
+        disp.draw_scroll_bar(&mut bus, 10, 10, 110, 26, 0, 0, max, hilite);
+        assert_eq!(bus.read_byte(base + 16 * 128 + 18), ink, "up arrow");
+        assert_eq!(bus.read_byte(base + 25 * 128 + 14), ink, "divider");
+        assert_eq!(bus.read_byte(base + 16 * 128 + 10), 255, "frame");
+        assert_eq!(bus.read_byte(base + 16 * 128 + 12), 0, "background");
     }
 }

@@ -1130,6 +1130,54 @@ fn exact_null_event_cycle_supports_alternating_sites_headlessly() {
 }
 
 #[test]
+fn exact_null_event_cycle_releases_stale_anchor_for_inner_wait_loop() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let site_a = 0x0002_0000u32;
+    let site_b = 0x0002_1000u32;
+    let site_c = 0x0002_2000u32;
+    runner.m68k.cpu.write_reg(Register::PC, site_b + 2);
+    runner.m68k.cpu.core.ppc = site_b;
+    runner.m68k.cpu.core.ir = 0xA975;
+    runner.m68k.cpu.write_reg(Register::A7, 0x0010_0000);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+
+    // One-shot pre-loop poll at site_a anchors tick 100.
+    assert!(!runner.try_exact_null_event_cycle_fastfwd(site_a, None));
+    assert_eq!(runner.idle_cycle_last_seen, Some((site_a, 100)));
+
+    // Up to 8 other-site arrivals keep site_a preserved so small alternating
+    // outer loops still close on site_a.
+    for i in 0..8 {
+        let site = if i % 2 == 0 { site_b } else { site_c };
+        assert!(!runner.try_exact_null_event_cycle_fastfwd(site, None));
+        assert_eq!(runner.idle_cycle_last_seen, Some((site_a, 100)));
+        assert!(runner.idle_cycle_probe.is_none());
+    }
+
+    // Once execution stays in an inner wait loop (site_b <-> site_c) past the
+    // cap without site_a returning, site_b takes over as the same-tick anchor.
+    assert!(!runner.try_exact_null_event_cycle_fastfwd(site_b, None));
+    assert_eq!(runner.idle_cycle_last_seen, Some((site_b, 100)));
+    assert_eq!(runner.idle_cycle_other_site_arrivals, 0);
+
+    // The inner loop preserves site_b across site_c, starts a probe on the
+    // next visit to site_b, keeps the active probe open even across many
+    // site_c arrivals, and fast-forwards to tick 101 on the closing visit.
+    assert!(!runner.try_exact_null_event_cycle_fastfwd(site_c, None));
+    assert_eq!(runner.idle_cycle_last_seen, Some((site_b, 100)));
+    assert!(!runner.try_exact_null_event_cycle_fastfwd(site_b, None));
+    assert!(runner.idle_cycle_probe.is_some());
+    for _ in 0..10 {
+        assert!(!runner.try_exact_null_event_cycle_fastfwd(site_c, None));
+        assert!(runner.idle_cycle_probe.is_some());
+    }
+    assert!(!runner.try_exact_null_event_cycle_fastfwd(site_b, None));
+    assert_eq!(runner.guest_tick(), 101);
+    assert!(runner.idle_cycle_probe.is_none());
+}
+
+#[test]
 fn exact_idle_cycle_rejects_an_architectural_cpu_change() {
     let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
     let trap_pc = 0x0002_0000u32;
@@ -3901,8 +3949,178 @@ fn exact_idle_cycle_admits_real_dialog_and_bit_queries() {
 }
 
 #[test]
+fn exact_idle_cycle_admits_null_event_dialog_select() {
+    for event in [0u32, 0x0020_0000u32] {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let code = 0x0002_0000u32;
+        let dialog_out = 0x0020_0100u32;
+        let item_out = 0x0020_0104u32;
+        let stack = 0x0010_0000u32;
+        if event != 0 {
+            runner.bus.write_word(event, 0); // nullEvent
+        }
+        // TickCount; discard result; IsDialogEvent(event); discard result;
+        // DialogSelect(event, &dialog_out, &item_out); discard result;
+        // branch back to TickCount.
+        let mut words = vec![
+            0x594F, 0xA975, 0x588F,
+            0x554F, 0x4879, (event >> 16) as u16, event as u16, 0xA97F, 0x4A1F,
+            0x554F,
+            0x4879, (event >> 16) as u16, event as u16,
+            0x4879, (dialog_out >> 16) as u16, dialog_out as u16,
+            0x4879, (item_out >> 16) as u16, item_out as u16,
+            0xA980, 0x4A1F,
+            0x6000,
+        ];
+        let disp = -((words.len() as i32) * 2) as i16 as u16;
+        words.push(disp);
+        for (i, word) in words.into_iter().enumerate() {
+            runner.bus.write_word(code + (i as u32 * 2), word);
+        }
+        runner.m68k.cpu.write_reg(Register::PC, code);
+        runner.m68k.cpu.write_reg(Register::A7, stack);
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.dispatcher.set_sent_open_app_event_for_test(true);
+        let (_, running) = runner.run_steps_internal(
+            2_000, Some(100), 0, true, false, FrameFinalization::Deferred,
+        );
+        assert!(running);
+        assert!(
+            runner.idle_cycle_sleep.is_some(),
+            "null-event DialogSelect cycle (event=${event:08X}) must be proven",
+        );
+    }
+}
+
+#[test]
+fn dialog_select_non_null_event_or_input_trace_cancels_idle_probe() {
+    for (event_what, trace_enabled) in [(1u16, false), (6u16, false), (0u16, true)] {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let code = 0x0002_0000u32;
+        let event = 0x0020_0000u32;
+        let dialog_out = 0x0020_0100u32;
+        let item_out = 0x0020_0104u32;
+        let stack = 0x0010_0000u32;
+        runner.bus.write_word(event, event_what);
+        // Same TickCount + DialogSelect + BRA loop as the positive test:
+        // only the non-null event or enabled input trace keeps it unparked.
+        let mut words = vec![
+            0x594F, 0xA975, 0x588F,
+            0x554F,
+            0x4879, (event >> 16) as u16, event as u16,
+            0x4879, (dialog_out >> 16) as u16, dialog_out as u16,
+            0x4879, (item_out >> 16) as u16, item_out as u16,
+            0xA980, 0x4A1F,
+            0x6000,
+        ];
+        let disp = -((words.len() as i32) * 2) as i16 as u16;
+        words.push(disp);
+        for (i, word) in words.into_iter().enumerate() {
+            runner.bus.write_word(code + (i as u32 * 2), word);
+        }
+        runner.m68k.cpu.write_reg(Register::PC, code);
+        runner.m68k.cpu.write_reg(Register::A7, stack);
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.dispatcher.set_sent_open_app_event_for_test(true);
+        runner.dispatcher.input_trace_enabled = trace_enabled;
+        let (_, running) = runner.run_steps_internal(
+            2_000, Some(100), 0, true, false, FrameFinalization::Deferred,
+        );
+        assert!(running);
+        assert!(
+            runner.idle_cycle_sleep.is_none() && runner.idle_cycle_probe.is_none(),
+            "DialogSelect (what={event_what}, trace={trace_enabled}) must never park",
+        );
+    }
+}
+
+#[test]
+fn dialog_select_autopop_uses_post_return_address_event_slot() {
+    let stub = 0x0002_0000u32;
+    let code = 0x0002_0200u32;
+    let event = 0x0020_0000u32;
+    let dialog_out_buf = 0x0020_0100u32;
+    let item_out = 0x0020_0104u32;
+    let sp = 0x0010_0000u32;
+
+    // Non-null event via auto-pop DialogSelect ($AD80) with dialog_out == 0
+    // (or *dialog_out == 0) must still inspect sp+12 and stay unparked even
+    // though DialogSelect returns FALSE for updateEvt (6).
+    for dialog_out in [0u32, dialog_out_buf] {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        runner.bus.write_word(stub, 0xAD80);
+        runner.bus.write_word(event, 6); // updateEvt (returns FALSE)
+        runner.bus.write_long(dialog_out_buf, 0);
+        let mut words = vec![
+            0x594F, 0xA975, 0x588F,
+            0x554F,
+            0x4879, (event >> 16) as u16, event as u16,
+            0x4879, (dialog_out >> 16) as u16, dialog_out as u16,
+            0x4879, (item_out >> 16) as u16, item_out as u16,
+            0x4EB9, (stub >> 16) as u16, stub as u16,
+            0x4A1F,
+            0x6000,
+        ];
+        let disp = -((words.len() as i32) * 2) as i16 as u16;
+        words.push(disp);
+        for (i, word) in words.into_iter().enumerate() {
+            runner.bus.write_word(code + (i as u32 * 2), word);
+        }
+        runner.m68k.cpu.write_reg(Register::PC, code);
+        runner.m68k.cpu.write_reg(Register::A7, sp);
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.dispatcher.set_sent_open_app_event_for_test(true);
+        let (_, running) = runner.run_steps_internal(
+            2_000, Some(100), 0, true, false, FrameFinalization::Deferred,
+        );
+        assert!(running);
+        assert!(
+            runner.idle_cycle_sleep.is_none() && runner.idle_cycle_probe.is_none(),
+            "auto-pop $AD80 with non-null event (dialog_out=${dialog_out:08X}) must not park",
+        );
+    }
+
+    // Null event via auto-pop $AD80 with nonzero *dialog_out must park.
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    runner.bus.write_word(stub, 0xAD80);
+    runner.bus.write_word(event, 0); // nullEvent
+    runner.bus.write_long(dialog_out_buf, 0x1234_5678);
+    let mut words = vec![
+        0x594F, 0xA975, 0x588F,
+        0x554F,
+        0x4879, (event >> 16) as u16, event as u16,
+        0x4879, (dialog_out_buf >> 16) as u16, dialog_out_buf as u16,
+        0x4879, (item_out >> 16) as u16, item_out as u16,
+        0x4EB9, (stub >> 16) as u16, stub as u16,
+        0x4A1F,
+        0x6000,
+    ];
+    let disp = -((words.len() as i32) * 2) as i16 as u16;
+    words.push(disp);
+    for (i, word) in words.into_iter().enumerate() {
+        runner.bus.write_word(code + (i as u32 * 2), word);
+    }
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.dispatcher.set_sent_open_app_event_for_test(true);
+    let (_, running) = runner.run_steps_internal(
+        2_000, Some(100), 0, true, false, FrameFinalization::Deferred,
+    );
+    assert!(running);
+    assert!(
+        runner.idle_cycle_sleep.is_some(),
+        "null-event auto-pop $AD80 cycle must be proven",
+    );
+}
+
+#[test]
 fn patched_sound_dialog_and_bit_queries_cancel_an_idle_probe() {
-    for opcode in [0xA800u16, 0xA858, 0xA97F] {
+    for opcode in [0xA800u16, 0xA858, 0xA97F, 0xA980] {
         let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
         let code = 0x0002_0000u32;
         let handler = 0x0020_0000u32;
@@ -3981,8 +4199,12 @@ fn dialog_event_dispatch_syncs_quickdraw_mirror_before_handler() {
 
 #[test]
 fn pending_manager_calls_keep_dialog_queries_out_of_idle_proofs() {
-    let runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
     assert!(!runner.idle_query_has_unsafe_dispatch(0xA97F));
+    assert!(!runner.idle_query_has_unsafe_dispatch(0xA980));
+    runner.dispatcher.input_trace_enabled = true;
+    assert!(runner.idle_query_has_unsafe_dispatch(0xA980));
+    runner.dispatcher.input_trace_enabled = false;
     let before = IdleCycleHostSnapshot::capture(&runner.dispatcher);
     assert!(runner.dispatcher.guest_calls.begin_m68k(
         crate::guest_call::GuestCallTarget {
@@ -3994,6 +4216,7 @@ fn pending_manager_calls_keep_dialog_queries_out_of_idle_proofs() {
         0x3000,
     ));
     assert!(runner.idle_query_has_unsafe_dispatch(0xA97F));
+    assert!(runner.idle_query_has_unsafe_dispatch(0xA980));
     assert!(!runner.idle_query_has_unsafe_dispatch(0xA858));
     assert_ne!(before, IdleCycleHostSnapshot::capture(&runner.dispatcher));
 }
@@ -5479,6 +5702,113 @@ fn main_device_poll_loop() -> FixtureRunner {
 }
 
 #[test]
+fn exact_idle_cycle_admits_same_tick_noop_moviestask_and_rejects_work() {
+    use crate::trap::dispatch::MovieState;
+    use crate::trap::movie_media::{MediaSample, VideoTrack};
+
+    // Poll loop calling _TickCount and MoviesTask(0, 0) while TickCount < D7:
+    //   loop: SUBQ.W #4,A7; _TickCount; MOVE.L (A7)+,D1
+    //         CLR.L -(A7); CLR.L -(A7); MOVE.W #5,D0; _MovieToolbox ($AAAA)
+    //         CMP.L D7,D1; BCS.S loop
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let base = 0x0001_0000u32;
+    let sp = 0x0010_0000u32;
+    for (offset, word) in [
+        0x594F, 0xA975, 0x221F, 0x42A7, 0x42A7, 0x303C, 0x0005, 0xAAAA, 0xB287, 0x65EC, 0x4E71,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        runner.bus.write_word(base + offset as u32 * 2, word);
+    }
+    let movie = 0x0020_0000u32;
+    let mut state = MovieState::new(0, 128, 0, (0, 0, 16, 16), 600, 600);
+    state.active = true;
+    state.rate = 0x0001_0000;
+    state.current_time = 10;
+    state.last_service_tick = Some(99);
+    runner.dispatcher.movie_states.insert(movie, state);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.set_instructions_per_tick(100_000);
+    runner.m68k.cpu.write_reg(Register::D7, 102);
+    runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.m68k.cpu.write_reg(Register::PC, base);
+
+    // Before tick 100 is serviced, MoviesTask has work to do and must not be
+    // treated as a no-op.
+    assert!(!runner.dispatcher.movies_task_is_noop(&runner.bus, 0));
+
+    // Running up to tick_cap=101 services tick 100 on the first pass (advancing
+    // current_time 10 -> 20), then proves the same-tick no-op cycle and jumps
+    // straight to tick 101 in a handful of instructions rather than burning the
+    // 100,000-instruction tick budget.
+    let (steps, running) = runner.run_steps_internal(
+        100_000,
+        Some(101),
+        0,
+        true,
+        false,
+        FrameFinalization::Deferred,
+    );
+    assert!(running);
+    assert_eq!(runner.guest_tick(), 101);
+    assert!(
+        steps < 100,
+        "expected same-tick MoviesTask loop to prove and fast-forward; ran {steps} steps"
+    );
+    assert_eq!(
+        runner.dispatcher.movie_states[&movie].current_time, 20,
+        "first pass on tick 100 must advance the movie clock"
+    );
+
+    // Verify all rejection cases on movies_task_is_noop / unsafe_dispatch:
+    runner.bus.write_long(0x016A, 101);
+    runner.dispatcher.movie_states.get_mut(&movie).unwrap().last_service_tick = Some(101);
+    assert!(runner.dispatcher.movies_task_is_noop(&runner.bus, 0));
+    assert!(runner.dispatcher.movies_task_is_noop(&runner.bus, movie));
+
+    // 1. Mismatched movie_error (invalid handle while movie_error == 0).
+    assert!(!runner.dispatcher.movies_task_is_noop(&runner.bus, 0x0020_9999));
+
+    // 2. Unrendered video sample due at current_time must not be treated as no-op.
+    let s = runner.dispatcher.movie_states.get_mut(&movie).unwrap();
+    s.media = Some(VideoTrack {
+        width: 16,
+        height: 16,
+        depth: 16,
+        time_scale: 600,
+        codec: *b"cvid",
+        clut: None,
+        samples: vec![MediaSample {
+            offset: 0,
+            size: 4,
+            start_time: 0,
+            duration: 600,
+            sync: true,
+        }],
+    });
+    s.rendered_sample = None;
+    assert!(!runner.dispatcher.movies_task_is_noop(&runner.bus, 0));
+    runner.dispatcher.movie_states.get_mut(&movie).unwrap().rendered_sample = Some(0);
+    assert!(runner.dispatcher.movies_task_is_noop(&runner.bus, 0));
+
+    // 3. Non-MoviesTask selector ($0001 EnterMovies) and patched $AAAA trap
+    // must be rejected as unsafe dispatch.
+    runner.bus.write_long(sp.wrapping_add(4), 0);
+    runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.m68k.cpu.write_reg(Register::D0, 0x0001);
+    assert!(runner.idle_query_has_unsafe_dispatch(0xAAAA));
+    runner.m68k.cpu.write_reg(Register::D0, 0x0005);
+    assert!(!runner.idle_query_has_unsafe_dispatch(0xAAAA));
+    runner
+        .dispatcher
+        .install_trap_address(&mut runner.bus, 0xAAAA, 0x0030_0000)
+        .unwrap();
+    assert!(runner.idle_query_has_unsafe_dispatch(0xAAAA));
+}
+
+#[test]
 fn main_device_poll_parks_and_wakes_for_input_and_device_changes() {
     for change in 0..4 {
         let mut runner = main_device_poll_loop();
@@ -5524,6 +5854,89 @@ fn main_device_poll_rejects_patched_dispatch_and_unsafe_result_slots() {
 /// A short click is released before TrackControl starts; the custom CDEF must
 /// still be asked about the local point under the resting mouse, so New Game
 /// opens on screens where the game window is not at the global origin.
+#[test]
+fn exact_idle_cycle_parks_across_pure_quickdraw_point_ops() {
+    // A poll loop calling SetPt/AddPt/SubPt/EqualPt ($A87E..=$A881) around
+    // TickCount leaves CPU and RAM identical across passes and must park.
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    runner.virtual_idle_enabled = false;
+    let code = 0x0002_0000u32;
+    let pt_addr = 0x0003_0000u32;
+    let mut words: Vec<u16> = vec![
+        0x42A7, // CLR.L -(A7)
+        0xA975, // _TickCount
+        0x588F, // ADDQ.L #4, A7
+        // SetPt(&pt, 10, 20): push pt_ptr (4), h (2), v (2)
+        0x4879,
+        (pt_addr >> 16) as u16,
+        pt_addr as u16,
+        0x3F3C,
+        10,
+        0x3F3C,
+        20,
+        0xA880, // _SetPt
+        // AddPt((5, 7), &pt): push srcPt (v, h) = (5, 7), dst_ptr
+        0x2F3C,
+        5,
+        7,
+        0x4879,
+        (pt_addr >> 16) as u16,
+        pt_addr as u16,
+        0xA87E, // _AddPt
+        // SubPt((5, 7), &pt): restore pt back to (20, 10)
+        0x2F3C,
+        5,
+        7,
+        0x4879,
+        (pt_addr >> 16) as u16,
+        pt_addr as u16,
+        0xA87F, // _SubPt
+        // EqualPt(pt, (20, 10)): push result slot (2), pt1 (4), pt2 (4)
+        0x4267, // CLR.W -(A7)
+        0x2F39,
+        (pt_addr >> 16) as u16,
+        pt_addr as u16,
+        0x2F3C,
+        20,
+        10,
+        0xA881, // _EqualPt
+        0x548F, // ADDQ.L #2, A7 (discard Boolean)
+        0x6000, // BRA.W loop_top
+    ];
+    words.push((-(words.len() as i32 * 2) as i16) as u16);
+    for (i, word) in words.into_iter().enumerate() {
+        runner.bus.write_word(code + i as u32 * 2, word);
+    }
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, 0x0010_0000);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.set_instructions_per_tick(100_000);
+    runner.dispatcher.set_sent_open_app_event_for_test(true);
+
+    for _ in 0..200 {
+        let (_, running) = runner.run_gui_cpu_slice_until_host_work(2_000, 100);
+        assert!(running);
+        if runner.idle_cycle_sleep.is_some() {
+            break;
+        }
+    }
+    assert!(
+        runner.idle_cycle_sleep.is_some(),
+        "poll loop with SetPt/AddPt/SubPt/EqualPt must prove and park"
+    );
+    assert_eq!(runner.bus.read_word(pt_addr), 20);
+    assert_eq!(runner.bus.read_word(pt_addr + 2), 10);
+}
+
+#[test]
+fn virtual_idle_excludes_point_ops_during_ui_tracking() {
+    for opcode in 0xA87E..=0xA881 {
+        assert!(virtual_idle_trap_is_journal_complete(opcode, false, false, false, 0, false));
+        assert!(!virtual_idle_trap_is_journal_complete(opcode, false, false, false, 0, true));
+    }
+}
+
 #[test]
 fn track_control_custom_cdef_released_global_start_point_hits_local_part() {
     let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
@@ -5606,4 +6019,594 @@ fn track_control_custom_cdef_released_global_start_point_hits_local_part() {
     assert_eq!(runner.bus.read_word(sp + 12), 42, "released click must select the part");
     assert_eq!(runner.bus.read_byte(pointer + 17), 0);
     assert_eq!(runner.m68k.cpu.read_reg(Register::A7), sp + 12);
+}
+
+#[test]
+fn counted_idle_loop_skips_unaligned_long_counter_adjacent_to_read_only_field() {
+    // A 2-byte-aligned 32-bit counter at $00030002..$00030006 (`ADDQ.L #1`)
+    // shares its low aligned word $00030004 with an adjacent read-only 16-bit
+    // field at $00030006..$00030008. Reads of the adjacent field must not
+    // reject skipping.
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    runner.virtual_idle_enabled = false;
+    let code = 0x0002_0000u32;
+    let counter_addr = 0x0003_0002u32;
+    let adjacent_addr = 0x0003_0006u32;
+    runner.bus.write_long(counter_addr, 0x0000_0100);
+    runner.bus.write_word(adjacent_addr, 0x0028);
+    let mut words: Vec<u16> = vec![
+        0x42A7, // CLR.L -(A7)
+        0xA975, // _TickCount
+        0x588F, // ADDQ.L #4, A7
+        // Read adjacent 16-bit field at counter_addr + 4 into D0 (does not touch counter)
+        0x3039,
+        (adjacent_addr >> 16) as u16,
+        adjacent_addr as u16,
+        // ADDQ.L #1, (counter_addr).L
+        0x52B9,
+        (counter_addr >> 16) as u16,
+        counter_addr as u16,
+        0x6000, // BRA.W loop_top
+    ];
+    words.push((-(words.len() as i32 * 2) as i16) as u16);
+    for (i, word) in words.into_iter().enumerate() {
+        runner.bus.write_word(code + i as u32 * 2, word);
+    }
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, 0x0010_0000);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.set_instructions_per_tick(50_000);
+    runner.dispatcher.set_sent_open_app_event_for_test(true);
+
+    let mut total_steps = 0usize;
+    for _ in 0..200 {
+        let (steps, running) = runner.run_gui_cpu_slice_until_host_work(2_000, 100);
+        assert!(running);
+        total_steps += steps;
+        if runner.tick_budget < 2_000 {
+            break;
+        }
+    }
+    let final_count = runner.bus.read_long(counter_addr);
+    assert!(
+        final_count > 0x0000_0500,
+        "counted skip must advance counter well past executed passes (final={final_count:#x}, steps={total_steps})"
+    );
+    assert!(
+        total_steps < 500,
+        "counted skip must advance counter without executing thousands of steps (steps={total_steps})"
+    );
+    assert_eq!(runner.bus.read_word(adjacent_addr), 0x0028);
+}
+
+#[test]
+fn counted_idle_loop_rejects_read_of_unaligned_long_counters_unchanged_high_word() {
+    // Reading the unchanged high word of a 2-byte-aligned 32-bit counter at
+    // $00030002 must be caught by the wider access watch and reject skipping.
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    runner.virtual_idle_enabled = false;
+    let code = 0x0002_0000u32;
+    let counter_addr = 0x0003_0002u32;
+    runner.bus.write_long(counter_addr, 0x0000_0100);
+    let mut words: Vec<u16> = vec![
+        0x42A7, // CLR.L -(A7)
+        0xA975, // _TickCount
+        0x588F, // ADDQ.L #4, A7
+        // Read the counter's unchanged high word at counter_addr (2 bytes below changed word)
+        0x3039,
+        (counter_addr >> 16) as u16,
+        counter_addr as u16,
+        // ADDQ.L #1, (counter_addr).L
+        0x52B9,
+        (counter_addr >> 16) as u16,
+        counter_addr as u16,
+        0x6000, // BRA.W loop_top
+    ];
+    words.push((-(words.len() as i32 * 2) as i16) as u16);
+    for (i, word) in words.into_iter().enumerate() {
+        runner.bus.write_word(code + i as u32 * 2, word);
+    }
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, 0x0010_0000);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.set_instructions_per_tick(50_000);
+    runner.dispatcher.set_sent_open_app_event_for_test(true);
+
+    let mut total_steps = 0usize;
+    for _ in 0..40 {
+        let (steps, running) = runner.run_gui_cpu_slice_until_host_work(200, 100);
+        assert!(running);
+        total_steps += steps;
+    }
+    let passes = runner.bus.read_long(counter_addr) - 0x0000_0100;
+    // Each unskipped pass executes 6 instructions; if skipping had fired,
+    // passes would jump to thousands.
+    assert!(
+        passes <= (total_steps as u32 / 5) + 2,
+        "high-word read must reject counted skip (passes={passes}, steps={total_steps})"
+    );
+}
+
+#[test]
+fn probe_promotion_preserves_pre_promotion_write_for_replay_and_invalidation() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let code = 0x0002_0000u32;
+    let scratch = 0x0020_0000u32;
+    let stack = 0x0010_0000u32;
+    let initial = 0x1122_3344u32;
+    runner.bus.write_long(scratch, initial);
+    // TickCount; flip scratch BEFORE promotion; BitXor ($A859, virtual-only ->
+    // promotes IdleCycleProbe -> PassRecorder in place); read & unflip scratch
+    // AFTER promotion; branch back to TickCount.
+    let mut words = vec![
+        0x594F, 0xA975, 0x588F, // SUBQ.W #4,A7; _TickCount; ADDQ.L #4,A7
+        0x2039, (scratch >> 16) as u16, scratch as u16, // MOVE.L (scratch).L, D0
+        0x4680, // NOT.L D0
+        0x23C0, (scratch >> 16) as u16, scratch as u16, // MOVE.L D0, (scratch).L
+        0x594F, 0x42A7, 0x42A7, 0xA859, 0x588F, // BitXor(0, 0) + discard
+        0x2039, (scratch >> 16) as u16, scratch as u16, // MOVE.L (scratch).L, D0
+        0x4680, // NOT.L D0
+        0x23C0, (scratch >> 16) as u16, scratch as u16, // MOVE.L D0, (scratch).L
+        0x6000,
+    ];
+    let disp = -((words.len() as i32) * 2) as i16 as u16;
+    words.push(disp);
+    for (i, word) in words.into_iter().enumerate() {
+        runner.bus.write_word(code + (i as u32 * 2), word);
+    }
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, stack);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.dispatcher.set_sent_open_app_event_for_test(true);
+
+    // 15 instructions per loop iteration. Warm-up pass 1 (15) + promoted
+    // pass 2 (15) + TickCount #3 (2) = 32 instructions to prove & enter virtual
+    // idle. Running 39 steps stops at offset 7 — right AFTER the pre-promotion
+    // NOT.L flipped `scratch` to `!initial` and BEFORE the post-promotion NOT.L
+    // restores it. A non-promoted path would need >60 steps before recording.
+    let (ran, running) = runner.run_steps_internal(
+        39, Some(100), 0, true, false, FrameFinalization::Deferred,
+    );
+    assert!(running);
+    assert_eq!(ran, 39);
+    assert_eq!(
+        runner.virtual_idle_entries, 1,
+        "loop must prove on pass 1 via in-place promotion (ran={ran})",
+    );
+    assert!(runner.virtual_idle_kept.is_some());
+    assert_eq!(
+        runner.bus.read_long(scratch),
+        !initial,
+        "slice 1 must materialize mid-pass after the pre-promotion write",
+    );
+    // The pre-promotion write to `scratch` must have survived journal handoff
+    // into `start_values` so replay guards depend on it.
+    let kept = runner.virtual_idle_kept.as_ref().unwrap();
+    assert!(
+        kept.pass.start_values.iter().any(|&(addr, val)| addr == scratch && val == initial),
+        "pre-promotion write at ${scratch:08X} must be recorded in start_values: {:?}",
+        kept.pass.start_values,
+    );
+
+    // Slice 2 (12 steps, less than one full 15-step pass so it cannot re-record
+    // from scratch): finishes the post-promotion restore (`!initial -> initial`)
+    // and returns to TickCount. `resume_kept_idle_recording` sees `scratch`
+    // changed from `!initial` to `initial`, so resuming strictly depends on
+    // `(scratch, initial)` being present in `start_values` from BEFORE promotion!
+    let (replayed, running) = runner.run_steps_internal(
+        12, Some(100), 0, true, false, FrameFinalization::Deferred,
+    );
+    assert!(running);
+    assert_eq!(replayed, 12);
+    assert_eq!(
+        runner.virtual_idle_entries, 2,
+        "kept cycle must resume and replay using pre-promotion start_values",
+    );
+    assert!(runner.virtual_idle_kept.is_some());
+
+    // Now test the converse: mutating `scratch` to an unexpected value between
+    // slices must cause `resume_kept_idle_recording` to reject when TickCount
+    // arrives (< 15 steps, so no fresh pass can complete).
+    runner.bus.write_long(scratch, 0xDEAD_BEEF);
+    let (_, running) = runner.run_steps_internal(
+        14, Some(100), 0, true, false, FrameFinalization::Deferred,
+    );
+    assert!(running);
+    assert_eq!(
+        runner.virtual_idle_entries, 2,
+        "external mutation of pre-promotion scratch word must reject kept resume",
+    );
+    assert!(
+        runner.virtual_idle_cycle.is_none() && runner.virtual_idle_kept.is_none(),
+        "external mutation of pre-promotion scratch word must invalidate replay",
+    );
+}
+
+#[test]
+fn probe_promotion_rejects_unrestored_pre_promotion_write() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let code = 0x0002_0000u32;
+    let scratch = 0x0020_0000u32;
+    let stack = 0x0010_0000u32;
+    runner.bus.write_long(scratch, 0x10);
+    // TickCount; ADDQ.L #1,(scratch).L (unrestored write BEFORE promotion);
+    // BitXor ($A859, promotes probe -> recorder); BRA loop.
+    let mut words = vec![
+        0x594F, 0xA975, 0x588F,
+        0x52B9, (scratch >> 16) as u16, scratch as u16, // ADDQ.L #1, (scratch).L
+        0x594F, 0x42A7, 0x42A7, 0xA859, 0x588F,
+        0x6000,
+    ];
+    let disp = -((words.len() as i32) * 2) as i16 as u16;
+    words.push(disp);
+    for (i, word) in words.into_iter().enumerate() {
+        runner.bus.write_word(code + (i as u32 * 2), word);
+    }
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, stack);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.dispatcher.set_sent_open_app_event_for_test(true);
+
+    let (_, running) = runner.run_steps_internal(
+        200, Some(100), 0, true, false, FrameFinalization::Deferred,
+    );
+    assert!(running);
+    assert_eq!(runner.virtual_idle_entries, 0, "unrestored pre-promotion write must reject replay");
+    assert!(runner.virtual_idle_cycle.is_none());
+    assert!(runner.virtual_idle_kept.is_none());
+    assert!(runner.bus.read_long(scratch) > 0x10);
+}
+
+#[test]
+fn probe_promotion_write_before_promotion_followed_by_cancellation_cleans_up_journal() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let code = 0x0002_0000u32;
+    let scratch = 0x0020_0000u32;
+    let stack = 0x0010_0000u32;
+    runner.bus.write_long(scratch, 0);
+    // TickCount; ADDQ.L #1,(scratch).L (write BEFORE promotion);
+    // BitXor ($A859 -> promotes IdleCycleProbe -> PassRecorder in place);
+    // PenNormal ($A89E -> unadmitted trap cancels PassRecorder); BRA loop.
+    let mut words = vec![
+        0x594F, 0xA975, 0x588F,
+        0x52B9, (scratch >> 16) as u16, scratch as u16,
+        0x594F, 0x42A7, 0x42A7, 0xA859, 0x588F,
+        0xA89E, // PenNormal (unadmitted -> cancels promoted PassRecorder)
+        0x6000,
+    ];
+    let disp = -((words.len() as i32) * 2) as i16 as u16;
+    words.push(disp);
+    for (i, word) in words.into_iter().enumerate() {
+        runner.bus.write_word(code + (i as u32 * 2), word);
+    }
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, stack);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.dispatcher.set_sent_open_app_event_for_test(true);
+
+    // 11 instructions per iteration:
+    // - Iter 1 (steps 1..=11): warm-up (`scratch = 1`, `last_seen = code+2`).
+    // - Iter 2 (steps 12..=22): TickCount starts `IdleCycleProbe` (`gen = 1`),
+    //   ADDQ writes `scratch = 2` BEFORE promotion, EqualPt promotes in place
+    //   (`gen` stays 1 and `code+2` is marked busy), PenNormal cancels the
+    //   promoted `PassRecorder` and closes the bus write journal.
+    // - Iter 3 (steps 23..=32): TickCount sees `code+2` busy, so virtual_idle
+    //   starts a fresh `PassRecorder` (`gen = 2`, `tick_failures = 1`), ADDQ
+    //   writes `scratch = 3`, and PenNormal cancels it.
+    // Running exactly 32 steps fails if promotion is reverted (`gen` / busy /
+    // `tick_failures` mismatch) or if PenNormal fails to cancel before TickCount #3.
+    let (ran, running) = runner.run_steps_internal(
+        32, Some(100), 0, true, false, FrameFinalization::Deferred,
+    );
+    assert!(running);
+    assert_eq!(ran, 32);
+    assert!(runner.idle_cycle_probe.is_none());
+    assert!(runner.pass_recorder.is_none());
+    assert!(runner.virtual_idle_cycle.is_none());
+    assert!(runner.virtual_idle_kept.is_none());
+    assert!(
+        runner.idle_cycle_site_is_busy(code + 2, 100),
+        "in-place promotion on iter 2 must mark the anchor busy for parking",
+    );
+    assert!(
+        runner
+            .virtual_idle_attempts
+            .iter()
+            .any(|e| e.site == code + 2 && e.tick_failures == 1),
+        "iter 3 must record exactly 1 direct virtual_idle attempt after iter 2 promoted and canceled",
+    );
+    assert_eq!(
+        runner.bus.write_probe_generation(),
+        2,
+        "iter 2 must hand off the probe journal in place (gen 1) and iter 3 arm once (gen 2)",
+    );
+    assert!(
+        runner.bus.finish_write_probe_changes().is_none(),
+        "bus write journal must be cleanly closed after promoted recorder cancels",
+    );
+    assert_eq!(
+        runner.bus.read_long(scratch),
+        3,
+        "pre-promotion guest writes must persist across promotion and cancellation",
+    );
+}
+
+#[test]
+fn parking_only_trap_blocks_in_place_probe_promotion() {
+    // Both GetToolTrapAddress ($A746, excluded pre-dispatch + trap_queries) and
+    // HiliteMenu(0) ($A938, parking-only noop excluded in record_pass_trap_active)
+    // must block in-place promotion when followed by BitXor ($A859).
+    let cases: [(&str, Vec<u16>); 2] = [
+        ("GetToolTrapAddress", vec![0x303C, 0x0175, 0xA746]),
+        ("HiliteMenu(0)", vec![0x4267, 0xA938]),
+    ];
+    for (label, parking_only_ops) in cases {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let code = 0x0002_0000u32;
+        let stack = 0x0010_0000u32;
+        let mut words = vec![0x594F, 0xA975, 0x588F];
+        words.extend(parking_only_ops);
+        words.extend([0x594F, 0x42A7, 0x42A7, 0xA859, 0x588F, 0x6000]);
+        let disp = -((words.len() as i32) * 2) as i16 as u16;
+        words.push(disp);
+        for (i, word) in words.into_iter().enumerate() {
+            runner.bus.write_word(code + (i as u32 * 2), word);
+        }
+        runner.m68k.cpu.write_reg(Register::PC, code);
+        runner.m68k.cpu.write_reg(Register::A7, stack);
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.dispatcher.set_sent_open_app_event_for_test(true);
+
+        let (_, running) = runner.run_steps_internal(
+            200, Some(100), 0, true, false, FrameFinalization::Deferred,
+        );
+        assert!(running);
+        assert_eq!(
+            runner.virtual_idle_entries, 0,
+            "parking-only {label} must block promotion",
+        );
+        assert!(runner.virtual_idle_cycle.is_none());
+        assert!(runner.virtual_idle_kept.is_none());
+    }
+}
+
+#[test]
+fn probe_handoff_tracks_nested_native_calls_sharing_return_pc() {
+    let setup = || {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let handler = 0x0020_0100u32;
+        let call_site = 0x0020_0000u32;
+        let return_pc = call_site + 2;
+        let sp = 0x007F_FF00u32;
+        runner.bus.write_word(call_site, 0xA975);
+        runner.bus.write_word(handler, 0x4E71);
+        runner
+            .dispatcher
+            .install_trap_address(&mut runner.bus, 0xA975, handler)
+            .unwrap();
+        // Enter the same native trap twice from the same call_site so two nested
+        // calls share one distinct return_pc (`call_count == 2`, `returns.len() == 1`).
+        for i in 0..2u32 {
+            runner.m68k.cpu.write_reg(Register::PC, return_pc);
+            runner.m68k.cpu.write_reg(Register::A7, sp - i * 16);
+            runner
+                .dispatcher
+                .dispatch(0xA975, &mut runner.m68k.cpu, &mut runner.bus)
+                .unwrap();
+        }
+        assert_eq!(runner.dispatcher.pending_native_trap_call_count(), 2);
+        let mut watch = Vec::new();
+        runner
+            .dispatcher
+            .append_pending_native_trap_return_pcs(&mut watch);
+        assert_eq!(watch, vec![return_pc]);
+
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.dispatcher.set_sent_open_app_event_for_test(true);
+        let cpu = CpuArchitecturalSnapshot::capture(&runner.m68k.cpu.core);
+        runner.begin_idle_cycle_probe(0x0002_0002, 100, cpu);
+        (runner, return_pc)
+    };
+
+    // 1. Balanced nested pair sharing one return PC: probe remains eligible
+    // across traps and promotes in place carrying `native_call_count == 2` and
+    // distinct `native_returns == [return_pc]`.
+    {
+        let (mut runner, return_pc) = setup();
+        {
+            let vp = runner
+                .idle_cycle_probe
+                .as_ref()
+                .unwrap()
+                .virtual_pass
+                .as_ref()
+                .unwrap();
+            assert_eq!(vp.native_call_count, 2);
+            assert_eq!(vp.native_returns, vec![return_pc]);
+            assert!(vp.eligible);
+        }
+        runner.record_pass_trap(0xA975, false, 0, 0);
+        assert!(
+            runner
+                .idle_cycle_probe
+                .as_ref()
+                .unwrap()
+                .virtual_pass
+                .as_ref()
+                .unwrap()
+                .eligible,
+            "balanced nested calls sharing one return PC must remain eligible"
+        );
+        assert!(
+            runner.try_promote_probe_to_virtual_recorder(0xA859, false, 0),
+            "balanced nested calls sharing one return PC must promote"
+        );
+        let recorder = runner.pass_recorder.as_ref().expect("promoted recorder");
+        assert_eq!(recorder.native_call_count, 2);
+        assert_eq!(recorder.native_returns, vec![return_pc]);
+    }
+
+    // 2. Unbalanced nested pair: one call disappears while the second keeps the
+    // same return PC watched (`call_count` drops 2 -> 1, `returns` stays `[return_pc]`).
+    // Both `try_promote_probe_to_virtual_recorder` and `record_pass_trap` must fail.
+    {
+        let (mut runner, return_pc) = setup();
+        assert!(runner.dispatcher.take_latest_native_trap_call(0xA975).is_some());
+        assert_eq!(runner.dispatcher.pending_native_trap_call_count(), 1);
+        let mut watch = Vec::new();
+        runner
+            .dispatcher
+            .append_pending_native_trap_return_pcs(&mut watch);
+        assert_eq!(watch, vec![return_pc]);
+
+        assert!(
+            !runner.try_promote_probe_to_virtual_recorder(0xA859, false, 0),
+            "losing one of two nested calls sharing a return PC must block promotion"
+        );
+        runner.record_pass_trap(0xA975, false, 0, 0);
+        assert!(
+            !runner
+                .idle_cycle_probe
+                .as_ref()
+                .unwrap()
+                .virtual_pass
+                .as_ref()
+                .unwrap()
+                .eligible,
+            "losing one of two nested calls sharing a return PC must fail trap validation"
+        );
+    }
+}
+
+#[test]
+fn virtual_idle_skips_multi_anchor_empty_flush_loop_and_wakes_on_os_event() {
+    use crate::event_queue::QueuedEvent;
+
+    fn arm(enabled: bool) -> FixtureRunner {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        runner.virtual_idle_enabled = enabled;
+        let code = 0x0002_0000u32;
+        let pt_buf = 0x0030_0000u32;
+        let rect_buf = 0x0030_0010u32;
+        let mut words: Vec<u16> = vec![
+            // GetMouse(&pt_buf)
+            0x4879, (pt_buf >> 16) as u16, pt_buf as u16, 0xA972,
+            // SetRect(&rect_buf, 10, 20, 30, 40)
+            0x4879, (rect_buf >> 16) as u16, rect_buf as u16,
+            0x3F3C, 10, 0x3F3C, 20, 0x3F3C, 30, 0x3F3C, 40,
+            0xA8A7,
+            // PtInRect(pt, &rect_buf) -> Boolean on stack
+            0x4267,
+            0x2F39, (pt_buf >> 16) as u16, pt_buf as u16,
+            0x4879, (rect_buf >> 16) as u16, rect_buf as u16,
+            0xA8AD, 0x548F,
+            // Second GetMouse (sibling poll anchors in the same loop)
+            0x4879, (pt_buf >> 16) as u16, pt_buf as u16, 0xA972,
+            // FlushEvents(everyEvent, 0): D0 = 0x0000_FFFF
+            0x203C, 0x0000, 0xFFFF, 0xA032,
+            // TickCount() -> discard
+            0x42A7, 0xA975, 0x588F,
+            // BRA.W code
+            0x6000,
+        ];
+        let disp = -((words.len() as i16) * 2);
+        words.push(disp as u16);
+        for (i, word) in words.into_iter().enumerate() {
+            runner.bus.write_word(code + i as u32 * 2, word);
+        }
+        runner.m68k.cpu.write_reg(Register::PC, code);
+        runner.m68k.cpu.write_reg(Register::A7, 0x0010_0000);
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.set_instructions_per_tick(40_000);
+        // Leave a flushed updateEvt pending on a visible dirty window so
+        // `peek_toolbox_event` returns `Some(updateEvt)` while the OS event
+        // queue is empty — the exact condition that occurs when an app calls
+        // `FlushEvents(everyEvent, 0)` in a GetMouse wait loop.
+        let window = runner.bus.alloc(160);
+        runner.bus.write_byte(window + 110, 0xFF); // WindowRecord.visible
+        let region = runner.bus.alloc(10);
+        runner.bus.write_word(region, 10);
+        runner.bus.write_word(region + 2, 0);
+        runner.bus.write_word(region + 4, 0);
+        runner.bus.write_word(region + 6, 20);
+        runner.bus.write_word(region + 8, 20);
+        let update_handle = runner.bus.alloc(4);
+        runner.bus.write_long(update_handle, region);
+        runner.bus.write_long(window + 122, update_handle); // WindowRecord.updateRgn
+        runner.dispatcher.window_list.push(window);
+        runner
+            .dispatcher
+            .flushed_update_events
+            .push_back(QueuedEvent {
+                what: 6,
+                message: window,
+                when: 100,
+                where_v: 0,
+                where_h: 0,
+                modifiers: 0,
+            });
+        assert!(runner.dispatcher.event_queue.is_empty());
+        assert_eq!(
+            runner
+                .dispatcher
+                .peek_toolbox_event(&runner.bus, u16::MAX)
+                .map(|ev| ev.what),
+            Some(6)
+        );
+        runner
+    }
+
+    let mut plain = arm(false);
+    let mut cursor = arm(true);
+    let cap = plain.guest_tick() + 1;
+    for _ in 0..8 {
+        assert_eq!(
+            plain.run_gui_cpu_slice_until_host_work(4_001, cap),
+            cursor.run_gui_cpu_slice_until_host_work(4_001, cap),
+        );
+        assert_eq!(plain.guest_tick(), cursor.guest_tick());
+        assert_eq!(plain.tick_budget, cursor.tick_budget);
+        assert_eq!(plain.total_instructions, cursor.total_instructions);
+        assert_eq!(
+            CpuArchitecturalSnapshot::capture(&plain.m68k.cpu.core),
+            CpuArchitecturalSnapshot::capture(&cursor.m68k.cpu.core),
+        );
+    }
+    assert!(
+        cursor.virtual_idle_entries > 0,
+        "multi-anchor empty-FlushEvents loop must enter virtual_idle under ExceptBoundedQueries"
+    );
+
+    // Injecting a real OS mouseDown event must materialize the cursor and let
+    // FlushEvents actually drain the event identically to plain execution.
+    let click = QueuedEvent {
+        what: 1,
+        message: 0,
+        when: 100,
+        where_v: 15,
+        where_h: 25,
+        modifiers: 0,
+    };
+    plain.dispatcher.event_queue.push_back(click);
+    cursor.dispatcher.event_queue.push_back(click);
+    for _ in 0..4 {
+        assert_eq!(
+            plain.run_gui_cpu_slice_until_host_work(4_001, cap),
+            cursor.run_gui_cpu_slice_until_host_work(4_001, cap),
+        );
+        assert_eq!(plain.total_instructions, cursor.total_instructions);
+        assert_eq!(plain.dispatcher.event_queue.len(), cursor.dispatcher.event_queue.len());
+    }
+    assert!(
+        cursor.dispatcher.event_queue.is_empty(),
+        "real OS event must be flushed rather than skipped over by virtual_idle"
+    );
 }

@@ -510,20 +510,6 @@ fn encode_text_face_style(face: i16) -> u16 {
     ((face as u16) & 0x00FF) << 8
 }
 
-/// ScrollRect geometry for `scroll_color_rows`.
-struct ScrollRows {
-    base: u32,
-    row_bytes: u32,
-    /// The rect's (row, byte column) within the pixmap.
-    origin: (u32, u32),
-    /// The rect's top-left in port coordinates, for tiling the pattern.
-    canvas: (i16, i16),
-    /// Width (bytes) and height of the rect.
-    size: (i32, i32),
-    delta: (i16, i16),
-    background: [u8; 8],
-}
-
 /// Canonical RGB values of the eight classic QuickDraw colors, in `QDColors`
 /// order: black, yellow, magenta, red, cyan, green, blue, white. Color
 /// QuickDraw uses these rather than pure primaries; green uses 0x8000 to match
@@ -3785,16 +3771,6 @@ impl super::TrapDispatcher {
                 };
 
                 let dst_ctab_handle = self.copy_bits_destination_ctab_handle(bus, port, &dst_info);
-                let src_clut_resolution = matches!(src_info.pixel_size, 2 | 4 | 8)
-                    .then(|| self.read_port_clut_with_provenance(bus, src_info.ctab_handle));
-                let src_clut = src_clut_resolution.as_ref().map(|(clut, _)| *clut);
-                let dst_clut_resolution = self.read_indexed_destination_clut_with_provenance(
-                    bus,
-                    dst_ctab_handle,
-                    dst_info.pixel_size,
-                    screen_copybits_rect.is_some(),
-                );
-                let dst_clut = dst_clut_resolution.as_ref().map(|(clut, _)| *clut);
                 let src_ctab_seed = Self::ctab_seed(bus, src_info.ctab_handle);
                 // Executor's translation gate compares the source PixMap's
                 // CTab seed against `CTAB_SEED(PIXMAP_TABLE(GD_PMAP(the_gd)))` —
@@ -3814,6 +3790,73 @@ impl super::TrapDispatcher {
                 } else {
                     Self::ctab_seed(bus, dst_ctab_handle)
                 };
+                // references/executor/src/quickdraw/qStdBits.cpp
+                // A device ColorTable (ctFlags high bit set) explicitly
+                // describes positional device indices. Preserve those
+                // indices when its seed identifies the destination screen's
+                // table, even if SetEntries has temporarily changed the
+                // device RGB entries without changing the logical inverse-
+                // table baseline. During a recognized full-table fade, the
+                // same preservation applies while the hardware CLUT is being
+                // rewritten. A pixMap ColorTable instead associates RGB
+                // values with source pixels and must be matched. Inside
+                // Macintosh Volume V (1986), pp. V-57..V-58, V-138,
+                // V-143..V-145.
+                let source_ctab_ptr = Self::color_table_ptr(bus, src_info.ctab_handle);
+                let source_uses_device_ctab =
+                    source_ctab_ptr != 0 && bus.read_word(source_ctab_ptr + 4) & 0x8000 != 0;
+                let source_is_destination_device = src_ctab_seed.is_some()
+                    && src_ctab_seed == dst_ctab_seed;
+                let skip_device_translation_to_screen = src_info.pixel_size == 8
+                    && dst_ctab_handle == 0
+                    && source_uses_device_ctab
+                    && (source_is_destination_device || self.screen_palette_fade_active);
+                // An all-explicit palette assigns stable device indices, so
+                // same-depth copies preserve those indices. Packed 2/4-bit
+                // sources copied into an 8-bit destination cannot preserve
+                // their indices across the depth change; their RGB values
+                // must still be matched into the destination CTable.
+                let skip_explicit_palette_translation = src_info.pixel_size == dst_info.pixel_size
+                    && self.explicit_palette_ctabs.contains(&src_info.ctab_handle);
+                let skip_8bpp_translation_exception =
+                    skip_device_translation_to_screen || skip_explicit_palette_translation;
+                let fast_identical_8bpp = if src_info.pixel_size == 8
+                    && dst_info.pixel_size == 8
+                    && !trace_copybits_all_enabled()
+                    && !skip_8bpp_translation_exception
+                {
+                    self.ctab_handles_decode_identically_8bpp(
+                        bus,
+                        src_info.ctab_handle,
+                        dst_ctab_handle,
+                        screen_copybits_rect.is_some(),
+                    )
+                } else {
+                    None
+                };
+                let defer_8bpp_clut_decode = src_info.pixel_size == 8
+                    && dst_info.pixel_size == 8
+                    && !trace_copybits_all_enabled()
+                    && (skip_8bpp_translation_exception || fast_identical_8bpp.is_some());
+                let mut src_clut_resolution = if !defer_8bpp_clut_decode
+                    && matches!(src_info.pixel_size, 2 | 4 | 8)
+                {
+                    Some(self.read_port_clut_with_provenance(bus, src_info.ctab_handle))
+                } else {
+                    None
+                };
+                let mut dst_clut_resolution = if !defer_8bpp_clut_decode {
+                    self.read_indexed_destination_clut_with_provenance(
+                        bus,
+                        dst_ctab_handle,
+                        dst_info.pixel_size,
+                        screen_copybits_rect.is_some(),
+                    )
+                } else {
+                    None
+                };
+                let mut src_clut = src_clut_resolution.as_ref().map(|(clut, _)| *clut);
+                let mut dst_clut = dst_clut_resolution.as_ref().map(|(clut, _)| *clut);
                 // One-shot offscreen dump triggered by SYSTEMLESS_TRACE_OFFSCREEN_002EAD50.
                 if trace_offscreen_002ead50_enabled() && src_info.base == 0x002EAD50 {
                     let src_rb = src_info.row_bytes;
@@ -3911,34 +3954,6 @@ impl super::TrapDispatcher {
                 // zero seed continues to mean that the pixels already carry
                 // destination-device indices.
                 // Imaging With QuickDraw 1994, 3-71.
-                // references/executor/src/quickdraw/qStdBits.cpp
-                // A device ColorTable (ctFlags high bit set) explicitly
-                // describes positional device indices. Preserve those
-                // indices when its seed identifies the destination screen's
-                // table, even if SetEntries has temporarily changed the
-                // device RGB entries without changing the logical inverse-
-                // table baseline. During a recognized full-table fade, the
-                // same preservation applies while the hardware CLUT is being
-                // rewritten. A pixMap ColorTable instead associates RGB
-                // values with source pixels and must be matched. Inside
-                // Macintosh Volume V (1986), pp. V-57..V-58, V-138,
-                // V-143..V-145.
-                let source_ctab_ptr = Self::color_table_ptr(bus, src_info.ctab_handle);
-                let source_uses_device_ctab =
-                    source_ctab_ptr != 0 && bus.read_word(source_ctab_ptr + 4) & 0x8000 != 0;
-                let source_is_destination_device = src_ctab_seed.is_some()
-                    && src_ctab_seed == dst_ctab_seed;
-                let skip_device_translation_to_screen = src_info.pixel_size == 8
-                    && dst_ctab_handle == 0
-                    && source_uses_device_ctab
-                    && (source_is_destination_device || self.screen_palette_fade_active);
-                // An all-explicit palette assigns stable device indices, so
-                // same-depth copies preserve those indices. Packed 2/4-bit
-                // sources copied into an 8-bit destination cannot preserve
-                // their indices across the depth change; their RGB values
-                // must still be matched into the destination CTable.
-                let skip_explicit_palette_translation = src_info.pixel_size == dst_info.pixel_size
-                    && self.explicit_palette_ctabs.contains(&src_info.ctab_handle);
                 // A CTable seed is an invalidation token, not proof that two
                 // tables contain the same RGB entries. Applications may reuse
                 // a seed while changing a table in place, and the screen's
@@ -3954,14 +3969,20 @@ impl super::TrapDispatcher {
                     && src_ctab_seed.is_some()
                     && src_ctab_seed == dst_ctab_seed
                     && dst_ctab_seed == self.palette_animation_device_seed;
-                let indexed_tables_differ = match (src_clut.as_ref(), dst_clut.as_ref()) {
-                    _ if source_seed_matches_animated_device => false,
-                    (Some(src_clut), Some(dst_clut)) => src_clut != dst_clut,
-                    _ => src_ctab_seed != dst_ctab_seed,
+                let indexed_tables_differ = if fast_identical_8bpp.is_some()
+                    || source_seed_matches_animated_device
+                {
+                    false
+                } else {
+                    match (src_clut.as_ref(), dst_clut.as_ref()) {
+                        (Some(src_clut), Some(dst_clut)) => src_clut != dst_clut,
+                        _ => src_ctab_seed != dst_ctab_seed,
+                    }
                 };
                 let indexed_palette_identity_known = src_info.pixel_size == 8
                     && dst_info.pixel_size == 8
                     && (src_info.ctab_handle == dst_info.ctab_handle
+                        || fast_identical_8bpp == Some(true)
                         || matches!(
                             (src_clut_resolution.as_ref(), dst_clut_resolution.as_ref()),
                             (Some((src_clut, true)), Some((dst_clut, true)))
@@ -3990,17 +4011,7 @@ impl super::TrapDispatcher {
                 } else {
                     None
                 };
-                let src_clut = src_clut.as_ref();
-                let dst_clut = dst_clut.as_ref();
                 let palette_translation = palette_translation.as_ref();
-                let shared_indexed_pixel_mask = Self::shared_indexed_pixel_mask(
-                    src_info.pixel_size,
-                    dst_info.pixel_size,
-                    src_info.ctab_handle,
-                    dst_ctab_handle,
-                    src_clut,
-                    dst_clut,
-                );
                 let transformed_blit = !no_scaling
                     || palette_translation.is_some()
                     || src_info.pixel_size != dst_info.pixel_size
@@ -4082,6 +4093,29 @@ impl super::TrapDispatcher {
                         return Some(Ok(()));
                     }
                 }
+                if defer_8bpp_clut_decode {
+                    src_clut_resolution = Some(
+                        self.read_port_clut_with_provenance(bus, src_info.ctab_handle),
+                    );
+                    dst_clut_resolution = self.read_indexed_destination_clut_with_provenance(
+                        bus,
+                        dst_ctab_handle,
+                        dst_info.pixel_size,
+                        screen_copybits_rect.is_some(),
+                    );
+                    src_clut = src_clut_resolution.as_ref().map(|(clut, _)| *clut);
+                    dst_clut = dst_clut_resolution.as_ref().map(|(clut, _)| *clut);
+                }
+                let src_clut = src_clut.as_ref();
+                let dst_clut = dst_clut.as_ref();
+                let shared_indexed_pixel_mask = Self::shared_indexed_pixel_mask(
+                    src_info.pixel_size,
+                    dst_info.pixel_size,
+                    src_info.ctab_handle,
+                    dst_ctab_handle,
+                    src_clut,
+                    dst_clut,
+                );
 
                 // SYSTEMLESS_TRACE_COPYBITS logs "interesting" CopyBits (mask,
                 // scale, or translation). SYSTEMLESS_TRACE_COPYBITS_ALL logs
@@ -6133,7 +6167,7 @@ impl super::TrapDispatcher {
             // exposed region in updateRgn.
             // PROCEDURE ScrollRect(r: Rect; dh, dv: INTEGER; updateRgn: RgnHandle);
             // Imaging With QuickDraw 1994, 3-112
-            // ScrollRect ($A8EF): Shifts pixels within rect by (dh, dv), fills exposed area, sets updateRgn. Supports 1bpp and 8bpp
+            // ScrollRect ($A8EF): CopyBits within portBits through a mask region, then erases updateRgn (BitMaps.a)
             (true, 0x0EF) => {
                 self.debug_scroll_rect_count = self.debug_scroll_rect_count.saturating_add(1);
                 let sp = cpu.read_reg(Register::A7);
@@ -6161,311 +6195,136 @@ impl super::TrapDispatcher {
                         self.debug_scroll_rect_nonzero_delta_count.saturating_add(1);
                 }
 
-                let w = (right - left) as i32;
-                let h = (bottom - top) as i32;
-                if w <= 0 || h <= 0 {
+                // Color QuickDraw's ScrollRect (BitMaps.a) is CopyBits within
+                // portBits: srcRgn := srcRect ∩ visRgn ∩ clipRgn, the bits move
+                // srcCopy with black/white colours through
+                // maskRgn := srcRgn ∩ OffsetRgn(srcRgn, dh, dv), and updateRgn
+                // := DiffRgn(srcRgn, maskRgn) is erased. Going through
+                // CopyBits resolves the port's real depth, so a classic
+                // GrafPort on a deep screen scrolls whole pixels.
+                // Imaging With QuickDraw (1994), p. 3-112.
+                let the_port = *self.current_port;
+                let empty_update = |d: &Self, bus: &mut MacMemoryBus| {
+                    if update_rgn != 0 {
+                        d.write_region(bus, update_rgn, None, &[]);
+                    }
+                };
+                if self.pn_vis < 0 || (dh == 0 && dv == 0) {
+                    empty_update(self, bus);
                     return Some(Ok(()));
                 }
-
-                // Resolve port pixel geometry from the dispatcher's
-                // current port.
-                let the_port = *self.current_port;
-                let port_top;
-                let port_left;
-                let base_addr;
-                let row_bytes_raw;
-                let is_color;
-
-                let rb_word = bus.read_word(the_port + 0x06);
-                if rb_word & 0xC000 != 0 {
-                    // CGrafPort — portPixMap is a handle at offset +2
-                    is_color = true;
-                    let pm_handle = bus.read_long(the_port + 0x02);
-                    let pm = bus.read_long(pm_handle);
-                    if pm == 0 {
-                        return Some(Ok(()));
-                    }
-                    // Offscreen CGrafPort PixMaps store baseAddr as a
-                    // movable-memory handle. Resolve the handle before
-                    // reading or writing pixels; using the field itself
-                    // would scroll the handle cell rather than the GWorld
-                    // raster. Imaging With QuickDraw (1994), pp. 6-38--6-39.
-                    base_addr = Self::offscreen_pixmap_base_ptr(bus, pm);
-                    row_bytes_raw = bus.read_word(pm + 4) & 0x3FFF;
-                    let bounds_top = bus.read_word(pm + 6) as i16;
-                    let bounds_left = bus.read_word(pm + 8) as i16;
-                    port_top = bounds_top;
-                    port_left = bounds_left;
-                } else {
-                    // Classic GrafPort — portBits at offset +2
-                    is_color = false;
-                    base_addr = bus.read_long(the_port + 0x02);
-                    row_bytes_raw = bus.read_word(the_port + 0x06);
-                    port_top = bus.read_word(the_port + 0x08) as i16;
-                    port_left = bus.read_word(the_port + 0x0A) as i16;
-                }
-
-                let row_bytes = row_bytes_raw as u32;
+                let bits_ptr = self.bitmap_ptr_for_port(bus, the_port);
+                let info = self.resolve_copy_bitmap(bus, bits_ptr);
                 self.debug_scroll_rect_last_port = the_port;
-                self.debug_scroll_rect_last_base = base_addr;
-                self.debug_scroll_rect_last_row_bytes = row_bytes_raw;
-                self.debug_scroll_rect_last_port_bounds_top_left = (port_top, port_left);
-                self.debug_scroll_rect_last_is_color = is_color;
-                let _bytes_per_pixel: u32 = if is_color { 1 } else { 0 }; // 0 means 1bpp
+                self.debug_scroll_rect_last_base = info.base;
+                self.debug_scroll_rect_last_row_bytes = info.row_bytes as u16;
+                self.debug_scroll_rect_last_port_bounds_top_left =
+                    (info.bounds_top, info.bounds_left);
+                self.debug_scroll_rect_last_is_color = bus.read_word(the_port + 6) & 0xC000 == 0xC000;
+                let Some((src_rgn, mask_rgn, dst_rect_handle)) = self.scroll_rect_scratch(bus)
+                else {
+                    empty_update(self, bus);
+                    return Some(Ok(()));
+                };
+                use crate::quickdraw::raster::region_rows::RegionBooleanOp;
+                let in_rect = (top < bottom && left < right).then_some((top, left, bottom, right));
+                self.write_region(bus, src_rgn, in_rect, &[]);
+                for port_rgn in [bus.read_long(the_port + 24), bus.read_long(the_port + 28)] {
+                    if port_rgn != 0 && bus.read_long(port_rgn) != 0 {
+                        self.write_region_boolean_op(
+                            bus,
+                            mask_rgn,
+                            src_rgn,
+                            port_rgn,
+                            RegionBooleanOp::Intersection,
+                        );
+                        self.write_region_boolean_op(
+                            bus,
+                            src_rgn,
+                            mask_rgn,
+                            mask_rgn,
+                            RegionBooleanOp::Union,
+                        );
+                    }
+                }
+                self.write_region_boolean_op(bus, mask_rgn, src_rgn, src_rgn, RegionBooleanOp::Union);
+                Self::offset_region(bus, mask_rgn, dh, dv);
+                self.write_region_boolean_op(
+                    bus,
+                    mask_rgn,
+                    src_rgn,
+                    mask_rgn,
+                    RegionBooleanOp::Intersection,
+                );
 
-                if base_addr == self.screen_mode.0 {
-                    let mut clip_top = top;
-                    let mut clip_left = left;
-                    let mut clip_bottom = bottom;
-                    let mut clip_right = right;
-                    for offset in [24u32, 28u32] {
-                        let rgn_handle = bus.read_long(the_port.wrapping_add(offset));
-                        if rgn_handle == 0 {
-                            continue;
-                        }
-                        let rgn_ptr = bus.read_long(rgn_handle);
-                        if rgn_ptr == 0 {
-                            continue;
-                        }
-                        let rt = bus.read_word(rgn_ptr + 2) as i16;
-                        let rl = bus.read_word(rgn_ptr + 4) as i16;
-                        let rb = bus.read_word(rgn_ptr + 6) as i16;
-                        let rr = bus.read_word(rgn_ptr + 8) as i16;
-                        clip_top = clip_top.max(rt);
-                        clip_left = clip_left.max(rl);
-                        clip_bottom = clip_bottom.min(rb);
-                        clip_right = clip_right.min(rr);
-                    }
-                    if clip_top >= clip_bottom || clip_left >= clip_right {
-                        return Some(Ok(()));
-                    }
+                // Snapshot the rows the scroll can touch for the debug count.
+                let rows = {
+                    let first = top.max(info.bounds_top);
+                    let last = bottom.min(info.bounds_bottom);
+                    (info.base != 0 && first < last && info.row_bytes != 0).then(|| {
+                        let start = info.base
+                            + (i32::from(first) - i32::from(info.bounds_top)) as u32 * info.row_bytes;
+                        (start, (i32::from(last) - i32::from(first)) as u32 * info.row_bytes)
+                    })
+                };
+                let before = rows.map(|(start, len)| bus.read_bytes(start, len as usize));
+
+                let on_screen = info.base == self.screen_mode.0;
+                if on_screen {
                     self.ensure_dialog_background_saved_for_screen_port(bus, the_port);
                 }
-
-                // Read rect pixels into temp buffer.
-                //
-                // For 1bpp, pixel_row_bytes must cover BYTE-aligned reads
-                // from `left & ~7` through `right` (rounded up). The
-                // per-pixel bit lookup below maps buf[0] bit 7 to source
-                // pixel `left & ~7`, then `left_bit_offset_in_buf` corrects
-                // for the sub-byte left edge.
-                let wu = w as u32;
-                let hu = h as u32;
-                let left_bit_offset_in_buf = if is_color { 0 } else { (left as u32) & 7 };
-                let pixel_row_bytes = if is_color {
-                    wu
-                } else {
-                    (left_bit_offset_in_buf + wu).div_ceil(8)
-                };
-                let mut buf = vec![0u8; (pixel_row_bytes * hu) as usize];
-
-                for row in 0..hu {
-                    let src_y = (top - port_top) as u32 + row;
-                    for col in 0..pixel_row_bytes {
-                        let src_x_byte =
-                            (left - port_left) as u32 / (if is_color { 1 } else { 8 }) + col;
-                        let addr = base_addr + src_y * row_bytes + src_x_byte;
-                        buf[(row * pixel_row_bytes + col) as usize] = bus.read_byte(addr);
-                    }
+                let dst_rect_ptr = bus.read_long(dst_rect_handle);
+                bus.write_word(dst_rect_ptr, top.wrapping_add(dv) as u16);
+                bus.write_word(dst_rect_ptr + 2, left.wrapping_add(dh) as u16);
+                bus.write_word(dst_rect_ptr + 4, bottom.wrapping_add(dv) as u16);
+                bus.write_word(dst_rect_ptr + 6, right.wrapping_add(dh) as u16);
+                let saved_colors = self
+                    .copy_bits_colors_override
+                    .replace(([0, 0, 0], [0xFFFF, 0xFFFF, 0xFFFF]));
+                let copied = self.copy_bits_common(
+                    cpu,
+                    bus,
+                    bits_ptr,
+                    bits_ptr,
+                    rect_ptr,
+                    dst_rect_ptr,
+                    0,
+                    mask_rgn,
+                );
+                self.copy_bits_colors_override = saved_colors;
+                if let Err(err) = copied {
+                    return Some(Err(err));
                 }
-
-                // Colour ports move whole row spans, carrying their retained
-                // text row by row; the exposed strip is written per byte.
-                let scrolled = is_color
-                    && self.scroll_color_rows(
-                        bus,
-                        ScrollRows {
-                            base: base_addr,
-                            row_bytes,
-                            origin: ((top - port_top) as u32, (left - port_left) as u32),
-                            canvas: (top, left),
-                            size: (w, h),
-                            delta: (dh, dv),
-                            background: self.bk_pat,
-                        },
-                        &buf,
-                    );
-                if !scrolled {
-                    let mut scroll_pixels: crate::memory::SavedPixels = buf.into();
-                    if is_color {
-                        for row in 0..hu {
-                            let addr = base_addr
-                                + ((top - port_top) as u32 + row) * row_bytes
-                                + (left - port_left) as u32;
-                            bus.capture_pixel_detail(
-                                &mut scroll_pixels,
-                                (row * pixel_row_bytes) as usize,
-                                addr,
-                                pixel_row_bytes as usize,
-                            );
-                        }
-                    }
-                    let buf = scroll_pixels;
-
-                    // BackPat updates the dispatcher-level cache (self.bk_pat).
-                    // sync_port_draw_state mirrors this into classic GrafPort
-                    // memory (+32) for caller visibility, but the cache is the
-                    // canonical source used by drawing routines.
-                    let bg_pat = self.bk_pat;
-
-                    // Write pixels back shifted by (dh, dv). 8bpp uses per-byte
-                    // iteration (each byte = one pixel). 1bpp uses per-pixel
-                    // iteration so sub-byte horizontal shifts are bit-precise.
-                    if is_color {
-                        for dst_row in 0..h {
-                            let src_row = dst_row - dv as i32;
-                            let dst_canvas_y = (top as i32 + dst_row) as usize;
-                            for dst_col_byte in 0..pixel_row_bytes as i32 {
-                                let src_col = dst_col_byte - dh as i32;
-                                let pixel_byte =
-                                    if src_row >= 0 && src_row < h && src_col >= 0 && src_col < w {
-                                        buf[(src_row as u32 * pixel_row_bytes + src_col as u32)
-                                            as usize]
-                                    } else {
-                                        // Exposed area uses port.bgPat. 8bpp:
-                                        // fg_idx=255 for pattern bit set, bg_idx=0
-                                        // otherwise — matches the typical 8bpp CLUT
-                                        // black/white layout.
-                                        let canvas_x = (left + dst_col_byte as i16) as usize;
-                                        let source_is_black =
-                                            bg_pat[dst_canvas_y & 7] & (1 << (7 - (canvas_x & 7))) != 0;
-                                        if source_is_black {
-                                            0xFF
-                                        } else {
-                                            0x00
-                                        }
-                                    };
-                                let dy = (top - port_top) as u32 + dst_row as u32;
-                                let dx = (left - port_left) as u32 + dst_col_byte as u32;
-                                let addr = base_addr + dy * row_bytes + dx;
-                                let old = bus.read_byte(addr);
-                                if old != pixel_byte {
-                                    self.debug_scroll_rect_changed_byte_count =
-                                        self.debug_scroll_rect_changed_byte_count.saturating_add(1);
-                                    self.debug_scroll_rect_last_changed_bytes =
-                                        self.debug_scroll_rect_last_changed_bytes.saturating_add(1);
-                                }
-                                if src_row >= 0 && src_row < h && src_col >= 0 && src_col < w {
-                                    bus.copy_saved_pixel(
-                                        addr,
-                                        &buf,
-                                        (src_row as u32 * pixel_row_bytes + src_col as u32) as usize,
-                                        |index| index,
-                                    );
-                                } else {
-                                    bus.write_byte(addr, pixel_byte);
-                                }
-                            }
-                        }
-                    } else {
-                        for dst_row in 0..h {
-                            let src_row = dst_row - dv as i32;
-                            let dst_canvas_y = (top as i32 + dst_row) as usize;
-                            for dst_col in 0..w {
-                                let src_col = dst_col - dh as i32;
-                                let pixel_bit =
-                                    if src_row >= 0 && src_row < h && src_col >= 0 && src_col < w {
-                                        // Shift the bit lookup by `left & 7` so that
-                                        // src_col=0 maps to source pixel `left`, not
-                                        // to the byte-aligned floor.
-                                        let src_pixel_in_row = left_bit_offset_in_buf + src_col as u32;
-                                        let src_byte_in_row = src_pixel_in_row / 8;
-                                        let src_bit_in_byte = 7 - (src_pixel_in_row & 7) as u8;
-                                        let buf_byte = buf[(src_row as u32 * pixel_row_bytes
-                                            + src_byte_in_row)
-                                            as usize];
-                                        (buf_byte >> src_bit_in_byte) & 1
-                                    } else {
-                                        // Exposed area fills with the port's bgPat
-                                        // (per IM:I I-178). The pattern is tiled in
-                                        // CANVAS coordinates so adjacent scrolls line
-                                        // up.
-                                        let canvas_x = (left + dst_col as i16) as usize;
-                                        if bg_pat[dst_canvas_y & 7] & (1 << (7 - (canvas_x & 7))) != 0 {
-                                            1
-                                        } else {
-                                            0
-                                        }
-                                    };
-                                let dy = (top - port_top) as u32 + dst_row as u32;
-                                let dst_pixel_x = (left - port_left) as u32 + dst_col as u32;
-                                let dst_byte_addr = base_addr + dy * row_bytes + dst_pixel_x / 8;
-                                let dst_bit = 7 - (dst_pixel_x & 7) as u8;
-                                let cur = bus.read_byte(dst_byte_addr);
-                                let new = if pixel_bit != 0 {
-                                    cur | (1 << dst_bit)
-                                } else {
-                                    cur & !(1u8 << dst_bit)
-                                };
-                                if cur != new {
-                                    self.debug_scroll_rect_changed_byte_count =
-                                        self.debug_scroll_rect_changed_byte_count.saturating_add(1);
-                                    self.debug_scroll_rect_last_changed_bytes =
-                                        self.debug_scroll_rect_last_changed_bytes.saturating_add(1);
-                                }
-                                bus.write_byte(dst_byte_addr, new);
-                            }
-                        }
-                    }
-                }
-
-                // Set updateRgn to the exposed rectangle.
                 if update_rgn != 0 {
-                    let rgn_ptr = bus.read_long(update_rgn);
-                    if rgn_ptr != 0 {
-                        // IM:I I-178: updateRgn is set to the vacated area.
-                        // Clamp to the scrolled rect so oversize deltas
-                        // (|dh|>=width, |dv|>=height) produce a full-rect
-                        // update region rather than spilling past bounds.
-                        let (exp_top, exp_left, exp_bottom, exp_right) = if dv > 0 {
-                            let exp_bottom =
-                                (top as i32 + dv as i32).clamp(top as i32, bottom as i32) as i16;
-                            (top, left, exp_bottom, right)
-                        } else if dv < 0 {
-                            let exp_top =
-                                (bottom as i32 + dv as i32).clamp(top as i32, bottom as i32) as i16;
-                            (exp_top, left, bottom, right)
-                        } else if dh > 0 {
-                            let exp_right =
-                                (left as i32 + dh as i32).clamp(left as i32, right as i32) as i16;
-                            (top, left, bottom, exp_right)
-                        } else if dh < 0 {
-                            let exp_left =
-                                (right as i32 + dh as i32).clamp(left as i32, right as i32) as i16;
-                            (top, exp_left, bottom, right)
-                        } else {
-                            (0, 0, 0, 0)
-                        };
-                        // Rectangular region: 10 bytes
-                        bus.write_word(rgn_ptr, 10); // rgnSize
-                        bus.write_word(rgn_ptr + 2, exp_top as u16);
-                        bus.write_word(rgn_ptr + 4, exp_left as u16);
-                        bus.write_word(rgn_ptr + 6, exp_bottom as u16);
-                        bus.write_word(rgn_ptr + 8, exp_right as u16);
-                    }
+                    self.write_region_boolean_op(
+                        bus,
+                        update_rgn,
+                        src_rgn,
+                        mask_rgn,
+                        RegionBooleanOp::Difference,
+                    );
+                    self.draw_rgn(cpu, bus, update_rgn, ShapeOp::Erase);
                 }
 
-                if base_addr == self.screen_mode.0 && self.debug_scroll_rect_last_changed_bytes > 0
-                {
-                    self.refresh_dialog_saved_pixels_after_screen_draw(
-                        bus,
-                        the_port,
-                        (
-                            top.saturating_sub(port_top),
-                            left.saturating_sub(port_left),
-                            bottom.saturating_sub(port_top),
-                            right.saturating_sub(port_left),
-                        ),
+                if let (Some((start, len)), Some(before)) = (rows, before) {
+                    let after = bus.read_bytes(start, len as usize);
+                    let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count() as u64;
+                    self.debug_scroll_rect_last_changed_bytes = changed;
+                    self.debug_scroll_rect_changed_byte_count =
+                        self.debug_scroll_rect_changed_byte_count.saturating_add(changed);
+                }
+                if on_screen && self.debug_scroll_rect_last_changed_bytes > 0 {
+                    let screen_rect = (
+                        top.saturating_sub(info.bounds_top),
+                        left.saturating_sub(info.bounds_left),
+                        bottom.saturating_sub(info.bounds_top),
+                        right.saturating_sub(info.bounds_left),
                     );
+                    self.refresh_dialog_saved_pixels_after_screen_draw(bus, the_port, screen_rect);
                     self.refresh_visible_dialog_snapshot_after_bulk_port_draw(
                         bus,
                         the_port,
-                        (
-                            top.saturating_sub(port_top),
-                            left.saturating_sub(port_left),
-                            bottom.saturating_sub(port_top),
-                            right.saturating_sub(port_left),
-                        ),
+                        screen_rect,
                     );
                 }
 
@@ -13740,13 +13599,15 @@ impl super::TrapDispatcher {
             // non-NIL AuxCtlHandle for freshly created controls. Systemless
             // mirrors that caller-observable contract for HLE-created
             // controls, while still returning NIL/FALSE for untracked or
-            // already-disposed handles.
+            // already-disposed handles. A NIL control requests the system
+            // default record, whose color table can be compared by identity.
             (true, 0x244) => {
                 let sp = cpu.read_reg(Register::A7);
                 let ctrl_handle = bus.read_long(sp + 4);
                 let aux_ptr = bus.read_long(sp);
                 let aux_handle = match self.control_aux_state(ctrl_handle) {
                     Some(state) => state.handle,
+                    None if ctrl_handle == 0 => self.ensure_control_aux_record(bus, 0),
                     // A native (PowerPC) process creates its controls in its
                     // own heap, so they were never tracked here. A 68K CDEF
                     // it calls through Mixed Mode still asks for their
@@ -13780,21 +13641,15 @@ impl super::TrapDispatcher {
             // PixPatHandle argument, trap pops it, no FUNCTION result slot.
             // Stack: SP+0: deskPixPat(4). Pop 4.
             //
-            // The absolute side effect differs from BII: BII System 7.5.3
-            // ROM honours the documented contract and redraws the desktop
-            // pixel pattern in the WMgrCPort. Systemless runs as a kiosk and
-            // never renders desktop chrome, so this arm is a true no-op
-            // (pops 4 bytes and returns). IM:V V-210 itself notes "This
-            // routine is not for use by applications, and its description is
-            // only included for informational purposes" — applications are
-            // not expected to depend on the visible desktop redraw.
-            //
-            // The shared behaviour is the Pascal PROCEDURE pop-4 calling
-            // convention: A7 is unchanged across single and 5-call
-            // SetDeskCPat(NIL) sequences.
+            // An explicit selection repaints exposed desktop even before
+            // the first window exists. NIL selects the binary DeskPattern.
             (true, 0x247) => {
                 let sp = cpu.read_reg(Register::A7);
+                let handle = bus.read_long(sp);
                 cpu.write_reg(Register::A7, sp + 4);
+                bus.write_long(crate::memory::globals::addr::DESK_C_PAT, handle);
+                self.desktop_pattern_selected = true;
+                self.restore_window_manager_desktop(bus, true);
                 Ok(())
             }
 
@@ -14579,7 +14434,7 @@ impl super::TrapDispatcher {
                 let src_bits_ptr = bus.read_long(sp + 20);
                 cpu.write_reg(Register::A7, sp + 24);
 
-                let src_info = self.resolve_copy_bitmap(bus, src_bits_ptr);
+                let mut src_info = self.resolve_copy_bitmap(bus, src_bits_ptr);
                 let mask_info = self.resolve_copy_bitmap(bus, mask_bits_ptr);
                 let dst_info = self.resolve_copy_bitmap(bus, dst_bits_ptr);
 
@@ -14606,6 +14461,28 @@ impl super::TrapDispatcher {
                 let dst_bottom = bus.read_word(dst_rect_ptr + 4) as i16;
                 let dst_right = bus.read_word(dst_rect_ptr + 6) as i16;
 
+                // Some classic sprite sheets, including Backgammon's dice,
+                // store their width and height in reversed BitMap bounds. The
+                // row stride and requested frame identify the vertical layout.
+                let row_width = src_info.row_bytes * 8;
+                if src_info.pixel_size == 1
+                    && src_info.bounds_top == 0
+                    && src_info.bounds_left == 0
+                    && u32::try_from(src_info.bounds_bottom) == Ok(row_width)
+                    && i32::from(src_info.bounds_right) > i32::from(src_info.bounds_bottom)
+                    && src_top >= 0
+                    && src_left >= 0
+                    && src_bottom <= src_info.bounds_right
+                    && src_right <= src_info.bounds_bottom
+                    && Self::guest_range_in_ram(
+                        bus,
+                        src_info.base,
+                        src_info.row_bytes * src_info.bounds_right as u32,
+                    )
+                {
+                    std::mem::swap(&mut src_info.bounds_bottom, &mut src_info.bounds_right);
+                }
+
                 // Indexed pixels are meaningful only through their source
                 // color table. CopyMask uses that table for source color
                 // information and the current GDevice's table for destination
@@ -14614,33 +14491,6 @@ impl super::TrapDispatcher {
                 // 3-119--3-120. In particular, equal ctSeed values do not make
                 // raw indices interchangeable when the tables contain
                 // different colors.
-                let dst_ctab_handle =
-                    self.copy_bits_destination_ctab_handle(bus, *self.current_port, &dst_info);
-                let src_clut = matches!(src_info.pixel_size, 2 | 4 | 8)
-                    .then(|| self.read_port_clut(bus, src_info.ctab_handle));
-                let screen_destination = dst_info.base == self.screen_mode.0
-                    && dst_info.row_bytes == self.screen_mode.1
-                    && dst_info.pixel_size == u32::from(self.screen_mode.4);
-                let dst_clut = self.read_indexed_destination_clut(
-                    bus,
-                    dst_ctab_handle,
-                    dst_info.pixel_size,
-                    screen_destination,
-                );
-                let palette_translation = match (src_clut.as_ref(), dst_clut.as_ref()) {
-                    (Some(src_clut), Some(dst_clut)) if src_clut != dst_clut => {
-                        Some(self.build_palette_translation(
-                            bus,
-                            src_clut,
-                            dst_clut,
-                            dst_ctab_handle,
-                            src_info.pixel_size,
-                            dst_info.pixel_size,
-                        ))
-                    }
-                    _ => None,
-                };
-
                 if src_bottom <= src_top
                     || src_right <= src_left
                     || mask_bottom <= mask_top
@@ -14658,6 +14508,60 @@ impl super::TrapDispatcher {
                 if clip_b <= clip_t || clip_r <= clip_l {
                     return Some(Ok(()));
                 }
+
+                let dst_ctab_handle =
+                    self.copy_bits_destination_ctab_handle(bus, *self.current_port, &dst_info);
+                let screen_destination = dst_info.base == self.screen_mode.0
+                    && dst_info.row_bytes == self.screen_mode.1
+                    && dst_info.pixel_size == u32::from(self.screen_mode.4);
+                let (bitmap_colors, palette_translation) = if src_info.pixel_size == 8
+                    && dst_info.pixel_size == 8
+                    && self
+                        .ctab_handles_decode_identically_8bpp(
+                            bus,
+                            src_info.ctab_handle,
+                            dst_ctab_handle,
+                            screen_destination,
+                        )
+                        .is_some()
+                {
+                    (None, None)
+                } else {
+                    let src_clut = matches!(src_info.pixel_size, 2 | 4 | 8)
+                        .then(|| self.read_port_clut(bus, src_info.ctab_handle));
+                    let dst_clut = self.read_indexed_destination_clut(
+                        bus,
+                        dst_ctab_handle,
+                        dst_info.pixel_size,
+                        screen_destination,
+                    );
+                    // A masked monochrome source uses the current port's foreground
+                    // and background colors when copied into an indexed PixMap.
+                    let bitmap_colors = dst_clut
+                        .as_ref()
+                        .filter(|_| src_info.pixel_size == 1 && dst_info.pixel_size == 8)
+                        .map(|clut| {
+                            let (foreground, background) =
+                                self.copy_bits_port_draw_colors(bus, *self.current_port);
+                            [background, foreground].map(|rgb| {
+                                self.palette_index_for_rgb(bus, dst_ctab_handle, clut, rgb)
+                            })
+                        });
+                    let palette_translation = match (src_clut.as_ref(), dst_clut.as_ref()) {
+                        (Some(src_clut), Some(dst_clut)) if src_clut != dst_clut => {
+                            Some(self.build_palette_translation(
+                                bus,
+                                src_clut,
+                                dst_clut,
+                                dst_ctab_handle,
+                                src_info.pixel_size,
+                                dst_info.pixel_size,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    (bitmap_colors, palette_translation)
+                };
 
                 let src_w = i32::from(src_right) - i32::from(src_left);
                 let src_h = i32::from(src_bottom) - i32::from(src_top);
@@ -14778,11 +14682,14 @@ impl super::TrapDispatcher {
                                 bus.write_byte(addr, new_byte);
                             }
                             8 => {
-                                let dst_pixel = palette_translation
-                                    .as_ref()
-                                    .map_or(src_pixel, |translation| {
-                                        translation[src_pixel as usize]
-                                    });
+                                let dst_pixel = match bitmap_colors {
+                                    Some(colors) => colors[usize::from(src_pixel != 0)],
+                                    None => palette_translation
+                                        .as_ref()
+                                        .map_or(src_pixel, |translation| {
+                                            translation[src_pixel as usize]
+                                        }),
+                                };
                                 bus.write_byte(
                                     dst_info.base + row * dst_info.row_bytes + col,
                                     dst_pixel,
@@ -18043,6 +17950,115 @@ impl super::TrapDispatcher {
         (clut, known)
     }
 
+    /// Prove that two 8bpp ColorTable handles decode to identical 256-entry
+    /// CLUTs without materializing either `[[u16; 3]; 256]` table. Returns
+    /// `Some(both_provenance_known)` when proven equal, or `None` when the
+    /// tables may differ or cannot be compared directly in flat RAM.
+    pub(super) fn ctab_handles_decode_identically_8bpp(
+        &self,
+        bus: &MacMemoryBus,
+        src_handle: u32,
+        dst_handle: u32,
+        screen_destination: bool,
+    ) -> Option<bool> {
+        let effective_dst_handle =
+            if screen_destination && dst_handle == 0 && self.main_gdevice_handle != 0 {
+                Self::gdevice_ctab_handle(bus, self.main_gdevice_handle)
+            } else {
+                dst_handle
+            };
+        let resolve = |handle: u32| -> (u32, bool) {
+            if handle == 0 {
+                (0, true)
+            } else {
+                let mapped = bus.is_guest_address_mapped(handle, 4);
+                let ptr = bus.read_long(handle);
+                (ptr, mapped && ptr != 0)
+            }
+        };
+        if src_handle == effective_dst_handle {
+            let (ptr, ptr_valid) = resolve(src_handle);
+            let known = if src_handle == 0 {
+                true
+            } else if !ptr_valid {
+                false
+            } else {
+                let entry_count = crate::quickdraw::color::color_table_entry_count(
+                    bus.read_word(ptr.wrapping_add(6)),
+                );
+                let table_len = 8usize + entry_count * 8;
+                bus.is_guest_address_mapped(ptr, table_len)
+            };
+            return Some(known);
+        }
+        let (src_ptr, src_valid) = resolve(src_handle);
+        let (dst_ptr, dst_valid) = resolve(effective_dst_handle);
+        if src_ptr == dst_ptr {
+            if src_ptr == 0 {
+                return Some(src_handle == 0 && effective_dst_handle == 0);
+            }
+            let entry_count = crate::quickdraw::color::color_table_entry_count(
+                bus.read_word(src_ptr.wrapping_add(6)),
+            );
+            let table_len = 8usize + entry_count * 8;
+            let table_mapped = bus.is_guest_address_mapped(src_ptr, table_len);
+            return Some(src_valid && dst_valid && table_mapped);
+        }
+        if src_ptr == 0 || dst_ptr == 0 {
+            return None;
+        }
+        let src_hdr = bus.untraced_ram_slice(src_ptr.wrapping_add(4), 4)?;
+        let dst_hdr = bus.untraced_ram_slice(dst_ptr.wrapping_add(4), 4)?;
+        let src_flags = u16::from_be_bytes([src_hdr[0], src_hdr[1]]);
+        let dst_flags = u16::from_be_bytes([dst_hdr[0], dst_hdr[1]]);
+        let src_size = u16::from_be_bytes([src_hdr[2], src_hdr[3]]);
+        let dst_size = u16::from_be_bytes([dst_hdr[2], dst_hdr[3]]);
+        let entry_count = crate::quickdraw::color::color_table_entry_count(src_size);
+        if entry_count != crate::quickdraw::color::color_table_entry_count(dst_size) {
+            return None;
+        }
+        let byte_count = entry_count * 8;
+        let src_entries = bus.untraced_ram_slice(src_ptr.wrapping_add(8), byte_count)?;
+        let dst_entries = bus.untraced_ram_slice(dst_ptr.wrapping_add(8), byte_count)?;
+        let src_is_device = src_flags & 0x8000 != 0;
+        let dst_is_device = dst_flags & 0x8000 != 0;
+        let equal = if src_is_device == dst_is_device {
+            if src_is_device {
+                // Device tables ignore ColorSpec.value (bytes 0..2); only RGB
+                // (bytes 2..8) determines the decoded CLUT.
+                src_entries == dst_entries
+                    || src_entries
+                        .chunks_exact(8)
+                        .zip(dst_entries.chunks_exact(8))
+                        .all(|(s, d)| s[2..8] == d[2..8])
+            } else {
+                src_entries == dst_entries
+            }
+        } else {
+            // One device table (positional) and one image table (indexed by
+            // ColorSpec.value): decoded CLUTs match whenever every entry's RGB
+            // matches and the image table assigns each slot i to index i.
+            let image_entries = if src_is_device { dst_entries } else { src_entries };
+            src_entries
+                .chunks_exact(8)
+                .zip(dst_entries.chunks_exact(8))
+                .zip(image_entries.chunks_exact(8))
+                .enumerate()
+                .all(|(i, ((s, d), img))| {
+                    s[2..8] == d[2..8] && usize::from(u16::from_be_bytes([img[0], img[1]])) == i
+                })
+        };
+        if !equal {
+            return None;
+        }
+        let table_len = 8usize + byte_count;
+        let known = src_valid
+            && dst_valid
+            && bus.is_guest_address_mapped(src_ptr, table_len)
+            && bus.is_guest_address_mapped(dst_ptr, table_len);
+        Some(known)
+    }
+
     pub(crate) fn read_port_clut(&self, bus: &MacMemoryBus, ctab_handle: u32) -> [[u16; 3]; 256] {
         self.read_port_clut_with_provenance(bus, ctab_handle).0
     }
@@ -18774,90 +18790,19 @@ impl super::TrapDispatcher {
         }
     }
 
-    /// ScrollRect's move for a colour port, a row span at a time. The moved
-    /// spans go through `copy_detail_rows`, which carries retained text as
-    /// the per-pixel copy would (it snapshots every source row first, so the
-    /// overlap is exact in any direction); the exposed strip then takes the
-    /// background pattern byte by byte. `pixels` is the rect as read before
-    /// the scroll, `size.0` bytes per row. Returns false, having written
-    /// nothing, when the row copy declines.
-    fn scroll_color_rows(
-        &mut self,
-        bus: &mut MacMemoryBus,
-        scroll: ScrollRows,
-        pixels: &[u8],
-    ) -> bool {
-        let ScrollRows {
-            base,
-            row_bytes,
-            origin: (y0, x0),
-            canvas: (top, left),
-            size: (w, h),
-            delta: (dh, dv),
-            background,
-        } = scroll;
-        let (dh, dv) = (i32::from(dh), i32::from(dv));
-        let moved_len = (w - dh.abs()).max(0) as usize;
-        let (src_col, dst_col) = if dh >= 0 { (0, dh) } else { (-dh, 0) };
-        let address = |row: i32, col: i32| base + (y0 + row as u32) * row_bytes + x0 + col as u32;
-        let mut rows = Vec::new();
-        let mut moved = Vec::new();
-        if moved_len > 0 {
-            for dst_row in 0..h {
-                let src_row = dst_row - dv;
-                if (0..h).contains(&src_row) {
-                    rows.push((address(src_row, src_col), address(dst_row, dst_col)));
-                    moved.extend_from_slice(
-                        &pixels[(src_row * w + src_col) as usize..][..moved_len],
-                    );
-                }
+    /// ScrollRect's working storage: srcRgn, maskRgn and an 8-byte dstRect,
+    /// allocated once and reused like the ROM's temporary NewRgn pair.
+    fn scroll_rect_scratch(&mut self, bus: &mut MacMemoryBus) -> Option<(u32, u32, u32)> {
+        if self.scroll_rect_scratch.is_none() {
+            let src = Self::allocate_handle_with_data(bus, 10);
+            let mask = Self::allocate_handle_with_data(bus, 10);
+            let rect = Self::allocate_handle_with_data(bus, 8);
+            if [src, mask, rect].iter().any(|&h| h == 0 || bus.read_long(h) == 0) {
+                return None;
             }
+            self.scroll_rect_scratch = Some((src, mask, rect));
         }
-        if rows.is_empty() {
-            return false;
-        }
-        let mut changed: u64 = rows
-            .iter()
-            .zip(moved.chunks_exact(moved_len))
-            .map(|(&(_, to), new)| {
-                let old = bus.read_bytes(to, moved_len);
-                old.iter().zip(new).filter(|(old, new)| old != new).count() as u64
-            })
-            .sum();
-        if !bus.copy_detail_rows(&rows, &moved, moved_len, None) {
-            if bus.presentation.is_some() {
-                return false;
-            }
-            // Without retained text the moved spans are plain stores.
-            for (&(_, to), row) in rows.iter().zip(moved.chunks_exact(moved_len)) {
-                bus.write_bytes(to, row);
-            }
-        }
-        for dst_row in 0..h {
-            let src_row = dst_row - dv;
-            let canvas_y = (i32::from(top) + dst_row) as usize;
-            for dst_col_byte in 0..w {
-                if (0..h).contains(&src_row) && (0..w).contains(&(dst_col_byte - dh)) {
-                    continue;
-                }
-                let canvas_x = (left + dst_col_byte as i16) as usize;
-                let byte = if background[canvas_y & 7] & (1 << (7 - (canvas_x & 7))) != 0 {
-                    0xFF
-                } else {
-                    0x00
-                };
-                let addr = address(dst_row, dst_col_byte);
-                if bus.read_byte(addr) != byte {
-                    changed += 1;
-                }
-                bus.write_byte(addr, byte);
-            }
-        }
-        self.debug_scroll_rect_changed_byte_count =
-            self.debug_scroll_rect_changed_byte_count.saturating_add(changed);
-        self.debug_scroll_rect_last_changed_bytes =
-            self.debug_scroll_rect_last_changed_bytes.saturating_add(changed as _);
-        true
+        self.scroll_rect_scratch
     }
 
     pub(super) fn offscreen_pixmap_base_ptr(bus: &MacMemoryBus, pm_ptr: u32) -> u32 {
@@ -20102,6 +20047,9 @@ impl super::TrapDispatcher {
     }
 
     fn copy_bits_port_draw_colors(&self, bus: &MacMemoryBus, port: u32) -> ([u16; 3], [u16; 3]) {
+        if let Some(colors) = self.copy_bits_colors_override {
+            return colors;
+        }
         if port != 0 {
             let port_version = bus.read_word(port + 6);
             if (port_version & 0xC000) == 0xC000 {
@@ -22881,7 +22829,15 @@ impl super::TrapDispatcher {
         rgb: [u16; 3],
         clut: Option<&[[u16; 3]; 256]>,
     ) -> Option<u32> {
-        match info.pixel_size {
+        Self::rgb_to_depth(info.pixel_size, rgb, clut)
+    }
+
+    pub(super) fn rgb_to_depth(
+        depth: u32,
+        rgb: [u16; 3],
+        clut: Option<&[[u16; 3]; 256]>,
+    ) -> Option<u32> {
+        match depth {
             1 => {
                 let white_distance = u64::from(0xFFFFu16.saturating_sub(rgb[0])).pow(2)
                     + u64::from(0xFFFFu16.saturating_sub(rgb[1])).pow(2)
@@ -25474,7 +25430,7 @@ impl super::TrapDispatcher {
         }
     }
 
-    fn pixpat_fill_pattern(
+    pub(super) fn pixpat_fill_pattern(
         &self,
         bus: &MacMemoryBus,
         pp_handle: u32,

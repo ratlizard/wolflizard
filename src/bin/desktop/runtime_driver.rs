@@ -541,10 +541,22 @@ impl GuiDriver {
         }
     }
 
+    pub(super) fn finish_guest_exit(&mut self) {
+        if self.guest_exit_reported {
+            return;
+        }
+        self.sync_save_files(true);
+        if let Some(reason) = self.runner.as_ref().and_then(super::guest_exit) {
+            eprintln!(
+                "[SYSTEMLESS] Guest exit {reason:?}. Total instructions: {}",
+                self.total_instructions
+            );
+        }
+        self.guest_exit_reported = true;
+    }
+
     pub(super) fn guest_requested_exit(&self) -> bool {
-        self.runner
-            .as_ref()
-            .is_some_and(FixtureRunner::halted_by_exit_to_shell)
+        self.runner.as_ref().and_then(super::guest_exit).is_some()
     }
 
     /// Wall-clock origin such that `tick_due_at(origin, now)` equals `guest_tick`.
@@ -776,14 +788,32 @@ impl GuiDriver {
                 // CPU batches share one presentation pass in render_frame.
                 // Keep audio callbacks serviced without repainting every window.
                 runner.mix_gui_audio_slice(batch_audio);
-                if let Some(steps) = service_pending_sound_work(
-                    runner,
-                    cpu_deadline,
-                    callback_budget(&mut host_now),
-                    total_steps,
-                    &mut reserved_sound_steps,
-                ) {
+                loop {
+                    let budget = callback_budget(&mut host_now);
+                    let Some(steps) = service_pending_sound_work(
+                        runner,
+                        cpu_deadline,
+                        budget,
+                        total_steps,
+                        &mut reserved_sound_steps,
+                    ) else {
+                        break;
+                    };
                     total_steps += steps;
+                    if !runner.has_active_sound_callback()
+                        || runner.is_halted()
+                        || total_steps >= budget
+                        || host_now() >= cpu_deadline
+                    {
+                        break;
+                    }
+                    if !safe_point(runner, &mut self.mouse_release_latch) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                if cancelled {
+                    break;
                 }
             }
             if !running || runner.is_ui_tracking_active() {
@@ -792,14 +822,29 @@ impl GuiDriver {
         }
 
         if !cancelled && audio_mixed < audio_samples {
-            if let Some(steps) = service_pending_sound_work(
-                runner,
-                cpu_deadline,
-                callback_budget(&mut host_now),
-                total_steps,
-                &mut reserved_sound_steps,
-            ) {
+            loop {
+                let budget = callback_budget(&mut host_now);
+                let Some(steps) = service_pending_sound_work(
+                    runner,
+                    cpu_deadline,
+                    budget,
+                    total_steps,
+                    &mut reserved_sound_steps,
+                ) else {
+                    break;
+                };
                 total_steps += steps;
+                if !runner.has_active_sound_callback()
+                    || runner.is_halted()
+                    || total_steps >= budget
+                    || host_now() >= cpu_deadline
+                {
+                    break;
+                }
+                if !safe_point(runner, &mut self.mouse_release_latch) {
+                    cancelled = true;
+                    break;
+                }
             }
         }
 
@@ -818,14 +863,32 @@ impl GuiDriver {
                 {
                     audio_mixed += chunk_audio;
                 }
-                if let Some(steps) = service_pending_sound_work(
-                    runner,
-                    cpu_deadline,
-                    callback_budget(&mut host_now),
-                    total_steps,
-                    &mut reserved_sound_steps,
-                ) {
+                loop {
+                    let budget = callback_budget(&mut host_now);
+                    let Some(steps) = service_pending_sound_work(
+                        runner,
+                        cpu_deadline,
+                        budget,
+                        total_steps,
+                        &mut reserved_sound_steps,
+                    ) else {
+                        break;
+                    };
                     total_steps += steps;
+                    if !runner.has_active_sound_callback()
+                        || runner.is_halted()
+                        || total_steps >= budget
+                        || host_now() >= cpu_deadline
+                    {
+                        break;
+                    }
+                    if !safe_point(runner, &mut self.mouse_release_latch) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                if cancelled {
+                    break;
                 }
             }
         }

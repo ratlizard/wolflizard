@@ -770,6 +770,10 @@ fn recorded_modal_filter_call(loaded: &mut PpcLoadedApp, record: u32) -> Recorde
 /// A GetNewDialog dialog with one OK button at local (12, 20, 32, 90),
 /// left with the import rebound to ModalDialog(filter, itemHit).
 fn modal_dialog_with_filter(filter: u32) -> (PpcLoadedApp, u32, u32) {
+    modal_dialog_with_button_type(filter, PPC_DIALOG_ITEM_BUTTON)
+}
+
+fn modal_dialog_with_button_type(filter: u32, item_type: u8) -> (PpcLoadedApp, u32, u32) {
     let pef = synthetic_pef_with_import(b"GetNewDialog");
     let mut loaded = load_pef_application(&pef).unwrap();
     let mut dlog = vec![0; 22];
@@ -778,7 +782,7 @@ fn modal_dialog_with_filter(filter: u32) -> (PpcLoadedApp, u32, u32) {
     }
     dlog[10] = 1;
     dlog[18..20].copy_from_slice(&128i16.to_be_bytes());
-    let ditl = make_test_ditl(&[make_test_ditl_item(12, 20, 32, 90, b"OK")]);
+    let ditl = make_test_ditl(&[make_test_ditl_item_typed(12, 20, 32, 90, item_type, b"OK")]);
     for (res_type, data) in [(*b"DLOG", dlog), (*b"DITL", ditl)] {
         let current_resource_refnum = *loaded.process_file_system.current_resource_file;
         loaded
@@ -1513,6 +1517,67 @@ fn hle_import_runner_constructs_new_dialog_from_native_arguments() {
         ppc_read_rect(&mut loaded.memory, dialog + 16),
         Some((0, 0, 140, 240))
     );
+}
+
+/// Icebreaker opens a full-screen plainDBox backdrop, then a CautionAlert in
+/// front of it; the backdrop's update FillRect must not paint over the alert.
+#[test]
+fn new_dialog_clips_windows_behind_out_of_their_vis_regions() {
+    let pef = synthetic_pef_with_import(b"NewDialog");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let scratch = PPC_DATA_BASE + 0x1000;
+    let backdrop_bounds = scratch;
+    let dialog_bounds = scratch + 8;
+    loaded.memory.add_region(scratch, vec![0; 64]);
+    ppc_write_rect(&mut loaded.memory, backdrop_bounds, 0, 0, 600, 800).unwrap();
+    loaded.cpu.gpr[3] = 0;
+    loaded.cpu.gpr[4] = backdrop_bounds;
+    loaded.cpu.gpr[5] = 0;
+    loaded.cpu.gpr[6] = 1;
+    loaded.cpu.gpr[7] = 2;
+    loaded.cpu.gpr[8] = u32::MAX;
+    loaded.cpu.gpr[9] = 0;
+    loaded.cpu.gpr[10] = 0;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::NewCWindow);
+    let backdrop = loaded.cpu.gpr[3];
+    assert_ne!(backdrop, 0);
+    let vis_rgn = loaded
+        .memory
+        .read_u32_be(backdrop + PPC_CGRAF_PORT_VIS_RGN_OFFSET)
+        .unwrap();
+    assert!(ppc_point_in_region(&mut loaded.memory, vis_rgn, 380, 600));
+
+    ppc_write_rect(&mut loaded.memory, dialog_bounds, 300, 340, 465, 685).unwrap();
+    let items = ppc_alloc_handle_with_bytes(
+        &mut loaded.memory,
+        test_heap_cursor!(loaded),
+        test_heap_limit!(loaded),
+        test_handles!(loaded),
+        &[0xff, 0xff],
+    );
+    loaded.cpu.gpr[3] = 0;
+    loaded.cpu.gpr[4] = dialog_bounds;
+    loaded.cpu.gpr[5] = 0;
+    loaded.cpu.gpr[6] = 1;
+    loaded.cpu.gpr[7] = 1;
+    loaded.cpu.gpr[8] = u32::MAX;
+    loaded.cpu.gpr[9] = 0;
+    loaded.cpu.gpr[10] = 0;
+    loaded
+        .memory
+        .write_u32_be(
+            ppc_parameter_area_slot_addr(loaded.cpu.gpr[1], PPC_NATIVE_PARAMETER_GPR_COUNT)
+                .unwrap(),
+            items,
+        )
+        .unwrap();
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::NewDialog);
+    assert_ne!(loaded.cpu.gpr[3], 0);
+
+    // The dialog's content is no longer visible through the backdrop port,
+    // while the rest of the backdrop still is.
+    assert!(!ppc_point_in_region(&mut loaded.memory, vis_rgn, 380, 600));
+    assert!(ppc_point_in_region(&mut loaded.memory, vis_rgn, 100, 100));
 }
 
 #[test]
@@ -9043,7 +9108,9 @@ fn hide_dialog_item_erases_a_visible_checkbox_and_moves_its_control_offscreen() 
     )
     .unwrap();
     let mut dlog = vec![0; 22];
-    dlog[4..6].copy_from_slice(&100i16.to_be_bytes());
+    // Below the 20-pixel menu bar, which windows cannot draw over.
+    dlog[0..2].copy_from_slice(&40i16.to_be_bytes());
+    dlog[4..6].copy_from_slice(&140i16.to_be_bytes());
     dlog[6..8].copy_from_slice(&200i16.to_be_bytes());
     dlog[10] = 1;
     dlog[18..20].copy_from_slice(&128i16.to_be_bytes());
@@ -10551,7 +10618,11 @@ fn popup_box_height_comes_from_the_font_not_a_short_control_rect() {
         control_handle,
         true,
     );
-    let (box_top, box_bottom) = ppc_popup_box_vertical_bounds(38, 50);
+    let (box_top, box_bottom) = ppc_popup_box_vertical_bounds(
+        38,
+        50,
+        (PPC_QD_TEXT_FONT_DEFAULT, PPC_QD_TEXT_SIZE_SYSTEM),
+    );
     let metrics = get_font_metrics(PPC_QD_TEXT_FONT_DEFAULT, PPC_QD_TEXT_SIZE_SYSTEM);
     assert_eq!(
         box_bottom - box_top,
@@ -10824,4 +10895,78 @@ fn dialog_select_tracks_popup_control_menu_until_release() {
         loaded.memory.read_u16_be(control + PPC_CONTROL_VALUE_OFFSET),
         Some(3)
     );
+}
+
+#[test]
+fn modal_dialog_tracks_push_button_until_release_and_allows_drag_cancel() {
+    assert_modal_button_tracking(PPC_DIALOG_ITEM_BUTTON);
+}
+
+#[test]
+fn modal_dialog_tracks_options_until_release_and_allows_drag_cancel() {
+    assert_modal_button_tracking(PPC_DIALOG_ITEM_CHECKBOX);
+    assert_modal_button_tracking(crate::dialog_manager::DIALOG_ITEM_RADIO);
+}
+
+fn assert_modal_button_tracking(item_type: u8) {
+    let (mut loaded, _, hit) = modal_dialog_with_button_type(0, item_type);
+    let click = modal_filter_mouse_down(80, 130);
+    let step = |loaded: &mut PpcLoadedApp, mouse_button, mouse_h| {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button,
+            mouse_v: 80,
+            mouse_h,
+            ..PpcInputSnapshot::default()
+        });
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = 0;
+        loaded.cpu.gpr[4] = hit;
+        loaded.run_with_hle_imports(64).result
+    };
+    loaded.set_event_queue([click]);
+    for (down, h) in [(true, 130), (true, 190), (false, 190)] {
+        assert!(matches!(step(&mut loaded, down, h), PpcRunResult::CycleLimit { .. }));
+        assert_eq!(loaded.memory.read_u16_be(hit), Some(0));
+    }
+    loaded.set_event_queue([click]);
+    for h in [130, 190, 130] {
+        assert!(matches!(step(&mut loaded, true, h), PpcRunResult::CycleLimit { .. }));
+    }
+    assert!(matches!(step(&mut loaded, false, 130), PpcRunResult::Halted { .. }));
+    assert_eq!(loaded.memory.read_u16_be(hit), Some(1));
+}
+
+#[test]
+fn modal_radio_uses_mouse_up_before_later_pointer_motion() {
+    for (release_h, live_h, expected) in [(190, 130, 0), (130, 190, 1)] {
+        let (mut loaded, _, hit) =
+            modal_dialog_with_button_type(0, crate::dialog_manager::DIALOG_ITEM_RADIO);
+        loaded.set_event_queue([modal_filter_mouse_down(80, 130)]);
+        for down in [true, false] {
+            if !down {
+                loaded.set_event_queue([PpcQueuedEvent {
+                    what: 2,
+                    ..modal_filter_mouse_down(80, release_h)
+                }]);
+            }
+            loaded.set_input_snapshot(PpcInputSnapshot {
+                mouse_button: down,
+                mouse_v: 80,
+                mouse_h: if down { 130 } else { live_h },
+                ..PpcInputSnapshot::default()
+            });
+            loaded.cpu.pc = loaded.entry_pc;
+            loaded.cpu.lr = PPC_HALT_PC;
+            loaded.cpu.gpr[3] = 0;
+            loaded.cpu.gpr[4] = hit;
+            let result = loaded.run_with_hle_imports(64).result;
+            if down || expected == 0 {
+                assert!(matches!(result, PpcRunResult::CycleLimit { .. }));
+            } else {
+                assert!(matches!(result, PpcRunResult::Halted { .. }));
+            }
+            assert_eq!(loaded.memory.read_u16_be(hit), Some(if down { 0 } else { expected }));
+        }
+    }
 }

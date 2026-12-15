@@ -2945,8 +2945,26 @@
             right: 1,
         };
         d.draw_rect(&mut cpu, &mut bus, &rect, ShapeOp::Paint);
-
         assert_eq!(bus.read_byte(screen_base), 7);
+
+        // Screen glyphs use the live palette without fetching the stale
+        // ColorSpec entries for each character drawn.
+        bus.write_byte(screen_base, 0);
+        bus.arm_access_watch(stale_ctab_ptr + 8, stale_ctab_ptr + 8 + 256 * 8);
+        d.draw_generic_shape(
+            &mut cpu,
+            &mut bus,
+            &rect,
+            ShapeOp::Glyph(0),
+            false,
+            |_, _| 255,
+        );
+        let hits = bus.take_access_watch().expect("armed ColorTable watch");
+        assert_eq!(bus.read_byte(screen_base), 7);
+        assert!(
+            hits.is_empty(),
+            "screen glyph accessed stale ColorTable: {hits:?}",
+        );
     }
 
     #[test]
@@ -8908,7 +8926,55 @@
     }
 
     #[test]
-    fn scroll_rect_rows_match_the_per_pixel_scroll() {
+    fn scroll_rect_on_an_eight_bit_screen_moves_classic_port_pixels() {
+        // A classic window on the 8-bit screen carries the screen's stride
+        // in portBits (the Powerball Manual's window has rowBytes $330).
+        // ScrollRect's EraseRgn of the vacated strip draws through those
+        // portBits like every other shape, so the port keeps that stride.
+        for (port_stride, dh, dv) in [(16, 3i16, 0i16), (16, 0, -1)] {
+            let (mut d, mut cpu, mut bus) = setup_with_port();
+            let base = bus.alloc(256);
+            let before: Vec<u8> = (1..=256).map(|index| (index % 254 + 1) as u8).collect();
+            bus.write_bytes(base, &before);
+            d.screen_mode = (base, 16, 16, 16, 8);
+            bus.write_long(0x0824, base);
+            let port = bus.read_long(bus.read_long(cpu.read_reg(Register::A5)));
+            d.current_port.with_mut(|current_port| *current_port = port);
+            bus.write_long(port + 2, base);
+            bus.write_word(port + 6, port_stride);
+            write_rect(&mut bus, port + 8, 0, 0, 16, 16);
+            let region = rect_rgn_handle(&mut bus);
+            bus.write_long(port + 24, region);
+            bus.write_long(port + 28, region);
+
+            let rect = bus.alloc(8);
+            write_rect(&mut bus, rect, 0, 0, 16, 16);
+            let update = rect_rgn_handle(&mut bus);
+            cpu.write_reg(Register::A7, TEST_SP);
+            bus.write_long(TEST_SP, update);
+            bus.write_word(TEST_SP + 4, dv as u16);
+            bus.write_word(TEST_SP + 6, dh as u16);
+            bus.write_long(TEST_SP + 8, rect);
+            assert!(d
+                .dispatch_quickdraw(true, 0x0EF, &mut cpu, &mut bus)
+                .unwrap()
+                .is_ok());
+
+            let after = bus.read_bytes(base, 256);
+            if dv == -1 {
+                assert_eq!(&after[..240], &before[16..]);
+                assert_eq!(read_rgn_bbox(&bus, update), (15, 0, 16, 16));
+            } else {
+                for (old, new) in before.chunks_exact(16).zip(after.chunks_exact(16)) {
+                    assert_eq!(&new[3..], &old[..13]);
+                }
+                assert_eq!(read_rgn_bbox(&bus, update), (0, 0, 16, 3));
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_rect_rows_match_a_per_pixel_copy() {
         // (top, left, bottom, right) within a 16x16 8-bit screen.
         let (top, left, bottom, right) = (1i16, 2i16, 15i16, 14i16);
         let (w, h) = ((right - left) as i32, (bottom - top) as i32);
@@ -8923,8 +8989,9 @@
                 }
                 let palette = std::array::from_fn(|i| [255 - i as u8; 3]);
                 bus.enable_outline_presentation(d.screen_mode, palette, 4);
-                let port = *d.current_port;
-                install_row_path_test_port(&mut d, &mut cpu, &mut bus, port, base, 0, 0);
+                let port = bus.read_long(bus.read_long(cpu.read_reg(Register::A5)));
+                let (vis, clip) = (rect_rgn_handle(&mut bus), rect_rgn_handle(&mut bus));
+                install_row_path_test_port(&mut d, &mut cpu, &mut bus, port, base, vis, clip);
                 TrapDispatcher::fb_draw_string(&mut bus, base, 16, 8, 16, 16, 3, 10, "ab", 3, 9);
                 TrapDispatcher::fb_draw_string(&mut bus, base, 16, 8, 16, 16, 6, 5, "c", 3, 9);
                 let rect = bus.alloc(8);
@@ -8932,14 +8999,14 @@
                 (d, cpu, bus, base, rect)
             };
             let (mut d, mut cpu, mut direct, base, rect) = setup();
-            let pattern = d.bk_pat;
             cpu.write_reg(Register::A7, TEST_SP);
             direct.write_long(TEST_SP, 0);
             direct.write_word(TEST_SP + 4, dv as u16);
             direct.write_word(TEST_SP + 6, dh as u16);
             direct.write_long(TEST_SP + 8, rect);
             assert!(d.dispatch_quickdraw(true, 0x0EF, &mut cpu, &mut direct).unwrap().is_ok());
-            // The per-pixel scroll ScrollRect used before the row path.
+            // A per-pixel copy carrying each pixel's detail. With a NIL
+            // updateRgn ScrollRect leaves the vacated area alone (BitMaps.a).
             let (_, _, mut oracle, _, _) = setup();
             let address = |row: i32, col: i32| base + (top as i32 + row) as u32 * 16 + (left as i32 + col) as u32;
             let mut raw = Vec::new();
@@ -8955,11 +9022,6 @@
                     let (src_row, src_col) = (row - dv as i32, col - dh as i32);
                     if (0..h).contains(&src_row) && (0..w).contains(&src_col) {
                         oracle.copy_saved_pixel(address(row, col), &saved, (src_row * w + src_col) as usize, |index| index);
-                    } else {
-                        let canvas_y = (top as i32 + row) as usize;
-                        let canvas_x = (left + col as i16) as usize;
-                        let black = pattern[canvas_y & 7] & (1 << (7 - (canvas_x & 7))) != 0;
-                        oracle.write_byte(address(row, col), if black { 0xFF } else { 0x00 });
                     }
                 }
             }
@@ -9138,6 +9200,36 @@
         u32,
         u32,
     ) {
+        text_on_presented_port_in(v, text, false)
+    }
+
+    /// `text_on_presented_port` drawn through the test's real GrafPort
+    /// rather than port 0, for traps such as ScrollRect that copy through
+    /// the current port's bits.
+    fn text_on_presented_test_port(
+        v: i16,
+        text: &str,
+    ) -> (
+        TrapDispatcher,
+        super::super::test_helpers::MockCpu,
+        MacMemoryBus,
+        u32,
+        u32,
+    ) {
+        text_on_presented_port_in(v, text, true)
+    }
+
+    fn text_on_presented_port_in(
+        v: i16,
+        text: &str,
+        real_port: bool,
+    ) -> (
+        TrapDispatcher,
+        super::super::test_helpers::MockCpu,
+        MacMemoryBus,
+        u32,
+        u32,
+    ) {
         const W: u16 = DIM_PORT_W;
         const H: u16 = DIM_PORT_H;
         let (mut d, mut cpu, mut bus) = setup_with_port();
@@ -9147,7 +9239,11 @@
         bus.fill_bytes(base, u32::from(W) * u32::from(H), 0);
         let palette = std::array::from_fn(|i| [255 - i as u8; 3]);
         bus.enable_outline_presentation(d.screen_mode, palette, 4);
-        let port = *d.current_port;
+        let port = if real_port {
+            bus.read_long(bus.read_long(cpu.read_reg(Register::A5)))
+        } else {
+            *d.current_port
+        };
         let pixmap = bus.alloc(50);
         let pixmap_handle = bus.alloc(4);
         write_pixmap_8(&mut bus, pixmap, base, W, H, 0);
@@ -9582,7 +9678,7 @@
         const H: usize = DIM_PORT_H as usize;
         const SCALE: usize = 4;
         let palette: [[u8; 3]; 256] = std::array::from_fn(|i| [255 - i as u8; 3]);
-        let (mut d, mut cpu, mut bus, base, _) = text_on_presented_port(16, "oar: $30.00");
+        let (mut d, mut cpu, mut bus, base, _) = text_on_presented_test_port(16, "oar: $30.00");
         let rect = Rect {
             top: 0,
             left: 0,
@@ -9692,8 +9788,12 @@
     ) {
         let rect_ptr = bus.alloc(8);
         write_rect(bus, rect_ptr, 0, 0, DIM_PORT_H as i16, right);
+        // ScrollRect erases the vacated strip only through updateRgn.
+        let update = bus.alloc(10);
+        let update_handle = bus.alloc(4);
+        make_rgn(bus, update, update_handle, 0, 0, 0, 0);
         cpu.write_reg(Register::A7, TEST_SP);
-        bus.write_long(TEST_SP, 0);
+        bus.write_long(TEST_SP, update_handle);
         bus.write_word(TEST_SP + 4, dv as u16);
         bus.write_word(TEST_SP + 6, dh as u16);
         bus.write_long(TEST_SP + 8, rect_ptr);
@@ -9716,7 +9816,7 @@
         };
         for text in ["oar: $30.00", "lll III |||"] {
             for (dh, dv) in [(1, 0), (0, 1), (-1, 0), (3, 0)] {
-                let (mut d, mut cpu, mut bus, base, _) = text_on_presented_port(16, text);
+                let (mut d, mut cpu, mut bus, base, _) = text_on_presented_test_port(16, text);
                 d.pn_mode = 11;
                 d.pn_pat = GRAY;
                 d.draw_rect(&mut cpu, &mut bus, &rect, ShapeOp::Paint);
@@ -10055,7 +10155,7 @@
         bus.fill_bytes(base, 256, 0);
         let palette = std::array::from_fn(|i| [255 - i as u8; 3]);
         bus.enable_outline_presentation(d.screen_mode, palette, 4);
-        let port = *d.current_port;
+        let port = bus.read_long(bus.read_long(cpu.read_reg(Register::A5)));
         let pixmap = install_row_path_test_port(&mut d, &mut cpu, &mut bus, port, base, 0, 0);
         let offscreen = bus.alloc(50);
         write_pixmap_8(&mut bus, offscreen, scratch, 16, 16, 0);
@@ -14845,6 +14945,86 @@
                 "CopyMask must choose the nearest destination color when no exact match exists"
             );
         }
+    }
+
+    #[test]
+    fn copymask_expands_bitmap_bits_using_current_port_colors() {
+        let (mut d, mut cpu, mut bus) = setup();
+        let port = bus.alloc(108);
+        d.current_port.with_mut(|current_port| *current_port = port);
+        bus.write_word(port + 6, 0xC000);
+        bus.write_word(port + 36, 0xFFFF); // Red foreground.
+        bus.write_word(port + 46, 0xFFFF); // Blue background.
+
+        let src_bits = bus.alloc(14);
+        let mask_bits = bus.alloc(14);
+        let dst_pixmap = bus.alloc(50);
+        let src_base = bus.alloc(2);
+        let mask_base = bus.alloc(2);
+        let dst_base = bus.alloc(8);
+        let ctab = bus.alloc(0x100 + 8 + 2 * 8);
+        let rect = bus.alloc(8);
+        write_color_table(
+            &mut bus,
+            ctab,
+            0x1111_1111,
+            &[(17, 0xFFFF, 0, 0), (42, 0, 0, 0xFFFF)],
+        );
+        write_bitmap_1bpp(&mut bus, src_bits, src_base, 2, (0, 0, 1, 4));
+        write_bitmap_1bpp(&mut bus, mask_bits, mask_base, 2, (0, 0, 1, 4));
+        write_pixmap_8(&mut bus, dst_pixmap, dst_base, 4, 2, ctab);
+        write_rect(&mut bus, rect, 0, 0, 1, 4);
+        bus.write_byte(src_base, 0b1010_0000);
+        bus.write_byte(mask_base, 0b1100_0000);
+        bus.write_long(dst_base, 0x0707_0707);
+        bus.write_long(TEST_SP, rect);
+        bus.write_long(TEST_SP + 4, rect);
+        bus.write_long(TEST_SP + 8, rect);
+        bus.write_long(TEST_SP + 12, dst_pixmap);
+        bus.write_long(TEST_SP + 16, mask_bits);
+        bus.write_long(TEST_SP + 20, src_bits);
+
+        let result = d.dispatch_quickdraw(true, 0x017, &mut cpu, &mut bus);
+        assert!(result.unwrap().is_ok());
+        assert_eq!(
+            bus.read_long(dst_base).to_be_bytes(),
+            [17, 42, 7, 7],
+            "CopyMask must apply both port colors and preserve the pixels outside the mask"
+        );
+    }
+
+    #[test]
+    fn copymask_draws_frames_from_a_bitmap_with_transposed_bounds() {
+        let (mut d, mut cpu, mut bus) = setup();
+        let src_bits = bus.alloc(14);
+        let mask_bits = bus.alloc(14);
+        let dst_bits = bus.alloc(14);
+        let src_base = bus.alloc(192);
+        let mask_base = bus.alloc(32);
+        let dst_base = bus.alloc(32);
+        write_bitmap_1bpp(&mut bus, src_bits, src_base, 2, (0, 0, 16, 96));
+        write_bitmap_1bpp(&mut bus, mask_bits, mask_base, 2, (0, 0, 16, 16));
+        write_bitmap_1bpp(&mut bus, dst_bits, dst_base, 2, (0, 0, 16, 16));
+
+        let src_rect = bus.alloc(8);
+        let frame_rect = bus.alloc(8);
+        write_rect(&mut bus, src_rect, 80, 0, 96, 16);
+        write_rect(&mut bus, frame_rect, 0, 0, 16, 16);
+        bus.write_word(src_base + 160, 0b1010_1111_0000_0000);
+        bus.write_word(mask_base, 0b1111_0000_0000_0000);
+        bus.write_word(dst_base, 0b0101_0101_0101_0101);
+        bus.write_long(TEST_SP, frame_rect);
+        bus.write_long(TEST_SP + 4, frame_rect);
+        bus.write_long(TEST_SP + 8, src_rect);
+        bus.write_long(TEST_SP + 12, dst_bits);
+        bus.write_long(TEST_SP + 16, mask_bits);
+        bus.write_long(TEST_SP + 20, src_bits);
+
+        let result = d.dispatch_quickdraw(true, 0x017, &mut cpu, &mut bus);
+        assert!(result.unwrap().is_ok());
+        assert_eq!(bus.read_word(dst_base), 0b1010_0101_0101_0101);
+        assert_eq!(bus.read_word(src_bits + 10), 16);
+        assert_eq!(bus.read_word(src_bits + 12), 96);
     }
 
     #[test]
@@ -22462,11 +22642,133 @@ fn copy_bits_converts_between_direct_color_depths() {
         );
     }
 
+    /// A classic GrafPort whose portBits address a 16x16 8-bit screen, with
+    /// every pixel distinct, ready for `scroll_classic_port`.
+    fn classic_port_on_deep_screen(
+        clip: (i16, i16, i16, i16),
+    ) -> (TrapDispatcher, super::super::test_helpers::MockCpu, MacMemoryBus, u32, u32) {
+        let (mut d, cpu, mut bus) = setup_with_port();
+        let base = bus.alloc(256);
+        d.screen_mode = (base, 16, 16, 16, 8);
+        bus.write_long(0x0824, base);
+        for i in 0..256u32 {
+            bus.write_byte(base + i, (i % 250 + 3) as u8);
+        }
+        let port = bus.read_long(bus.read_long(cpu.read_reg(Register::A5)));
+        d.current_port.with_mut(|current_port| *current_port = port);
+        bus.write_long(port + 2, base);
+        bus.write_word(port + 6, 16);
+        write_rect(&mut bus, port + 8, 0, 0, 16, 16);
+        write_rect(&mut bus, port + 16, 0, 0, 16, 16);
+        let vis = bus.alloc(10);
+        let vis_handle = bus.alloc(4);
+        make_rgn(&mut bus, vis, vis_handle, 0, 0, 16, 16);
+        bus.write_long(port + 24, vis_handle);
+        let clip_rgn = bus.alloc(10);
+        let clip_handle = bus.alloc(4);
+        make_rgn(&mut bus, clip_rgn, clip_handle, clip.0, clip.1, clip.2, clip.3);
+        bus.write_long(port + 28, clip_handle);
+        let update = bus.alloc(10);
+        let update_handle = bus.alloc(4);
+        make_rgn(&mut bus, update, update_handle, 0, 0, 0, 0);
+        (d, cpu, bus, base, update_handle)
+    }
+
+    fn scroll_classic_port(
+        d: &mut TrapDispatcher,
+        cpu: &mut super::super::test_helpers::MockCpu,
+        bus: &mut MacMemoryBus,
+        update_handle: u32,
+        dh: i16,
+        dv: i16,
+    ) {
+        let rect_ptr = bus.alloc(8);
+        write_rect(bus, rect_ptr, 0, 0, 16, 16);
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, update_handle);
+        bus.write_word(TEST_SP + 4, dv as u16);
+        bus.write_word(TEST_SP + 6, dh as u16);
+        bus.write_long(TEST_SP + 8, rect_ptr);
+        assert!(d
+            .dispatch_quickdraw(true, 0x0EF, cpu, bus)
+            .unwrap()
+            .is_ok());
+        assert_eq!(cpu.read_reg(Register::A7), TEST_SP + 12);
+    }
+
+    #[test]
+    fn scroll_rect_moves_whole_pixels_of_a_classic_port_on_a_deep_screen() {
+        // A classic GrafPort can address an 8-bit screen (NewWindow under
+        // Color QuickDraw). ScrollRect is CopyBits within portBits
+        // (BitMaps.a), so it moves 8-bit pixels across the whole rect; it
+        // must not treat the bytes as 1-bit pixels (the Powerball Manual
+        // scrolled only a 74-pixel stripe and mixed its colours).
+        let (mut d, mut cpu, mut bus, base, update) = classic_port_on_deep_screen((0, 0, 16, 16));
+        let before = bus.read_bytes(base, 256);
+        scroll_classic_port(&mut d, &mut cpu, &mut bus, update, 0, -1);
+        let after = bus.read_bytes(base, 256);
+        assert_eq!(&after[..240], &before[16..], "every row moves up one whole row");
+        assert_eq!(read_rgn_bbox(&bus, update), (15, 0, 16, 16));
+        assert!(
+            after[240..].iter().all(|&pixel| pixel == after[240]),
+            "the vacated row is erased: {:?}",
+            &after[240..]
+        );
+
+        let (mut d, mut cpu, mut bus, base, update) = classic_port_on_deep_screen((0, 0, 16, 16));
+        scroll_classic_port(&mut d, &mut cpu, &mut bus, update, 3, 0);
+        let after = bus.read_bytes(base, 256);
+        for row in 0..16 {
+            let row = row * 16;
+            assert_eq!(
+                &after[row + 3..row + 16],
+                &before[row..row + 13],
+                "row {} moves right three pixels",
+                row / 16
+            );
+        }
+        assert_eq!(read_rgn_bbox(&bus, update), (0, 0, 16, 3));
+    }
+
+    #[test]
+    fn scroll_rect_stays_inside_the_clip_region() {
+        // srcRgn := srcRect ∩ visRgn ∩ clipRgn; pixels outside it neither
+        // move nor erase, and updateRgn is srcRgn minus the moved copy.
+        // BitMaps.a ScrollRect.
+        let (mut d, mut cpu, mut bus, base, update) = classic_port_on_deep_screen((0, 0, 16, 8));
+        let before = bus.read_bytes(base, 256);
+        scroll_classic_port(&mut d, &mut cpu, &mut bus, update, 0, -2);
+        let after = bus.read_bytes(base, 256);
+        for row in 0..16usize {
+            let at = row * 16;
+            assert_eq!(&after[at + 8..at + 16], &before[at + 8..at + 16], "row {row} right half");
+            if row < 14 {
+                assert_eq!(&after[at..at + 8], &before[at + 32..at + 40], "row {row} left half");
+            }
+        }
+        assert_eq!(read_rgn_bbox(&bus, update), (14, 0, 16, 8));
+    }
+
+    #[test]
+    fn scroll_rect_without_a_delta_empties_the_update_region() {
+        // BitMaps.a ABORT: dh = dv = 0 scrolls nothing and empties updateRgn.
+        let (mut d, mut cpu, mut bus, base, update) = classic_port_on_deep_screen((0, 0, 16, 16));
+        let rgn = bus.read_long(update);
+        write_rect(&mut bus, rgn + 2, 1, 1, 5, 5);
+        let before = bus.read_bytes(base, 256);
+        scroll_classic_port(&mut d, &mut cpu, &mut bus, update, 0, 0);
+        assert_eq!(bus.read_bytes(base, 256), before);
+        let (top, left, bottom, right) = read_rgn_bbox(&bus, update);
+        assert!(top >= bottom || left >= right, "updateRgn is empty");
+    }
+
     #[test]
     fn test_scroll_rect_update_rgn_clamps_oversize_vertical_delta() {
         // IM:I I-178: updateRgn is the vacated area. For |dv| >= rect height,
         // the full rect is vacated, so updateRgn bbox should equal r.
-        let (mut d, mut cpu, mut bus) = setup();
+        let (mut d, mut cpu, mut bus) = setup_with_port();
+        let port = bus.read_long(bus.read_long(cpu.read_reg(Register::A5)));
+        d.current_port.with_mut(|current_port| *current_port = port);
         let rect_ptr = 0x300200u32;
         let rgn_ptr = 0x300300u32;
         let rgn_handle = 0x300400u32;
@@ -31402,6 +31704,66 @@ fn copy_bits_converts_between_direct_color_depths() {
         assert_eq!(cpu.read_reg(Register::A7), sp_pre);
     }
 
+    #[test]
+    fn setdeskcpat_repaints_exposed_pixels_and_restores_binary_pattern() {
+        let (mut d, mut cpu, mut bus) = setup_with_port();
+        let (base, stride) = setup_polygon_surface(&mut d, &mut bus);
+        bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 8);
+        d.menu_bar_hidden = false;
+        d.fullscreen_locked = false;
+        d.front_window = 0;
+        d.window_list.replace(vec![]);
+        bus.fill_bytes(base, stride * 64, 42);
+        d.device_clut.replace([[0xFFFF; 3]; 256]);
+        d.device_clut.set_entry(7, [0xFFFF, 0, 0]);
+        d.device_clut.set_entry(9, [0, 0, 0]);
+        let handle = make_pixpat_handle(&mut bus, [0xAA; 8]);
+        let rgb = bus.alloc(6);
+        bus.write_long(rgb, 0xFFFF_0000);
+        bus.write_word(rgb + 4, 0);
+        bus.write_long(TEST_SP, rgb);
+        bus.write_long(TEST_SP + 4, handle);
+        d.dispatch_quickdraw(true, 0x20D, &mut cpu, &mut bus).unwrap().unwrap();
+
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, handle);
+        d.dispatch_quickdraw(true, 0x247, &mut cpu, &mut bus).unwrap().unwrap();
+        assert_eq!(cpu.read_reg(Register::A7), TEST_SP + 4);
+        let pixel = base + stride * 8;
+        assert_eq!(bus.read_byte(pixel - 1), 42, "menu bar");
+        assert_eq!(bus.read_word(pixel), 0x0707, "solid red desktop");
+        bus.write_word(pixel, 0);
+        d.fill_theme_desktop_rect(&mut bus, 8, 0, 9, 2);
+        assert_eq!(bus.read_word(pixel), 0x0707, "newly exposed area");
+
+        bus.write_bytes(0x0A3C, &[0x80; 8]); // DeskPattern
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, 0);
+        d.dispatch_quickdraw(true, 0x247, &mut cpu, &mut bus).unwrap().unwrap();
+        assert_eq!(bus.read_word(pixel), 0x0900, "one black bit followed by white");
+        assert_eq!(bus.read_byte(pixel - 1), 42);
+    }
+
+    #[test]
+    fn setdeskcpat_tiles_color_resource_at_screen_origin() {
+        let (mut d, mut cpu, mut bus) = setup_with_port();
+        let base = bus.alloc(8 * 4 * 8);
+        d.screen_mode = (base, 32, 8, 8, 32);
+        d.menu_bar_hidden = false;
+        d.fullscreen_locked = false;
+        d.front_window = 0;
+        d.window_list.replace(vec![]);
+        bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 1);
+        let handle = make_raw_color_pixpat_handle(&mut bus);
+        bus.write_long(TEST_SP, handle);
+        d.dispatch_quickdraw(true, 0x247, &mut cpu, &mut bus).unwrap().unwrap();
+        assert_eq!(bus.read_long(base + 32), 0x00000033);
+        assert_eq!(bus.read_long(base + 64), 0x00110000);
+        bus.write_long(base + 64 + 20, 0);
+        d.fill_theme_desktop_rect(&mut bus, 2, 5, 3, 6);
+        assert_eq!(bus.read_long(base + 64 + 20), 0x00002200);
+    }
+
     // SetDeskCPat ($AA47) — Window Manager Tool-bit Pascal PROCEDURE
     // per IM:V 1986 p. V-210. Five successive SetDeskCPat(NIL)
     // dispatches must each pop their 4-byte PixPatHandle argument and
@@ -32108,4 +32470,191 @@ fn copy_bits_converts_between_direct_color_depths() {
         assert_eq!(bus.read_byte(callback_sp + 8), 1); // paint verb
         let rect = bus.read_long(callback_sp + 4);
         assert_eq!(read_rect(&bus, rect), (2, 3, 6, 7));
+    }
+
+    #[test]
+    fn ctab_handles_decode_identically_8bpp_matches_full_clut_resolution() {
+        let (mut d, mut cpu, mut bus) = setup_with_port();
+        let write_ctab = |bus: &mut MacMemoryBus,
+                          handle: u32,
+                          ptr: u32,
+                          seed: u32,
+                          flags: u16,
+                          entries: &[(u16, [u16; 3])]| {
+            bus.write_long(handle, ptr);
+            bus.write_long(ptr, seed);
+            bus.write_word(ptr + 4, flags);
+            bus.write_word(ptr + 6, (entries.len() - 1) as u16);
+            for (i, &(value, rgb)) in entries.iter().enumerate() {
+                let off = ptr + 8 + (i as u32) * 8;
+                bus.write_word(off, value);
+                bus.write_word(off + 2, rgb[0]);
+                bus.write_word(off + 4, rgb[1]);
+                bus.write_word(off + 6, rgb[2]);
+            }
+        };
+
+        let base_entries: Vec<(u16, [u16; 3])> = (0u16..4)
+            .map(|i| (i, [i * 0x4000, 0xFFFF - i * 0x3000, i * 0x2000]))
+            .collect();
+        let device_alt_values: Vec<(u16, [u16; 3])> = base_entries
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, rgb))| ((i as u16) ^ 0x00FF, rgb))
+            .collect();
+        let mut diff_rgb = base_entries.clone();
+        diff_rgb[2].1[1] ^= 0x0001;
+        let mut swapped_values = base_entries.clone();
+        swapped_values[1].0 = 2;
+        swapped_values[2].0 = 1;
+
+        let h_dev_a = 0x320000;
+        let h_dev_b = 0x320004;
+        let h_dev_alias = 0x320008;
+        let h_dev_diff = 0x32000C;
+        let h_img_a = 0x320010;
+        let h_img_b = 0x320014;
+        let h_img_swapped = 0x320018;
+        let h_short = 0x32001C;
+        let h_null_ptr = 0x320020;
+
+        write_ctab(&mut bus, h_dev_a, 0x321000, 100, 0x8000, &base_entries);
+        write_ctab(&mut bus, h_dev_b, 0x321100, 101, 0x8000, &device_alt_values);
+        bus.write_long(h_dev_alias, 0x321000);
+        write_ctab(&mut bus, h_dev_diff, 0x321200, 100, 0x8000, &diff_rgb);
+        write_ctab(&mut bus, h_img_a, 0x321300, 102, 0x0000, &base_entries);
+        write_ctab(&mut bus, h_img_b, 0x321400, 103, 0x0000, &base_entries);
+        write_ctab(&mut bus, h_img_swapped, 0x321500, 104, 0x0000, &swapped_values);
+        write_ctab(&mut bus, h_short, 0x321600, 105, 0x8000, &base_entries[..3]);
+        bus.write_long(h_null_ptr, 0);
+
+        // Same handle and shared pointer fast paths.
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_dev_a, h_dev_a, false), Some(true));
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_dev_a, h_dev_alias, false), Some(true));
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, 0, 0, false), Some(true));
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_null_ptr, h_null_ptr, false), Some(false));
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, 0, h_null_ptr, false), Some(false));
+
+        // Device-vs-device ignores ColorSpec.value, detects RGB differences.
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_dev_a, h_dev_b, false), Some(true));
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_dev_a, h_dev_diff, false), None);
+
+        // Image-vs-image matches identical tables and rejects reordered values.
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_img_a, h_img_b, false), Some(true));
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_img_a, h_img_swapped, false), None);
+
+        // Mixed device-vs-image requires identity ColorSpec.value and matching RGB.
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_dev_a, h_img_a, false), Some(true));
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_img_a, h_dev_b, false), Some(true));
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_dev_a, h_img_swapped, false), None);
+
+        // Different entry counts fall back to full CLUT resolution.
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_dev_a, h_short, false), None);
+
+        // Unmapped handles still return known=false rather than claiming provenance.
+        let unmapped_handle = bus.ram_size() + 0x1000;
+        assert_eq!(
+            d.ctab_handles_decode_identically_8bpp(&bus, unmapped_handle, unmapped_handle, false),
+            Some(false)
+        );
+
+        // Screen destination with dst_handle=0 resolves through main_gdevice_handle.
+        let gdevice_handle = 0x320040;
+        let gdevice_ptr = 0x322000;
+        let gd_pmap_handle = 0x320044;
+        let gd_pmap_ptr = 0x322100;
+        bus.write_long(gdevice_handle, gdevice_ptr);
+        bus.write_long(gdevice_ptr + 22, gd_pmap_handle);
+        bus.write_long(gd_pmap_handle, gd_pmap_ptr);
+        bus.write_long(gd_pmap_ptr + 42, h_dev_b);
+        d.main_gdevice_handle = gdevice_handle;
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_dev_a, 0, true), Some(true));
+        assert_eq!(d.ctab_handles_decode_identically_8bpp(&bus, h_dev_diff, 0, true), None);
+
+        // End-to-end transparent CopyBits (mode 36) with identical 8bpp tables
+        // declines RowCopy and must still lazily decode CLUTs to skip bg color.
+        let src_pixmap = 0x323000;
+        let dst_pixmap = 0x323100;
+        let src_base = 0x324000;
+        let dst_base = 0x324100;
+        let src_rect = 0x324200;
+        let dst_rect = 0x324210;
+        write_pixmap_8(&mut bus, src_pixmap, src_base, 4, 1, h_img_a);
+        write_pixmap_8(&mut bus, dst_pixmap, dst_base, 4, 1, h_img_b);
+        bus.write_bytes(src_base, &[1, 2, 3, 2]);
+        bus.write_bytes(dst_base, &[9, 9, 9, 9]);
+        write_rect(&mut bus, src_rect, 0, 0, 1, 4);
+        write_rect(&mut bus, dst_rect, 0, 0, 1, 4);
+        // Set port backColor to entry 2's RGB so pixel 2 is transparent.
+        let port = *d.current_port;
+        d.port_draw_states.remove(&port);
+        d.bg_color = (
+            base_entries[2].1[0],
+            base_entries[2].1[1],
+            base_entries[2].1[2],
+        );
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, 0); // maskRgn
+        bus.write_word(TEST_SP + 4, 36); // transparent mode
+        bus.write_long(TEST_SP + 6, dst_rect);
+        bus.write_long(TEST_SP + 10, src_rect);
+        bus.write_long(TEST_SP + 14, dst_pixmap);
+        bus.write_long(TEST_SP + 18, src_pixmap);
+        d.dispatch_quickdraw(true, 0x0EC, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.read_bytes(dst_base, 4), vec![1, 9, 3, 9]);
+
+        // Distinct RGB tables under the explicit-palette exception and under
+        // the device-to-screen exception must preserve raw indices through the
+        // RowCopy/Indexed8Scaling fast path (even with horizontal scaling) and
+        // still fall back cleanly without conflating the exception with
+        // ctab_handles_decode_identically_8bpp.
+        assert_eq!(
+            d.ctab_handles_decode_identically_8bpp(&bus, h_dev_a, h_dev_diff, false),
+            None
+        );
+        // 1) Explicit-palette exception with distinct RGB tables and 2:1 horizontal shrink.
+        let src_scale_base = 0x325000;
+        let dst_scale_base = 0x325100;
+        write_pixmap_8(&mut bus, src_pixmap, src_scale_base, 4, 1, h_dev_a);
+        write_pixmap_8(&mut bus, dst_pixmap, dst_scale_base, 2, 1, h_dev_diff);
+        bus.write_bytes(src_scale_base, &[0, 1, 2, 3]);
+        bus.write_bytes(dst_scale_base, &[9, 9]);
+        write_rect(&mut bus, src_rect, 0, 0, 1, 4);
+        write_rect(&mut bus, dst_rect, 0, 0, 1, 2);
+        d.explicit_palette_ctabs.insert(h_dev_a);
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, 0);
+        bus.write_word(TEST_SP + 4, 0); // srcCopy
+        bus.write_long(TEST_SP + 6, dst_rect);
+        bus.write_long(TEST_SP + 10, src_rect);
+        bus.write_long(TEST_SP + 14, dst_pixmap);
+        bus.write_long(TEST_SP + 18, src_pixmap);
+        d.dispatch_quickdraw(true, 0x0EC, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        let explicit_shrunk = bus.read_bytes(dst_scale_base, 2);
+        assert_eq!(explicit_shrunk, vec![1, 3]);
+        d.explicit_palette_ctabs.remove(&h_dev_a);
+
+        // 2) Device-to-screen fade exception with distinct RGB tables (h_dev_a vs screen's h_dev_diff).
+        bus.write_long(gd_pmap_ptr + 42, h_dev_diff);
+        write_pixmap_8(&mut bus, src_pixmap, src_scale_base, 4, 1, h_dev_a);
+        write_pixmap_8(&mut bus, dst_pixmap, dst_scale_base, 2, 1, 0);
+        bus.write_bytes(src_scale_base, &[0, 1, 2, 3]);
+        bus.write_bytes(dst_scale_base, &[9, 9]);
+        d.screen_palette_fade_active = true;
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, 0);
+        bus.write_word(TEST_SP + 4, 0); // srcCopy
+        bus.write_long(TEST_SP + 6, dst_rect);
+        bus.write_long(TEST_SP + 10, src_rect);
+        bus.write_long(TEST_SP + 14, dst_pixmap);
+        bus.write_long(TEST_SP + 18, src_pixmap);
+        d.dispatch_quickdraw(true, 0x0EC, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.read_bytes(dst_scale_base, 2), explicit_shrunk);
+        d.screen_palette_fade_active = false;
     }

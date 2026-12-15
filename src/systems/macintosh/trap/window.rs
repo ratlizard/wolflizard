@@ -190,11 +190,9 @@ impl super::TrapDispatcher {
     }
 
     fn drag_region_local_mouse(
-        &self,
-        bus: &MacMemoryBus,
+        (global_v, global_h): (i16, i16),
         port_bounds_origin: (i16, i16),
     ) -> (i16, i16) {
-        let (global_v, global_h) = self.window_tracking_mouse_pos(bus);
         (
             global_v.wrapping_add(port_bounds_origin.0),
             global_h.wrapping_add(port_bounds_origin.1),
@@ -467,8 +465,13 @@ impl super::TrapDispatcher {
         use_drag_pattern: bool,
     ) -> Result<()> {
         if let Some(mut tracking) = self.region_tracking.take() {
-            let mouse = self.drag_region_local_mouse(bus, tracking.port_bounds_origin);
-            if self.window_tracking_button_down(bus) {
+            let down = self.window_tracking_button_down(bus);
+            let mut global = self.window_tracking_mouse_pos(bus);
+            if !down {
+                global = self.take_window_release_point(global);
+            }
+            let mouse = Self::drag_region_local_mouse(global, tracking.port_bounds_origin);
+            if down {
                 self.refresh_region_drag_outline(bus, &mut tracking, mouse);
                 cpu.write_reg(Register::A7, tracking.stack_ptr);
                 self.enter_drag_region_callbacks(cpu, bus, &mut tracking);
@@ -481,9 +484,6 @@ impl super::TrapDispatcher {
             }
             Self::offset_dragged_region(bus, &mut tracking, mouse);
             self.restore_window_drag_outline_pixels(bus, &tracking.outline_saved_pixels);
-            if let Some(index) = self.event_queue.iter().position(|event| event.what == 2) {
-                self.event_queue.remove(index);
-            }
             let result = if Self::point_in_rect(mouse.0, mouse.1, tracking.slop_rect) {
                 let (delta_v, delta_h) = Self::drag_region_offset(
                     mouse,
@@ -558,7 +558,7 @@ impl super::TrapDispatcher {
             last_callback_tick: None,
             outline_runs: Self::region_frame_runs(bus, region_handle, original_outline_rect),
         };
-        let mouse = self.drag_region_local_mouse(bus, port_bounds_origin);
+        let mouse = Self::drag_region_local_mouse((global_v, global_h), port_bounds_origin);
         self.refresh_region_drag_outline(bus, &mut tracking, mouse);
         self.region_tracking = Some(tracking);
         cpu.write_reg(Register::A7, sp);
@@ -1542,8 +1542,8 @@ impl super::TrapDispatcher {
         }
         let window_valid =
             self.window_list.contains(&window_ptr) && self.window_visible(bus, window_ptr);
-        let mouse = self.window_tracking_mouse_pos(bus);
-        let down = self.window_tracking_button_down(bus) && window_valid;
+        let (down, mouse) = self.go_away_tracking_state(bus);
+        let down = down && window_valid;
         let ask = window_valid && !toggle && mouse != definition.tested;
         if !down && !toggle && !ask {
             // Mouse-up belongs to TrackGoAway's private loop rather than the
@@ -2537,6 +2537,32 @@ impl super::TrapDispatcher {
                 && self.has_unmatched_queued_mouse_down())
     }
 
+    // A custom WDEF may need several callbacks to test and unhighlight
+    // the close box. Keep mouseUp queued until TrackGoAway finishes.
+    fn go_away_tracking_state(&self, bus: &MacMemoryBus) -> (bool, (i16, i16)) {
+        // A second press can restore MBState before the tracker resumes.
+        // Use the same first mouseUp that completion will consume, even
+        // when the initiating mouseDown is still queued.
+        if let Some(event) = self.event_queue.iter().find(|event| event.what == 2) {
+            return (false, (event.where_v, event.where_h));
+        }
+        (
+            self.window_tracking_button_down(bus),
+            self.window_tracking_mouse_pos(bus),
+        )
+    }
+
+    // Window and region trackers own the release. The live pointer can
+    // already have moved again by the time the tracking trap resumes.
+    fn take_window_release_point(&mut self, fallback: (i16, i16)) -> (i16, i16) {
+        self.event_queue
+            .iter()
+            .position(|event| event.what == 2)
+            .and_then(|index| self.event_queue.remove(index))
+            .map(|event| (event.where_v, event.where_h))
+            .unwrap_or(fallback)
+    }
+
     pub(super) fn window_tracking_mouse_pos(&self, bus: &MacMemoryBus) -> (i16, i16) {
         let v = bus.read_word(crate::memory::globals::addr::MOUSE_LOC2) as i16;
         let h = bus.read_word(crate::memory::globals::addr::MOUSE_LOC2 + 2) as i16;
@@ -2839,16 +2865,7 @@ impl super::TrapDispatcher {
         bus: &mut MacMemoryBus,
         rect: (i16, i16, i16, i16),
     ) {
-        // The standard WDEF toggles the close box with an XOR mask. Expanding
-        // by one feeds the exact glyph bounds through invert_button_rect,
-        // whose edge inset is otherwise intended for dialog buttons.
-        self.invert_button_rect(
-            bus,
-            rect.0.saturating_sub(1),
-            rect.1.saturating_sub(1),
-            rect.2.saturating_add(1),
-            rect.3.saturating_add(1),
-        );
+        self.invert_rect_exact(bus, rect.0, rect.1, rect.2, rect.3);
     }
 
     fn window_uses_save_under(&self, proc_id: i16) -> bool {
@@ -3792,7 +3809,8 @@ impl super::TrapDispatcher {
 
     /// Redraw dirty visible windows that have a picture installed through
     /// SetWindowPic, then leave ordinary dirty windows for update-event
-    /// delivery.
+    /// delivery. Picture redraws are internal to the Window Manager, so
+    /// they also run when the application masks ordinary update events.
     ///
     /// CheckUpdate ($A911)
     /// Scans windows from front to back; it redraws a dirty window whose
@@ -3804,6 +3822,7 @@ impl super::TrapDispatcher {
         &mut self,
         cpu: &mut C,
         bus: &mut MacMemoryBus,
+        stops_at_ordinary_update: bool,
     ) -> Option<u32> {
         let windows = self.window_list.to_vec();
         for window in windows {
@@ -3812,7 +3831,10 @@ impl super::TrapDispatcher {
             }
             let picture = bus.read_long(window + Self::WINDOW_PIC_OFFSET);
             if picture == 0 || bus.read_long(picture) == 0 {
-                return Some(window);
+                if stops_at_ordinary_update {
+                    return Some(window);
+                }
+                continue;
             }
 
             let old_port = *self.current_port;
@@ -5068,9 +5090,8 @@ impl super::TrapDispatcher {
         // Inside Macintosh Volume I, I-276: titleHandle is a StringHandle.
         Self::set_title_handle(bus, window_ptr, &encode_mac_roman_lossy(wind_title));
 
-        // Window creation initializes the port as the current drawing target.
-        // Individual NewWindow/NewCWindow callers restore the previous port
-        // for the System 7.5.3 hidden/backmost cases that preserve it.
+        // OpenPort/OpenCPort make the new port current. The NewWindow family
+        // traps restore the caller's port afterwards, as NewWindowCommon does.
         self.set_current_port_state(bus, cpu, window_ptr, Some(gd_handle));
 
         // If the previous front window was a document-style window,
@@ -5101,35 +5122,6 @@ impl super::TrapDispatcher {
         } else {
             self.hidden_fullscreen_windows.remove(&window_ptr);
         }
-        let fullscreen_visible = visible && fullscreen;
-        if fullscreen_visible {
-            // Real full-screen game windows start from an erased content area
-            // using the Window Manager desktop/background. In Systemless's
-            // explicit kiosk mode the Mac menu bar/desktop is suppressed, so
-            // exposed areas should stay on the black host stage rather than
-            // flash the classic white desktop. When callers opt into the menu
-            // bar, keep the normal Mac white background.
-            Self::fb_fill_rect(
-                bus,
-                effective_screen_base,
-                pm_row_bytes,
-                pixel_depth,
-                screen_w as i16,
-                screen_h as i16,
-                0,
-                0,
-                screen_h as i16,
-                screen_w as i16,
-                self.menu_bar_hidden,
-            );
-
-            // Keep the initial update region pending. Applications are
-            // allowed to defer their first frame until they receive the
-            // updateEvt generated by NewWindow, including for full-screen
-            // windows that omit standard document chrome.
-            // Inside Macintosh Volume I (1985), p. I-281.
-        }
-
         eprintln!(
             "[WINDOW] CGrafWindow: window=${:08X} pixmap=${:08X} bounds=({},{},{},{}) goAway={}",
             window_ptr, pixmap, wind_top, wind_left, wind_bottom, wind_right, go_away_flag
@@ -5211,19 +5203,6 @@ impl super::TrapDispatcher {
         }
     }
 
-    /// Paint the newly exposed content of a visible window with its
-    /// background pattern after its final z-order has been established.
-    ///
-    /// The Window Manager's PaintOne operation draws the frame, erases the
-    /// exposed content with the window background pattern, and adds that
-    /// content to updateRgn (Inside Macintosh Volume I, pp. I-278, I-296).
-    /// NewWindow then reports an update event for the whole content area
-    /// (pp. I-282..I-283).  The erase matters even when an application draws
-    /// immediately instead of waiting for that event: transparent QuickDraw
-    /// text modes preserve the destination outside their glyphs.
-    ///
-    /// Full-screen windows are initialized separately above because kiosk
-    /// mode deliberately uses a black stage instead of the classic desktop.
     /// A revealed window's content is erased by PaintOne, which erases the
     /// content region (Inside Macintosh Volume I, I-296). For a window whose
     /// application WDEF has yet to run its wCalcRgns that region is still
@@ -5244,6 +5223,20 @@ impl super::TrapDispatcher {
         }
     }
 
+    /// Paint the newly exposed content of a visible window with its
+    /// background pattern after its final z-order has been established.
+    ///
+    /// The Window Manager's PaintOne operation draws the frame, erases the
+    /// exposed content with the window background pattern, and adds that
+    /// content to updateRgn (Inside Macintosh Volume I, pp. I-278, I-296).
+    /// NewWindow then reports an update event for the whole content area
+    /// (pp. I-282..I-283).  The erase matters even when an application draws
+    /// immediately instead of waiting for that event: transparent QuickDraw
+    /// text modes preserve the destination outside their glyphs.
+    ///
+    /// A frontmost full-screen window uses the initial stage color. A
+    /// full-screen window behind other windows uses the same clipped erase
+    /// as smaller windows so it preserves the content in front of it.
     fn paint_new_window_content<C: CpuOps>(
         &mut self,
         bus: &mut MacMemoryBus,
@@ -5251,14 +5244,34 @@ impl super::TrapDispatcher {
         window_ptr: u32,
         visible: bool,
     ) {
-        if !visible || !self.window_original_pixmaps.contains_key(&window_ptr) {
+        if !visible {
             return;
         }
+        let Some(&pixmap_handle) = self.window_original_pixmaps.get(&window_ptr) else {
+            return;
+        };
 
-        if self.window_covers_screen(bus, window_ptr) {
-            return;
+        if self.window_covers_screen(bus, window_ptr)
+            && self.frontmost_visible_window_in_list(bus) == window_ptr
+        {
+            let (_, row_bytes, width, height, depth) = self.screen_mode;
+            let base = Self::offscreen_pixmap_base_ptr(bus, bus.read_long(pixmap_handle));
+            Self::fb_fill_rect(
+                bus,
+                base,
+                row_bytes,
+                depth,
+                width as i16,
+                height as i16,
+                0,
+                0,
+                height as i16,
+                width as i16,
+                self.menu_bar_hidden,
+            );
+        } else {
+            self.erase_window_port_content(bus, cpu, window_ptr, None);
         }
-        self.erase_window_port_content(bus, cpu, window_ptr, None);
     }
 
     fn window_covers_screen(&self, bus: &MacMemoryBus, window_ptr: u32) -> bool {
@@ -5269,10 +5282,9 @@ impl super::TrapDispatcher {
 
     /// ShowWindow and ShowHide reveal a hidden window through PaintOne, which
     /// erases its content (Inside Macintosh Volume I, pp. I-285, I-296).
-    /// Window creation only fills a full-screen window's stage when the
-    /// window starts visible, so a full-screen backdrop created hidden (such
-    /// as MegaPong's WIND 1005) is erased here when first revealed. Kiosk
-    /// mode keeps its black stage.
+    /// Window creation only paints windows that start visible. A full-screen
+    /// backdrop created hidden, such as MegaPong's WIND 1005, is erased here
+    /// when first revealed. Kiosk mode keeps its black stage.
     fn paint_revealed_window_content<C: CpuOps>(
         &mut self,
         bus: &mut MacMemoryBus,
@@ -5564,14 +5576,9 @@ impl super::TrapDispatcher {
                     bus, window_ptr, visible, behind, old_front,
                 );
                 self.paint_new_window_content(bus, cpu, window_ptr, visible);
-                if !visible || behind == 0 {
-                    self.set_current_port_state(
-                        bus,
-                        cpu,
-                        old_current_port,
-                        Some(old_current_gdevice),
-                    );
-                }
+                // NewWindowCommon brackets creation with GetPort/SetPort, so
+                // the caller's port survives for every visibility and plane.
+                self.set_current_port_state(bus, cpu, old_current_port, Some(old_current_gdevice));
 
                 let param_size = 26u32;
                 bus.write_long(sp + param_size, window_ptr);
@@ -5633,6 +5640,8 @@ impl super::TrapDispatcher {
                 bus.write_word(window_ptr, 0);
 
                 let old_front = self.front_window;
+                let old_current_port = *self.current_port;
+                let old_current_gdevice = *self.current_gdevice;
                 self.init_graf_window(
                     bus,
                     cpu,
@@ -5676,6 +5685,8 @@ impl super::TrapDispatcher {
                     old_front,
                 );
                 self.paint_new_window_content(bus, cpu, window_ptr, template.visible);
+                // GetNewWindow/GetNewCWindow go through NewWindowCommon too.
+                self.set_current_port_state(bus, cpu, old_current_port, Some(old_current_gdevice));
 
                 bus.write_long(sp + 10, window_ptr);
                 cpu.write_reg(Register::A7, sp + 10);
@@ -5763,14 +5774,9 @@ impl super::TrapDispatcher {
                     bus, window_ptr, visible, behind, old_front,
                 );
                 self.paint_new_window_content(bus, cpu, window_ptr, visible);
-                if !visible || behind == 0 {
-                    self.set_current_port_state(
-                        bus,
-                        cpu,
-                        old_current_port,
-                        Some(old_current_gdevice),
-                    );
-                }
+                // NewWindowCommon brackets creation with GetPort/SetPort, so
+                // the caller's port survives for every visibility and plane.
+                self.set_current_port_state(bus, cpu, old_current_port, Some(old_current_gdevice));
 
                 let param_size = 26;
                 bus.write_long(sp + param_size, window_ptr);
@@ -5830,6 +5836,8 @@ impl super::TrapDispatcher {
                 };
                 let screen_base: u32 = bus.read_long(0x0824);
                 let old_front = self.front_window;
+                let old_current_port = *self.current_port;
+                let old_current_gdevice = *self.current_gdevice;
                 self.init_cgraf_window(
                     bus,
                     cpu,
@@ -5868,6 +5876,8 @@ impl super::TrapDispatcher {
                     old_front,
                 );
                 self.paint_new_window_content(bus, cpu, window_ptr, template.visible);
+                // GetNewWindow/GetNewCWindow go through NewWindowCommon too.
+                self.set_current_port_state(bus, cpu, old_current_port, Some(old_current_gdevice));
 
                 bus.write_long(sp + 10, window_ptr);
                 cpu.write_reg(Register::A7, sp + 10);
@@ -6630,11 +6640,7 @@ impl super::TrapDispatcher {
                     }
 
                     self.restore_window_drag_outline_pixels(bus, &tracking.outline_saved_pixels);
-                    // The release belongs to DragWindow's private tracking
-                    // loop and is not returned to the application's event loop.
-                    if let Some(index) = self.event_queue.iter().position(|event| event.what == 2) {
-                        self.event_queue.remove(index);
-                    }
+                    let mouse = self.take_window_release_point(mouse);
                     let mut moved_window = None;
                     if Self::point_in_rect(mouse.0, mouse.1, tracking.bounds_rect)
                         && mouse != tracking.start_mouse
@@ -6795,9 +6801,9 @@ impl super::TrapDispatcher {
                     return Some(self.continue_definition_go_away(cpu, bus, tracking));
                 }
                 if let Some(mut tracking) = self.go_away_tracking.take() {
-                    let mouse = self.window_tracking_mouse_pos(bus);
+                    let (down, mouse) = self.go_away_tracking_state(bus);
                     let inside = Self::point_in_rect(mouse.0, mouse.1, tracking.hit_rect);
-                    if self.window_tracking_button_down(bus) {
+                    if down {
                         if inside != tracking.highlighted {
                             self.toggle_standard_go_away_highlight(bus, tracking.highlight_rect);
                             tracking.highlighted = inside;
@@ -6895,9 +6901,7 @@ impl super::TrapDispatcher {
                             &tracking.outline_saved_pixels,
                         );
                     }
-                    if let Some(index) = self.event_queue.iter().position(|event| event.what == 2) {
-                        self.event_queue.remove(index);
-                    }
+                    let mouse = self.take_window_release_point(mouse);
                     let result = if valid_surface && valid_window {
                         let (height, width) = crate::window_manager::grow_dimensions_from_drag(
                             tracking.original_content_rect,
@@ -7418,7 +7422,7 @@ impl super::TrapDispatcher {
             (true, 0x111) => {
                 let sp = cpu.read_reg(Register::A7);
                 let event_ptr = bus.read_long(sp);
-                let next_window = self.service_window_picture_updates(cpu, bus);
+                let next_window = self.service_window_picture_updates(cpu, bus, true);
                 let event = next_window
                     .and_then(|window| {
                         self.event_queue
@@ -7810,16 +7814,13 @@ impl super::TrapDispatcher {
             // Stack: SP+0: partCode(2), SP+2: thePt(4), SP+6: theWindow(4). Result at SP+10. Pop 10.
             (true, 0x03B) => {
                 if let Some(tracking) = self.zoom_box_tracking.take() {
-                    let mouse = self.window_tracking_mouse_pos(bus);
-                    let inside = Self::point_in_rect(mouse.0, mouse.1, tracking.hit_rect);
                     if self.window_tracking_button_down(bus) {
                         cpu.write_reg(Register::A7, tracking.stack_ptr);
                         self.zoom_box_tracking = Some(tracking);
                         return Some(Ok(()));
                     }
-                    if let Some(index) = self.event_queue.iter().position(|event| event.what == 2) {
-                        self.event_queue.remove(index);
-                    }
+                    let mouse = self.take_window_release_point(self.window_tracking_mouse_pos(bus));
+                    let inside = Self::point_in_rect(mouse.0, mouse.1, tracking.hit_rect);
                     bus.write_word(tracking.stack_ptr + 10, if inside { 0x0100 } else { 0 });
                     cpu.write_reg(Register::A7, tracking.stack_ptr + 10);
                     return Some(Ok(()));

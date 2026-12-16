@@ -1339,6 +1339,36 @@ mod segment_ticks_tests {
     }
 }
 
+#[cfg(test)]
+mod queue_resume_tests {
+    use super::queue_tune_stream;
+
+    #[test]
+    fn a_resume_is_the_whole_tune_cut_at_the_place() {
+        // Cythera's GMSTune::Resume queues the stream from the place its
+        // Pause read off TuneGetStatus. That part of the stream has a
+        // checksum of its own, so queued as it stands it would lose the
+        // whole tune's substitute recording; the whole tune's sound, cut at
+        // the place, keeps it.
+        let note = 0x2000_0000 | ((60 - 32) << 18) | (100 << 11) | 100;
+        let words = vec![note, 600, note, 600, note, crate::tune_player::END_MARKER_VALUE];
+        let installed = std::collections::HashMap::new();
+        let mut player = super::super::dispatch::TunePlayerState::default();
+        assert!(queue_tune_stream(&mut player, &installed, 0x8000, &words, 0, false));
+        let whole = player.queue.pop_back().expect("the whole tune queued");
+        assert_eq!(whole.notated_units, 1300);
+
+        assert!(queue_tune_stream(&mut player, &installed, 0x8000 + 2 * 4, &words[2..], 0, false));
+        let resumed = player.queue.back().expect("the resume queued");
+        assert_eq!(resumed.tune_ptr, 0x8008);
+        assert_eq!(resumed.notated_units, 700, "the first rest, 600 units, is behind it");
+        let skip_ticks = whole.duration_ticks * 600 / 1300;
+        assert_eq!(resumed.duration_ticks, whole.duration_ticks - skip_ticks);
+        let skip_frames = (skip_ticks * whole.sample_rate / 60) as usize;
+        assert_eq!(resumed.samples[..], whole.samples[skip_frames..], "the whole tune's sound, from the place");
+    }
+}
+
 /// Queue one tune stream on a player: decode it, prefer an installed
 /// recording or MIDI file, render it (reusing the last render when the same
 /// segment comes round again) and append the segment. Shared by the 68K
@@ -1352,6 +1382,43 @@ pub(crate) fn queue_tune_stream(
     tick: u32,
     trace: bool,
 ) -> bool {
+    // A queue from a place inside a tune queued before is a resume (Cythera's
+    // `GMSTune::Resume`, from the place `TuneGetStatus` gave its `Pause`).
+    // The whole tune is queued as it would be from its start, and its sound
+    // is cut at the place. That keeps a substitute recording or MIDI file,
+    // which is found by the checksum of the whole stream and of no part of
+    // it, and it reuses the whole tune's cached render.
+    if let Some((known, index)) = player.resumed_from(tune_ptr, words) {
+        let from_units = crate::tune_player::TunePlaces::of(&known.words).units_at(index as u32);
+        if !queue_tune_stream(player, installed_tunes, known.tune_ptr, &known.words, tick, trace) {
+            return false;
+        }
+        let Some(segment) = player.queue.back_mut() else {
+            return false;
+        };
+        if from_units >= segment.notated_units {
+            // Nothing of the tune is left to play from there.
+            player.queue.pop_back();
+            return false;
+        }
+        let skip_ticks = (u64::from(segment.duration_ticks) * u64::from(from_units)
+            / u64::from(segment.notated_units.max(1))) as u32;
+        let skip_frames = (u64::from(skip_ticks) * u64::from(segment.sample_rate) / 60) as usize;
+        segment.samples.drain(..skip_frames.min(segment.samples.len()));
+        segment.duration_ticks = segment.duration_ticks.saturating_sub(skip_ticks);
+        segment.notated_units -= from_units;
+        segment.places = crate::tune_player::TunePlaces::of(words);
+        segment.tune_ptr = tune_ptr;
+        if trace {
+            eprintln!(
+                "[TUNE] resume tune=${:08X} from long {index} (${tune_ptr:08X}), {from_units} units in",
+                known.tune_ptr
+            );
+        }
+        return true;
+    }
+    player.remember(tune_ptr, words);
+
     let (volume, time_scale, spots) =
         (player.volume_fixed, player.time_scale, player.queue_spots());
     if spots == 0 {
@@ -1366,6 +1433,10 @@ pub(crate) fn queue_tune_stream(
 
     let mut decoded = crate::tune_player::decode_tune(words);
     decoded.adopt_header_programs(&player.header_programs);
+    // The stream's own length and places, which `TuneGetStatus` reports
+    // against whatever plays in its stead.
+    let notated_units = decoded.duration_units;
+    let places = crate::tune_player::TunePlaces::of(words);
     if trace {
         eprintln!(
             "[TUNE] queue tick={} tune=${:08X} longs={} notes={} units={} scale={} duration={}ms spots={}",
@@ -1410,6 +1481,8 @@ pub(crate) fn queue_tune_stream(
             duration_ticks: segment_ticks(notated_ms, duration_ms),
             sample_rate: recording.sample_rate,
             samples: recording.samples,
+            notated_units,
+            places,
         });
         return true;
     }
@@ -1436,7 +1509,8 @@ pub(crate) fn queue_tune_stream(
     let duration_ms = crate::tune_player::units_to_ms(decoded.duration_units, render_scale);
     if !substituted {
         if let Some(library) = crate::systems::macintosh::qt_music::library() {
-            queue_quicktime_render(player, library, tune_ptr, words, checksum, duration_ms, trace);
+            let notated = (duration_ms, notated_units, places);
+            queue_quicktime_render(player, library, tune_ptr, words, checksum, notated, trace);
             return true;
         }
     }
@@ -1473,6 +1547,8 @@ pub(crate) fn queue_tune_stream(
         duration_ticks,
         sample_rate: crate::sound::OUTPUT_RATE,
         samples,
+        notated_units,
+        places,
     });
     true
 }
@@ -1493,7 +1569,7 @@ fn queue_quicktime_render(
     tune_ptr: u32,
     words: &[u32],
     checksum: u32,
-    notated_ms: u32,
+    (notated_ms, notated_units, places): (u32, u32, crate::tune_player::TunePlaces),
     trace: bool,
 ) {
     use crate::sound::{StereoSample, OUTPUT_RATE};
@@ -1563,6 +1639,8 @@ fn queue_quicktime_render(
         duration_ticks,
         sample_rate: OUTPUT_RATE,
         samples,
+        notated_units,
+        places,
     });
 }
 
@@ -1787,10 +1865,10 @@ impl super::TrapDispatcher {
             GET_STATUS => {
                 self.start_due_tune_segment(instance, tick);
                 let status_ptr = bus.read_long(sp + 4);
-                let Some((tune, count, spots)) = self
+                let Some(((tune, place, time), count, spots)) = self
                     .tune_players
                     .get(&instance)
-                    .map(|player| (player.current_tune(), player.queue_count(), player.queue_spots()))
+                    .map(|player| (player.status_at(tick), player.queue_count(), player.queue_spots()))
                 else {
                     return;
                 };
@@ -1798,8 +1876,8 @@ impl super::TrapDispatcher {
                     // TuneStatus: tune, tunePtr, time, queueCount(short),
                     // queueSpots(short), queueTime, reserved[3].
                     bus.write_long(status_ptr, tune);
-                    bus.write_long(status_ptr + 4, tune);
-                    bus.write_long(status_ptr + 8, 0);
+                    bus.write_long(status_ptr + 4, place);
+                    bus.write_long(status_ptr + 8, time);
                     bus.write_word(status_ptr + 12, count);
                     bus.write_word(status_ptr + 14, spots);
                     bus.write_long(status_ptr + 16, 0);

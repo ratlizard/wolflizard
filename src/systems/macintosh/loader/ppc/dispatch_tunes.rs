@@ -152,10 +152,10 @@ fn ppc_tune_call(
             };
             let status = cpu.gpr[4];
             if status != 0 && ppc_memory_can_write_bytes(memory, status, 32) {
-                let tune = player.current_tune();
+                let (tune, place, time) = player.status_at(tick);
                 let _ = memory.write_u32_be(status, tune);
-                let _ = memory.write_u32_be(status + 4, tune);
-                let _ = memory.write_u32_be(status + 8, 0);
+                let _ = memory.write_u32_be(status + 4, place);
+                let _ = memory.write_u32_be(status + 8, time);
                 let _ = memory.write_u16_be(status + 12, player.queue_count());
                 let _ = memory.write_u16_be(status + 14, player.queue_spots());
                 for offset in [16, 20, 24, 28] {

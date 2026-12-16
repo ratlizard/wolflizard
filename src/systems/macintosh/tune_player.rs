@@ -425,6 +425,81 @@ pub(crate) fn decode_tune(words: &[u32]) -> DecodedTune {
     tune
 }
 
+/// Where a tune player stands in a stream at each moment of it, for
+/// `TuneGetStatus`. `TuneStatus.tunePtr` is the player's place in the tune
+/// last queued (`QuickTimeMusic.h`), and an application can keep it: Cythera's
+/// `GMSTune::Pause` stores `(tunePtr - tune) / 4` when the game is suspended
+/// or a spot tune interrupts, and `GMSTune::Resume` queues the stream again
+/// from there. A status that always reported the tune's start made every
+/// resume start the piece over.
+///
+/// Time moves only at rests, so the place is known from them. A player at
+/// time `t` has read every event up to the rest it is waiting out, and reads
+/// the event after that rest next. The walk is `decode_tune`'s, so the two
+/// agree on where the stream ends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TunePlaces {
+    /// Each rest: when it begins, how long it lasts, both in the tune's
+    /// units, and the index, in longs, of the event after it.
+    rests: Vec<(u32, u32, u32)>,
+}
+
+impl TunePlaces {
+    pub(crate) fn of(words: &[u32]) -> Self {
+        let mut rests = Vec::new();
+        let mut now_units: u32 = 0;
+        let mut index = 0usize;
+        while index < words.len() {
+            let word = words[index];
+            if word == END_MARKER_VALUE {
+                break;
+            }
+            let length = event_length_longs(word);
+            if length == 0 || index + length > words.len() {
+                break;
+            }
+            match event_type(word) {
+                REST_EVENT_TYPE => {
+                    let duration = extract(word, REST_DURATION_POS, REST_DURATION_WIDTH);
+                    rests.push((now_units, duration, (index + length) as u32));
+                    now_units = now_units.saturating_add(duration);
+                }
+                MARKER_EVENT_TYPE
+                    if extract(word, MARKER_SUBTYPE_POS, MARKER_SUBTYPE_WIDTH)
+                        == MARKER_EVENT_END
+                        && extract(word, MARKER_VALUE_POS, MARKER_VALUE_WIDTH) == 0 =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+            index += length;
+        }
+        Self { rests }
+    }
+
+    /// The index, in longs, of the event the player reads next at `units`
+    /// into the stream: the one after the last rest begun by then, or the
+    /// first event before any rest has begun.
+    pub(crate) fn place_at(&self, units: u32) -> u32 {
+        self.rests
+            .iter()
+            .take_while(|(start, _, _)| *start <= units)
+            .last()
+            .map_or(0, |(_, _, after)| *after)
+    }
+
+    /// When the player reaches the event at `index`, in the tune's units: the
+    /// end of the last rest before it.
+    pub(crate) fn units_at(&self, index: u32) -> u32 {
+        self.rests
+            .iter()
+            .take_while(|(_, _, after)| *after <= index)
+            .last()
+            .map_or(0, |(start, duration, _)| start.saturating_add(*duration))
+    }
+}
+
 /// Harmonic amplitudes and whether the part decays like a plucked string, by
 /// General MIDI family. Coarse on purpose: the families differ enough that a
 /// harpsichord line does not sound like an organ line, which is as far as this
@@ -961,6 +1036,43 @@ mod tests {
             | ((pitch - NOTE_PITCH_OFFSET) << NOTE_PITCH_POS)
             | (volume << NOTE_VOLUME_POS)
             | duration
+    }
+
+    #[test]
+    fn a_place_is_the_event_after_the_rest_being_waited_out() {
+        let words = [
+            note(0, 60, 100, 500), // 0
+            note(0, 64, 100, 500), // 1
+            rest(500),             // 2: 0 to 500
+            note(0, 67, 100, 250), // 3
+            rest(300),             // 4: 500 to 800
+            note(0, 69, 100, 250), // 5
+            END_MARKER_VALUE,      // 6
+        ];
+        let places = TunePlaces::of(&words);
+        assert_eq!(places.place_at(0), 3, "the chord is read and the first rest begun");
+        assert_eq!(places.place_at(499), 3);
+        assert_eq!(places.place_at(500), 5, "the second rest has begun");
+        assert_eq!(places.place_at(10_000), 5, "past the end, the last rest's");
+        assert_eq!(places.units_at(0), 0);
+        assert_eq!(places.units_at(3), 500, "the third event is read when the first rest ends");
+        assert_eq!(places.units_at(5), 800);
+    }
+
+    #[test]
+    fn a_stream_with_no_rest_is_all_one_place() {
+        let places = TunePlaces::of(&[note(0, 60, 100, 500), END_MARKER_VALUE]);
+        assert_eq!(places.place_at(0), 0);
+        assert_eq!(places.place_at(400), 0);
+        assert_eq!(places.units_at(1), 0);
+    }
+
+    #[test]
+    fn places_stop_where_the_decoder_stops() {
+        // A rest after the end marker is not part of the tune.
+        let places = TunePlaces::of(&[rest(100), note(0, 60, 100, 50), END_MARKER_VALUE, rest(900)]);
+        assert_eq!(places.place_at(5_000), 1);
+        assert_eq!(places.units_at(4), 100);
     }
 
     #[test]

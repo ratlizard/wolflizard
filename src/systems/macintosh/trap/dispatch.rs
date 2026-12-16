@@ -1645,7 +1645,26 @@ pub(crate) struct QueuedTuneSegment {
     /// own rate; a recording keeps whatever it was recorded at.
     pub(crate) sample_rate: u32,
     pub(crate) samples: Vec<crate::sound::StereoSample>,
+    /// The tune's notated length in its own units, which `duration_ticks`
+    /// plays out. A substitute recording or MIDI file runs to its own length,
+    /// so a moment of the segment maps to the tune's time in proportion.
+    pub(crate) notated_units: u32,
+    /// Where the player stands in the stream at each moment, for
+    /// `TuneGetStatus`'s `tunePtr`.
+    pub(crate) places: crate::tune_player::TunePlaces,
 }
+
+/// A whole tune once queued on a player, so that a later `TuneQueue` from a
+/// place inside it is known for a resume (`TunePlayerState::resumed_from`).
+#[derive(Clone, Debug)]
+pub(crate) struct KnownTune {
+    pub(crate) tune_ptr: u32,
+    pub(crate) words: Vec<u32>,
+}
+
+/// How many whole tunes a player remembers for resumes. Cythera's player
+/// carries two at most, the ambient tune and a spot tune over it.
+pub(crate) const KNOWN_TUNES: usize = 4;
 
 /// One cached render, so that looping a segment does not re-synthesise it.
 /// Keyed by everything that changes the samples.
@@ -1689,6 +1708,8 @@ pub(crate) struct TunePlayerState {
     pub(crate) head_until_tick: Option<u32>,
     /// The last render, reused when the same segment is queued again.
     pub(crate) rendered: Option<RenderedTune>,
+    /// The whole tunes last queued, newest first.
+    pub(crate) known: std::collections::VecDeque<KnownTune>,
 }
 
 /// `kTuneQueueDepth` from `QuickTimeMusic.h`: the deepest a tune player queues.
@@ -1705,6 +1726,7 @@ impl Default for TunePlayerState {
             queue: std::collections::VecDeque::new(),
             head_until_tick: None,
             rendered: None,
+            known: std::collections::VecDeque::new(),
         }
     }
 }
@@ -1719,6 +1741,8 @@ mod tune_queue_tests {
             duration_ticks: ticks,
             sample_rate: crate::sound::OUTPUT_RATE,
             samples: vec![crate::sound::StereoSample { left: 0xC0, right: 0xC0 }; 4],
+            notated_units: ticks * 10,
+            places: Default::default(),
         }
     }
 
@@ -1806,6 +1830,51 @@ mod tune_queue_tests {
         assert!(player.advance(u32::MAX.wrapping_add(20)).is_none());
         assert_eq!(player.queue_count(), 1, "still sounding across the wrap");
     }
+
+    /// Two notes, a rest of `units`, two notes, a rest of `units`, a note.
+    fn two_rest_tune(units: u32) -> Vec<u32> {
+        // A short note event: type 1 at bit 29, pitch 60 less 32 at bit 18,
+        // volume 100 at bit 11, 100 units long.
+        let note = 0x2000_0000 | ((60 - 32) << 18) | (100 << 11) | 100;
+        vec![note, note, units, note, note, units, note, crate::tune_player::END_MARKER_VALUE]
+    }
+
+    #[test]
+    fn the_status_reports_the_place_the_player_has_reached() {
+        // The bug this pins. Cythera's GMSTune::Pause keeps (tunePtr - tune)
+        // / 4 and Resume queues from there; a status that reported the tune's
+        // start as tunePtr made every resume begin the piece again.
+        let words = two_rest_tune(600);
+        let mut player = TunePlayerState::default();
+        player.queue.push_back(QueuedTuneSegment {
+            notated_units: 1200,
+            places: crate::tune_player::TunePlaces::of(&words),
+            ..segment(0x4000, 120)
+        });
+        player.advance(1000);
+        assert_eq!(player.status_at(1000), (0x4000, 0x4000 + 3 * 4, 0), "the first rest begun");
+        assert_eq!(player.status_at(1059), (0x4000, 0x4000 + 3 * 4, 590));
+        assert_eq!(player.status_at(1060), (0x4000, 0x4000 + 6 * 4, 600), "the second rest begun");
+        player.stop();
+        assert_eq!(player.status_at(1061), (0, 0, 0), "a stopped player reports nothing");
+    }
+
+    #[test]
+    fn a_queue_from_inside_a_known_tune_is_a_resume() {
+        let words = two_rest_tune(600);
+        let mut player = TunePlayerState::default();
+        player.remember(0x4000, &words);
+        let (known, index) = player
+            .resumed_from(0x4000 + 3 * 4, &words[3..])
+            .expect("a place inside the tune");
+        assert_eq!((known.tune_ptr, index), (0x4000, 3));
+        assert!(player.resumed_from(0x4000, &words).is_none(), "its start is no resume");
+        assert!(
+            player.resumed_from(0x4000 + 3 * 4, &two_rest_tune(300)[3..]).is_none(),
+            "nor another tune at the same address"
+        );
+        assert!(player.resumed_from(0x4000 + 2, &words[3..]).is_none(), "nor half a long in");
+    }
 }
 
 impl TunePlayerState {
@@ -1844,9 +1913,51 @@ impl TunePlayerState {
         TUNE_QUEUE_DEPTH.saturating_sub(self.queue.len()) as u16
     }
 
-    /// The tune currently sounding, or zero.
+    /// The tune currently sounding, or zero. `status_at` reports it with the
+    /// place for `TuneGetStatus`.
+    #[cfg(test)]
     pub(crate) fn current_tune(&self) -> u32 {
         self.queue.front().map_or(0, |segment| segment.tune_ptr)
+    }
+
+    /// `TuneStatus`'s `tune`, `tunePtr` and `time` at `tick`: the segment
+    /// sounding, the address of the event the player reads next in it, and
+    /// how far into it the player is, in the tune's units. All three are 0
+    /// with nothing sounding, as after `TuneStop`, so a second pause records
+    /// the start rather than a place in a tune no longer queued.
+    pub(crate) fn status_at(&self, tick: u32) -> (u32, u32, u32) {
+        let (Some(head), Some(until)) = (self.queue.front(), self.head_until_tick) else {
+            return (0, 0, 0);
+        };
+        let span = head.duration_ticks.max(1);
+        let left = until.wrapping_sub(tick);
+        // Past its end and not yet retired, the head has played in full.
+        let elapsed = if left >= 0x8000_0000 { span } else { span.saturating_sub(left) };
+        let units = (u64::from(elapsed) * u64::from(head.notated_units) / u64::from(span)) as u32;
+        let place = head.places.place_at(units);
+        (head.tune_ptr, head.tune_ptr.wrapping_add(place.wrapping_mul(4)), units)
+    }
+
+    /// The whole tune a `TuneQueue` from `tune_ptr` resumes, and the index in
+    /// longs of the place in it: a tune queued before whose stream, from that
+    /// place on, is `words`. None for a stream queued from its start.
+    pub(crate) fn resumed_from(&self, tune_ptr: u32, words: &[u32]) -> Option<(KnownTune, usize)> {
+        self.known.iter().find_map(|known| {
+            let offset = tune_ptr.checked_sub(known.tune_ptr)?;
+            if offset == 0 || offset % 4 != 0 {
+                return None;
+            }
+            let index = (offset / 4) as usize;
+            (index < known.words.len() && known.words[index..] == *words)
+                .then(|| (known.clone(), index))
+        })
+    }
+
+    /// Remember a tune queued from its start, for a later resume.
+    pub(crate) fn remember(&mut self, tune_ptr: u32, words: &[u32]) {
+        self.known.retain(|known| known.tune_ptr != tune_ptr);
+        self.known.push_front(KnownTune { tune_ptr, words: words.to_vec() });
+        self.known.truncate(KNOWN_TUNES);
     }
 
     pub(crate) fn stop(&mut self) {

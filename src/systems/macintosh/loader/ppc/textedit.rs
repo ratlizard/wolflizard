@@ -1346,6 +1346,8 @@ pub(super) fn ppc_te_set_text(
     let Some(te_ptr) = ppc_te_record_ptr(memory, te_handle) else {
         return PPC_PARAM_ERR;
     };
+    // A click before the text was replaced cannot start a double-click in the new text.
+    let _ = memory.write_u32_be(te_ptr + PPC_TE_CLICK_TIME_OFFSET, 0);
     let _ = memory.write_u16_be(te_ptr + PPC_TE_LENGTH_OFFSET, length as u16);
     let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET, length as u16);
     let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET, length as u16);
@@ -1528,7 +1530,11 @@ pub(super) fn ppc_te_key(
     let Some(mut buffer) = ppc_te_edit_buffer(memory, handles, te_handle) else {
         return PPC_NIL_HANDLE_ERR;
     };
-    buffer.apply_key(key);
+    if key == 0x7f {
+        buffer.delete_forward();
+    } else {
+        buffer.apply_key(key);
+    }
     ppc_te_commit_edit_buffer(
         allocator,
         memory,
@@ -1588,6 +1594,18 @@ pub(super) fn ppc_te_point_to_offset(
     v: i16,
     h: i16,
 ) -> Option<usize> {
+    ppc_te_hit_test(memory, handles, te_handle, v, h).map(|(caret, _)| caret)
+}
+
+// The caret snaps to the nearest edge, but a double-click anywhere
+// within a character selects the word containing that character.
+pub(super) fn ppc_te_hit_test(
+    memory: &mut PpcSectionMem,
+    handles: &[PpcHandleRecord],
+    te_handle: u32,
+    v: i16,
+    h: i16,
+) -> Option<(usize, usize)> {
     let te_ptr = ppc_te_record_ptr(memory, te_handle)?;
     let text = ppc_te_text_bytes(memory, handles, te_handle)?;
     let (top, left, _, right) =
@@ -1637,7 +1655,6 @@ pub(super) fn ppc_te_point_to_offset(
     let alignment = memory.read_u16_be(te_ptr + PPC_TE_JUST_OFFSET).unwrap_or(0) as i16;
     let line_left = crate::text_edit::aligned_line_left(left, right, width, alignment, 1);
     let target_x = h.saturating_sub(line_left);
-    let mut offset = start;
     let mut advance = 0i16;
     for (index, byte) in text[start..visible_end].iter().copied().enumerate() {
         let char_width = if styled {
@@ -1646,17 +1663,56 @@ pub(super) fn ppc_te_point_to_offset(
         } else {
             ppc_text_byte_advance_for_font(byte, font, size)
         };
-        if target_x < advance.saturating_add(char_width / 2) {
-            offset = start + index;
-            break;
+        let next = advance.saturating_add(char_width);
+        if target_x < next {
+            let glyph = start + index;
+            let trailing = target_x >= advance.saturating_add(char_width / 2);
+            return Some((glyph + usize::from(trailing), glyph));
         }
-        advance = advance.saturating_add(char_width);
-        offset = start + index + 1;
+        advance = next;
     }
 
-    Some(offset)
+    Some((visible_end, visible_end))
 }
 
+pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
+    let mut word_start = offset.min(text.len().saturating_sub(1));
+    let mut word_end = word_start;
+    if text.get(word_start) == Some(&b' ') {
+        while word_start > 0 && text[word_start - 1] == b' ' {
+            word_start -= 1;
+        }
+        while text.get(word_end) == Some(&b' ') {
+            word_end += 1;
+        }
+        return (word_start, word_end);
+    }
+    // Roman TextEdit joins hyphenated letters, but splits numeric ranges
+    // and repeated hyphens. Keep accented MacRoman letters eligible.
+    let letter = |b: u8| b.is_ascii_alphabetic() || (!b.is_ascii() && !matches!(b, 0xD0 | 0xD1));
+    let is_separator = |i: usize| match text[i] {
+        b'/' | b';' | b':' | b'=' | b'(' | b')' | b'[' | b']' => true,
+        b'-' => !(i > 0 && letter(text[i - 1]) && text.get(i + 1).copied().is_some_and(letter)),
+        b',' => {
+            !(i > 0
+                && text[i - 1].is_ascii_digit()
+                && text.get(i + 1).is_some_and(u8::is_ascii_digit))
+        }
+        _ => false,
+    };
+    if word_start < text.len() && is_separator(word_start) {
+        return (word_start, word_start + 1);
+    }
+    while word_start > 0 && text[word_start - 1] > b' ' && !is_separator(word_start - 1) {
+        word_start -= 1;
+    }
+    while word_end < text.len() && text[word_end] > b' ' && !is_separator(word_end) {
+        word_end += 1;
+    }
+    (word_start, word_end)
+}
+
+/// Returns the fixed caret or word bounds for subsequent drag tracking.
 pub(super) fn ppc_te_click(
     memory: &mut PpcSectionMem,
     handles: &[PpcHandleRecord],
@@ -1665,16 +1721,10 @@ pub(super) fn ppc_te_click(
     h: i16,
     extend: bool,
     tick_count: u32,
-) {
-    let Some(te_ptr) = ppc_te_record_ptr(memory, te_handle) else {
-        return;
-    };
-    let Some(text) = ppc_te_text_bytes(memory, handles, te_handle) else {
-        return;
-    };
-    let Some(offset) = ppc_te_point_to_offset(memory, handles, te_handle, v, h) else {
-        return;
-    };
+) -> Option<(u16, u16)> {
+    let te_ptr = ppc_te_record_ptr(memory, te_handle)?;
+    let text = ppc_te_text_bytes(memory, handles, te_handle)?;
+    let (offset, glyph) = ppc_te_hit_test(memory, handles, te_handle, v, h)?;
 
     let previous_time = memory
         .read_u32_be(te_ptr + PPC_TE_CLICK_TIME_OFFSET)
@@ -1688,16 +1738,9 @@ pub(super) fn ppc_te_click(
     let is_double = previous_time != 0
         && previous_offset == offset as u16
         && tick_count.wrapping_sub(previous_time) <= double_time;
-    let (selection_start, selection_end) = if is_double && !text.is_empty() {
-        let mut word_start = offset.min(text.len().saturating_sub(1));
-        let mut word_end = word_start;
-        while word_start > 0 && text[word_start - 1] > b' ' {
-            word_start -= 1;
-        }
-        while word_end < text.len() && text[word_end] > b' ' {
-            word_end += 1;
-        }
-        (word_start, word_end)
+    let (selection_start, selection_end, anchor) = if is_double && !text.is_empty() {
+        let (start, end) = ppc_te_word_bounds(&text, glyph);
+        (start, end, (start, end))
     } else if extend {
         let old_start = usize::from(
             memory
@@ -1710,12 +1753,12 @@ pub(super) fn ppc_te_click(
                 .unwrap_or(0),
         );
         if offset < old_start {
-            (offset, old_end)
+            (offset, old_end, (old_end, old_end))
         } else {
-            (old_start, offset)
+            (old_start, offset, (old_start, old_start))
         }
     } else {
-        (offset, offset)
+        (offset, offset, (offset, offset))
     };
     let _ = memory.write_u16_be(
         te_ptr + PPC_TE_SEL_START_OFFSET,
@@ -1730,6 +1773,10 @@ pub(super) fn ppc_te_click(
     let _ = memory.write_u16_be(te_ptr + PPC_TE_CLICK_LOC_OFFSET, offset as u16);
     let _ = memory.write_u32_be(te_ptr + PPC_TE_CLICK_TIME_OFFSET, tick_count);
     let _ = memory.write_u32_be(te_ptr + PPC_TE_CARET_TIME_OFFSET, tick_count);
+    Some((
+        anchor.0.min(i16::MAX as usize) as u16,
+        anchor.1.min(i16::MAX as usize) as u16,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

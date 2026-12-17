@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn scrollbar_thumb_tracks_from_either_edge_until_mouse_up() {
+fn scrollbar_tracking_uses_the_release_event_for_steps_and_thumb_drags() {
     let mut loaded = load_pef_application(&synthetic_pef_with_import(b"TrackControl")).unwrap();
     let bounds = PPC_DATA_BASE + 0x1400;
     loaded.memory.add_region(bounds, vec![0; 8]);
@@ -19,10 +19,38 @@ fn scrollbar_thumb_tracks_from_either_edge_until_mouse_up() {
     ));
     let control = ppc_control_ptr(&mut loaded.memory, handle).unwrap();
     let value = control + PPC_CONTROL_VALUE_OFFSET;
+    assert!(ppc_draw_control(
+        &mut loaded.memory,
+        &test_handle_records!(loaded),
+        &loaded.controls.records(),
+        &loaded.gworlds,
+        &loaded.process_file_system.vfs_resources,
+        *loaded.process_file_system.current_resource_file,
+        handle,
+    ));
+    let front = ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, window)
+        .unwrap()
+        .front_buffer;
+    // Sample the arrow shaft, its background and the left frame.
+    let arrow = |memory: &mut PpcSectionMem| {
+        [8, 2, 0].map(|dx| ppc_quickdraw_read_pixel(memory, front, (x + dx, y + 8)).unwrap())
+    };
+    let [ink, face, border] = arrow(&mut loaded.memory);
+    assert_ne!(ink, face);
     loaded.imports[0].dispatcher_target =
         PpcImportDispatcherTarget::LegacyControl(PpcLegacyControlOperation::TrackControl);
     // 100 pixels of travel. The rendered thumb covers [66, 82) at value 50.
     for (start, end, part, expected) in [
+        // A release must hit the original arrow or page, even if the
+        // pointer has already moved again before TrackControl resumes.
+        (8, 140, 0, 50),
+        (8, 15, 20, 50),
+        (140, 150, 0, 50),
+        (140, 135, 21, 50),
+        (30, 66, 0, 50),
+        (30, 65, 22, 50),
+        (90, 30, 0, 50),
+        (90, 100, 23, 50),
         (66, 66, 129, 50),
         (81, 56, 129, 25),
         (41, 190, 0, 25), // Release beyond the drag tolerance cancels.
@@ -40,7 +68,39 @@ fn scrollbar_thumb_tracks_from_either_edge_until_mouse_up() {
             mouse_h: 8 + x as i16,
             ..Default::default()
         });
+        // Dragging from the bottom edge to 56 previews the box at 41..57.
+        let sample = |memory: &mut PpcSectionMem| {
+            [(7, 41), (8, 42), (8, 56)].map(|(dx, dy)| {
+                ppc_quickdraw_read_pixel(memory, front, (x + dx, y + dy)).unwrap()
+            })
+        };
+        let before = sample(&mut loaded.memory);
         let held = loaded.run_with_hle_imports(64);
+        if start == 81 {
+            let preview = sample(&mut loaded.memory);
+            assert_ne!(preview[0], before[0]);
+            assert_eq!(preview[1], before[1]);
+            assert_ne!(preview[2], before[2]);
+            // A stationary hold must not toggle the frame off. Leaving
+            // the drag tolerance erases it, and returning restores it.
+            for (mouse_h, pixels) in [(8, preview), (60, before), (8, preview)] {
+                loaded.set_input_snapshot(PpcInputSnapshot {
+                    mouse_button: true,
+                    mouse_v: end + y as i16,
+                    mouse_h: mouse_h + x as i16,
+                    ..Default::default()
+                });
+                let _ = loaded.run_with_hle_imports(64);
+                assert_eq!(sample(&mut loaded.memory), pixels);
+            }
+        }
+        assert_eq!(
+            loaded.memory.read_u8(control + PPC_CONTROL_HILITE_OFFSET),
+            Some(if (20..=23).contains(&part) { part as u8 } else { 0 }),
+        );
+        if part == 20 {
+            assert_eq!(arrow(&mut loaded.memory), [face, ink, border]);
+        }
         assert!(!matches!(held.result, PpcRunResult::Halted { .. }));
         assert_eq!(loaded.memory.read_u16_be(value), initial);
         loaded.set_event_queue([PpcQueuedEvent {
@@ -49,6 +109,11 @@ fn scrollbar_thumb_tracks_from_either_edge_until_mouse_up() {
         }]);
         loaded.set_input_snapshot(PpcInputSnapshot::default());
         let released = loaded.run_with_hle_imports(64);
+        assert_eq!(
+            loaded.memory.read_u8(control + PPC_CONTROL_HILITE_OFFSET),
+            Some(0),
+        );
+        assert_eq!(arrow(&mut loaded.memory), [ink, face, border]);
         assert!(matches!(released.result, PpcRunResult::Halted { .. }));
         assert_eq!(loaded.cpu.gpr[3], part);
         assert_eq!(loaded.memory.read_u16_be(value), Some(expected));
@@ -6478,6 +6543,32 @@ fn track_control_slider_thumb_follows_the_held_mouse_to_the_release_point() {
     assert!(matches!(released.result, PpcRunResult::Halted { .. }));
     assert_eq!(loaded.cpu.gpr[3], 129);
     assert_eq!(value(&mut loaded), Some(0));
+
+    // A second drag ends in the middle. Motion back to the right
+    // before the import resumes must not change the committed value.
+    loaded.cpu.pc = loaded.entry_pc;
+    loaded.cpu.gpr[3] = handle;
+    loaded.cpu.gpr[4] = (20 << 16) | 25;
+    loaded.cpu.gpr[5] = 0;
+    let (v, h) = global(20, 140);
+    loaded.set_input_snapshot(PpcInputSnapshot {
+        mouse_button: true, mouse_v: v, mouse_h: h, ..Default::default()
+    });
+    let held = loaded.run_with_hle_imports(64);
+    assert!(!matches!(held.result, PpcRunResult::Halted { .. }));
+    assert_eq!(value(&mut loaded), Some(10));
+    let (where_v, where_h) = global(20, 84);
+    loaded.set_event_queue([PpcQueuedEvent {
+        what: 2, message: 0, when: 77, where_v, where_h, modifiers: 0,
+    }]);
+    loaded.set_input_snapshot(PpcInputSnapshot {
+        mouse_v: v, mouse_h: h, ..Default::default()
+    });
+    let released = loaded.run_with_hle_imports(64);
+    assert!(matches!(released.result, PpcRunResult::Halted { .. }));
+    assert_eq!(loaded.cpu.gpr[3], 129);
+    assert_eq!(value(&mut loaded), Some(5));
+    assert!(loaded.event_queue().is_empty());
 }
 
 #[test]
@@ -6978,4 +7069,45 @@ fn popup_title_area_is_erased_to_port_background() {
     // ...but nothing outside the control or above the text line.
     assert_eq!(pixel(&mut loaded, (19, 20)), Some(black));
     assert_eq!(pixel(&mut loaded, (40, 10)), Some(black));
+}
+
+#[test]
+fn pressed_push_button_inverts_only_the_inside_of_the_rounded_frame() {
+    let (top, rows) = ppc_button_feedback_rows(UiThemeId::ClassicSystem7, (10, 20, 30, 80), 0);
+    assert_eq!(top, 11);
+    assert_eq!(rows.len(), 18);
+    assert_eq!(rows[0], [23, 77]);
+    assert_eq!(rows[1], [22, 78]);
+    assert_eq!(rows[9], [21, 79]);
+    assert!(rows.iter().eq(rows.iter().rev()));
+
+    for rect in [(10, 20, 12, 80), (10, 20, 30, 22)] {
+        assert!(ppc_button_feedback_rows(UiThemeId::ClassicSystem7, rect, 0).1.is_empty());
+    }
+}
+
+#[test]
+fn pressed_classic_checkbox_keeps_the_indicator_frame_and_label() {
+    let feedback = |rect| ppc_button_feedback_rows(UiThemeId::ClassicSystem7, rect, 1);
+    // The 12-pixel indicator is centred vertically and inset two from the left.
+    let (top, rows) = feedback((10, 20, 30, 120));
+    assert_eq!(top, 15);
+    assert_eq!(rows, vec![vec![23, 33]; 10]);
+    assert_eq!(feedback((10, 20, 15, 120)), (11, vec![vec![23, 26]; 3]));
+    assert!(feedback((10, 20, 12, 120)).1.is_empty());
+}
+
+#[test]
+fn pressed_classic_radio_button_inverts_only_the_inner_oval() {
+    let feedback = |rect| ppc_button_feedback_rows(UiThemeId::ClassicSystem7, rect, 2);
+    // Match the cutout of the one-pixel QuickDraw frame, including curved edges.
+    assert_eq!(
+        feedback((10, 20, 30, 120)),
+        (15, ppc_oval_rows((15, 23, 25, 33)))
+    );
+    assert_eq!(
+        feedback((10, 20, 15, 120)),
+        (11, ppc_oval_rows((11, 23, 14, 26)))
+    );
+    assert!(feedback((10, 20, 12, 120)).1.is_empty());
 }

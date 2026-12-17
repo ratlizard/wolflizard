@@ -2041,7 +2041,13 @@ fn ppc_dispatch_dialog_compatibility(
                                 record.handle == item.handle
                                     && (48..=63).contains(&record.proc_id)
                             });
-                            let (where_v, where_h) = if slider && event.what == 1 {
+                            let tracking_slider = slider && event.what == 1;
+                            let input = if tracking_slider {
+                                ppc_button_tracking_input(event_queue, input)
+                            } else {
+                                input
+                            };
+                            let (where_v, where_h) = if tracking_slider {
                                 (input.mouse_v, input.mouse_h)
                             } else {
                                 (event.where_v, event.where_h)
@@ -2057,7 +2063,7 @@ fn ppc_dispatch_dialog_compatibility(
                                 where_v.saturating_sub(bounds.0),
                                 where_h.saturating_sub(bounds.1),
                             );
-                            if slider && event.what == 1 && input.mouse_button {
+                            if tracking_slider && input.mouse_button {
                                 return PpcImportAction::Yield(u64::MAX);
                             }
                         }
@@ -6775,12 +6781,71 @@ fn ppc_modal_dialog(
                 DIALOG_ITEM_RADIO => 2,
                 _ => 0,
             };
-            let (top, rows) = ppc_button_feedback_rows(rect, proc_id);
+            let (top, rows) = ppc_button_feedback_rows(ppc_ui_theme(gworlds), rect, proc_id);
             ppc_invert_rows(memory, gworlds, dialog, top, rows);
         }
         inside
     };
     if event.is_none() {
+        // TEClick tracks a held press synchronously. Keep the original
+        // insertion point fixed even when the pointer crosses it.
+        if let Some(drag @ (owner, index, handle, (start, end))) = startup.modal_edit_drag.take() {
+            if owner == dialog && index < items.len()
+                && memory.read_u32_be(dialog + DIALOG_TEXT_HANDLE_OFFSET) == Some(handle)
+            {
+                let tracking = ppc_button_tracking_input(event_queue, input);
+                let changed = ppc_with_dialog_edit_style(
+                    window_list, memory, handles, vfs_resources, dialog, index, handle, fore_color,
+                    |memory, _| {
+                        let (offset, glyph) = ppc_te_hit_test(
+                            memory, handles, handle,
+                            tracking.mouse_v.saturating_sub(bounds.0),
+                            tracking.mouse_h.saturating_sub(bounds.1),
+                        )?;
+                        let ptr = ppc_te_record_ptr(memory, handle)?;
+                        // Extend a double-click by whole words, keeping the
+                        // original word selected across direction changes.
+                        let (left, right) = if start == end {
+                            (offset, offset)
+                        } else {
+                            let text = ppc_te_text_bytes(memory, handles, handle)?;
+                            ppc_te_word_bounds(&text, glyph)
+                        };
+                        let range = (
+                            start.min(left.min(i16::MAX as usize) as u16),
+                            end.max(right.min(i16::MAX as usize) as u16),
+                        );
+                        // TERec sorts the endpoints. Preserve the moving edge for
+                        // Shift-arrows even when mouse-up repeats the last position.
+                        if !tracking.mouse_button && range != (start, end) {
+                            startup.modal_shift_selection = Some(if range.0 < start {
+                                (handle, range.1, range.0)
+                            } else {
+                                (handle, range.0, range.1)
+                            });
+                        }
+                        let start_ptr = ptr + PPC_TE_SEL_START_OFFSET;
+                        let end_ptr = ptr + PPC_TE_SEL_END_OFFSET;
+                        if (memory.read_u16_be(start_ptr)?, memory.read_u16_be(end_ptr)?) == range {
+                            return Some(false);
+                        }
+                        let _ = memory.write_u16_be(start_ptr, range.0);
+                        let _ = memory.write_u16_be(end_ptr, range.1);
+                        Some(true)
+                    },
+                );
+                if changed == Some(true) {
+                    let _ = ppc_draw_dialog(
+                        window_list, param_text, memory, handles, controls, gworlds,
+                        screen_clut, vfs_resources, current_resource_refnum, dialog,
+                    );
+                }
+                if tracking.mouse_button && changed.is_some() {
+                    startup.modal_edit_drag = Some(drag);
+                    return Done(PpcImportAction::Yield(u64::MAX));
+                }
+            }
+        }
         if let Some((owner, item_no, pressed)) = startup.modal_dialog_button.take() {
             if owner == dialog && usize::from(item_no) <= items.len() {
                 let tracking = ppc_button_tracking_input(event_queue, input);
@@ -6815,8 +6880,9 @@ fn ppc_modal_dialog(
         }
         // A slider thumb dragged by an earlier mouse-down keeps following
         // the mouse; the item is reported once the button is released.
-        if let Some((slider_dialog, item_no, handle)) = startup.modal_dialog_slider.take() {
+        if let Some((slider_dialog, item_no, handle, grab)) = startup.modal_dialog_slider.take() {
             if slider_dialog == dialog {
+                let input = ppc_button_tracking_input(event_queue, input);
                 let _ = ppc_track_scroll_control_value(
                     memory,
                     handles,
@@ -6825,11 +6891,11 @@ fn ppc_modal_dialog(
                     vfs_resources,
                     current_resource_refnum,
                     handle,
-                    input.mouse_v.saturating_sub(bounds.0),
-                    input.mouse_h.saturating_sub(bounds.1),
+                    input.mouse_v.saturating_sub(bounds.0).saturating_sub(grab.0),
+                    input.mouse_h.saturating_sub(bounds.1).saturating_sub(grab.1),
                 );
                 if input.mouse_button {
-                    startup.modal_dialog_slider = Some((slider_dialog, item_no, handle));
+                    startup.modal_dialog_slider = Some((slider_dialog, item_no, handle, grab));
                     return Done(PpcImportAction::Yield(u64::MAX));
                 }
                 let _ = memory.write_u16_be(params.item_hit_ptr(), item_no);
@@ -6865,6 +6931,9 @@ fn ppc_modal_dialog(
     };
     let mut handled_edit_event = false;
     let mut popup_action = None;
+    if event.as_ref().is_some_and(|event| event.what == 1) {
+        startup.modal_shift_selection = None;
+    }
     let hit = match event.as_ref().map(|event| event.what) {
         Some(1) => event.as_ref().and_then(|event| {
             let hit = ppc_dialog_item_at_global_point(
@@ -6920,7 +6989,7 @@ fn ppc_modal_dialog(
                 let te_handle = memory
                     .read_u32_be(dialog + DIALOG_TEXT_HANDLE_OFFSET)
                     .unwrap_or(0);
-                ppc_with_dialog_edit_style(
+                let anchor = ppc_with_dialog_edit_style(
                     window_list,
                     memory,
                     handles,
@@ -6937,10 +7006,18 @@ fn ppc_modal_dialog(
                             event.where_v.saturating_sub(bounds.0),
                             event.where_h.saturating_sub(bounds.1),
                             event.modifiers & 0x0200 != 0,
-                            0,
+                            event.when,
                         )
                     },
                 );
+                // A quick drag can already have its release queued on this pass.
+                let queued_release = event_queue.iter().find(|e| matches!(e.what, 1 | 2))
+                    .is_some_and(|e| e.what == 2);
+                if input.mouse_button || queued_release {
+                    if let Some(anchor) = anchor {
+                        startup.modal_edit_drag = Some((dialog, item_index, te_handle, anchor));
+                    }
+                }
                 // TEClick redraws the selection it sets (Text (1993),
                 // p. 2-79); a click in a newly opened field collapses the
                 // whole-text selection to an insertion point.
@@ -7000,11 +7077,16 @@ fn ppc_modal_dialog(
                 // ModalDialog tracks a slider with TrackControl too: the
                 // thumb follows the mouse until the button is released
                 // (Mac OS 8 Control Manager Reference, TrackControl).
-                let slider = item.is_resource_control()
-                    && controls.iter().any(|record| {
-                        record.handle == item.handle && (48..=63).contains(&record.proc_id)
-                    });
-                if slider {
+                let slider = controls.iter().find(|record| {
+                    item.is_resource_control()
+                        && record.handle == item.handle
+                        && (48..=63).contains(&record.proc_id)
+                });
+                if let Some(slider) = slider {
+                    let start = global_to_dialog_local_point(bounds, event.where_v, event.where_h);
+                    let grab = ppc_slider_grab_offset(memory, item.handle, slider.proc_id, start)
+                        .unwrap_or_default();
+                    let input = ppc_button_tracking_input(event_queue, input);
                     let _ = ppc_track_scroll_control_value(
                         memory,
                         handles,
@@ -7013,11 +7095,11 @@ fn ppc_modal_dialog(
                         vfs_resources,
                         current_resource_refnum,
                         item.handle,
-                        input.mouse_v.saturating_sub(bounds.0),
-                        input.mouse_h.saturating_sub(bounds.1),
+                        input.mouse_v.saturating_sub(bounds.0).saturating_sub(grab.0),
+                        input.mouse_h.saturating_sub(bounds.1).saturating_sub(grab.1),
                     );
                     if input.mouse_button {
-                        startup.modal_dialog_slider = Some((dialog, hit, item.handle));
+                        startup.modal_dialog_slider = Some((dialog, hit, item.handle, grab));
                         popup_action = Some(PpcImportAction::Yield(u64::MAX));
                         return None;
                     }
@@ -7052,7 +7134,10 @@ fn ppc_modal_dialog(
         }),
         Some(3 | 5) => {
             let event = event.as_ref().unwrap();
+            let previous_selection = startup.modal_shift_selection.take();
+            let shift = event.modifiers & 0x0200 != 0;
             let character = event.message as u8;
+            let command = event.modifiers & crate::dialog_manager::MODIFIER_CMD_KEY != 0;
             let decision = crate::dialog_manager::evaluate_modal_dialog_key(
                 event.what,
                 event.message,
@@ -7126,39 +7211,75 @@ fn ppc_modal_dialog(
                     );
                 }
                 None
-            } else if character.eq_ignore_ascii_case(&b'a') && event.modifiers & 0x0100 != 0 {
+            } else if matches!(character, 0x08 | 0x1c..=0xff) {
                 let te_handle = memory
                     .read_u32_be(dialog + DIALOG_TEXT_HANDLE_OFFSET)
                     .unwrap_or(0);
-                if let Some(te_ptr) = ppc_te_record_ptr(memory, te_handle) {
-                    let length = memory
-                        .read_u16_be(te_ptr + PPC_TE_LENGTH_OFFSET)
-                        .unwrap_or(0);
-                    let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET, 0);
-                    let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET, length);
-                    handled_edit_event = true;
+                if command && character.eq_ignore_ascii_case(&b'a') {
+                    if let Some(te_ptr) = ppc_te_record_ptr(memory, te_handle) {
+                        let length = memory
+                            .read_u16_be(te_ptr + PPC_TE_LENGTH_OFFSET)
+                            .unwrap_or(0);
+                        let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET, 0);
+                        let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET, length);
+                        handled_edit_event = true;
+                    }
+                } else if matches!(character, 0x1e | 0x1f)
+                    || (shift && matches!(character, 0x1c | 0x1d))
+                {
+                    // TEKey only gets a character byte. Handle Shift here, while
+                    // the event modifiers and direction of selection are available.
+                    let horizontal = matches!(character, 0x1c | 0x1d);
+                    if let Some(te_ptr) = ppc_te_record_ptr(memory, te_handle).filter(|ptr| {
+                        horizontal || matches!(memory.read_u16_be(*ptr + PPC_TE_N_LINES_OFFSET), Some(0 | 1))
+                    }) {
+                        let length = memory.read_u16_be(te_ptr + PPC_TE_LENGTH_OFFSET).unwrap_or(0);
+                        let start = memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET).unwrap_or(0).min(length);
+                        let end = memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET).unwrap_or(0).min(length);
+                        // TERec stores sorted endpoints. Reuse direction only
+                        // while the guest still has the same selection.
+                        let (anchor, focus) = match previous_selection {
+                            Some((handle, a, f)) if handle == te_handle
+                                && (a.min(f), a.max(f)) == (start, end) => (a, f),
+                            _ if matches!(character, 0x1c | 0x1e) => (end, start),
+                            _ => (start, end),
+                        };
+                        let caret = match character {
+                            0x1c => focus.saturating_sub(1),
+                            0x1d => focus.saturating_add(1).min(length),
+                            0x1e => 0,
+                            _ => length,
+                        };
+                        let anchor = if shift {
+                            startup.modal_shift_selection = Some((te_handle, anchor, caret));
+                            anchor
+                        } else {
+                            caret
+                        };
+                        let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET, caret.min(anchor));
+                        let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET, caret.max(anchor));
+                        handled_edit_event = true;
+                    }
+                } else if !command || character.is_ascii_control() {
+                    // TEKey sees only the byte, so an unhandled printable Command
+                    // shortcut would replace the selection with its character.
+                    let mut allocator = PpcProcessAllocatorView {
+                        memory_manager: process_memory_manager,
+                    };
+                    let result = ppc_te_key(
+                        Some(&mut allocator),
+                        memory,
+                        heap_cursor,
+                        heap_limit,
+                        last_mem_error,
+                        handles,
+                        te_handle,
+                        character,
+                    );
+                    *last_mem_error = result;
+                    handled_edit_event = result == PPC_NO_ERR;
                 }
-                None
-            } else if matches!(character, 0x08 | 0x20..=0x7e) {
-                let te_handle = memory
-                    .read_u32_be(dialog + DIALOG_TEXT_HANDLE_OFFSET)
-                    .unwrap_or(0);
-                let mut allocator = PpcProcessAllocatorView {
-                    memory_manager: process_memory_manager,
-                };
-                let result = ppc_te_key(
-                    Some(&mut allocator),
-                    memory,
-                    heap_cursor,
-                    heap_limit,
-                    last_mem_error,
-                    handles,
-                    te_handle,
-                    character,
-                );
-                *last_mem_error = result;
-                if result == PPC_NO_ERR {
-                    handled_edit_event = true;
+                if handled_edit_event {
                     let _ = ppc_draw_dialog(
                         window_list,
                         param_text,

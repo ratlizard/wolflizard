@@ -2,11 +2,50 @@
 
 use super::*;
 
+fn ppc_scroll_arrow_interior(
+    (mut top, mut left, mut bottom, mut right): (i16, i16, i16, i16),
+    decrement: bool,
+) -> (i16, i16, i16, i16) {
+    let (start, end) = if bottom.saturating_sub(top) >= right.saturating_sub(left) {
+        (&mut top, &mut bottom)
+    } else {
+        (&mut left, &mut right)
+    };
+    if decrement {
+        *end = (*end).min(start.saturating_add(16));
+    } else {
+        *start = (*start).max(end.saturating_sub(16));
+    }
+    (top + 1, left + 1, bottom - 1, right - 1)
+}
+
 pub(super) fn ppc_button_feedback_rows(
+    theme: UiThemeId,
     rect: (i16, i16, i16, i16),
     proc_id: i16,
 ) -> (i16, Vec<Vec<i16>>) {
     match proc_id {
+        0..=2 if theme == UiThemeId::ClassicSystem7 => {
+            // Leave the one-pixel frame intact when inverting the face.
+            let (top, left, bottom, right) = match proc_id {
+                1 => crate::control_manager::standard_checkbox_layout(rect).indicator,
+                2 => crate::control_manager::standard_radio_button_layout(rect).indicator,
+                _ => rect,
+            };
+            if bottom.saturating_sub(top) <= 2 || right.saturating_sub(left) <= 2 {
+                return (top, Vec::new());
+            }
+            let face = (top + 1, left + 1, bottom - 1, right - 1);
+            let rows = match proc_id {
+                1 => ppc_round_rect_rows(face, 0, 0),
+                2 => ppc_oval_rows(face),
+                _ => {
+                    let oval = crate::control_manager::STANDARD_BUTTON_OVAL - 2;
+                    ppc_round_rect_rows(face, oval, oval)
+                }
+            };
+            (face.0, rows)
+        }
         1 => {
             let indicator = crate::control_manager::standard_checkbox_layout(rect).indicator;
             (indicator.0, ppc_round_rect_rows(indicator, 0, 0))
@@ -1535,10 +1574,13 @@ pub(super) fn ppc_dispatch_legacy_control(
             };
             // Standard push buttons return part 10, checkboxes and radios return 11.
             let kind = proc_id.map_or(-1, |id| crate::control_manager::standard_control_kind(id).0);
-            if matches!(part, 10 | 11)
+            let button = matches!(part, 10 | 11) && matches!(kind, 0..=2);
+            // A nil-action scroll arrow or page click only succeeds when
+            // released over the same part. The caller applies the step.
+            let scroll_step = kind == 16 && matches!(part, 20..=23);
+            if (button || scroll_step)
                 && action_proc == 0
                 && (input.mouse_button || tracking.is_some())
-                && matches!(kind, 0..=2)
             {
                 let control = ppc_control_ptr(memory, handle)?;
                 let owner = memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET)?;
@@ -1572,10 +1614,37 @@ pub(super) fn ppc_dispatch_legacy_control(
                                 handle,
                             );
                         }
-                    } else if pressed != tracking.is_some_and(|(_, inverted)| inverted) {
-                        let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
-                        let (top, rows) = ppc_button_feedback_rows(rect, kind);
-                        ppc_invert_rows(memory, gworlds, owner, top, rows);
+                    } else if pressed != tracking.is_some_and(|(_, highlighted)| highlighted) {
+                        if scroll_step {
+                            // The scroll bar renderer uses contrlHilite to select
+                            // the arrow or page. Leave the value to the caller.
+                            let hilite = if pressed { part as u8 } else { 0 };
+                            memory.write_u8(control + PPC_CONTROL_HILITE_OFFSET, hilite)?;
+                            if matches!(part, 20 | 21)
+                                && ppc_ui_theme(gworlds) == UiThemeId::ClassicSystem7
+                            {
+                                // Invert the face and glyph together. The classic
+                                // arrow and selection fill are both black.
+                                let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
+                                let face = ppc_scroll_arrow_interior(rect, part == 20);
+                                let rows = ppc_round_rect_rows(face, 0, 0);
+                                ppc_invert_rows(memory, gworlds, owner, face.0, rows);
+                            } else {
+                                let _ = ppc_draw_control(
+                                    memory,
+                                    handles,
+                                    controls,
+                                    gworlds,
+                                    vfs_resources,
+                                    current_resource_refnum,
+                                    handle,
+                                );
+                            }
+                        } else {
+                            let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
+                            let (top, rows) = ppc_button_feedback_rows(ppc_ui_theme(gworlds), rect, kind);
+                            ppc_invert_rows(memory, gworlds, owner, top, rows);
+                        }
                     }
                     toolbox_startup.tracked_button = input.mouse_button.then_some((handle, pressed));
                     if !input.mouse_button && !inside {
@@ -1596,9 +1665,6 @@ pub(super) fn ppc_dispatch_legacy_control(
                     // Classic scroll bars commit on mouse-up. Keep the original
                     // local grab point in r4 while TrackControl is suspended.
                     let input = ppc_button_tracking_input(event_queue, input);
-                    if input.mouse_button {
-                        return Some(PpcImportAction::Yield(u64::MAX));
-                    }
                     let control = ppc_control_ptr(memory, handle)?;
                     let owner = memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET)?;
                     let surface = ppc_live_quickdraw_surface(memory, gworlds, owner)?;
@@ -1608,15 +1674,39 @@ pub(super) fn ppc_dispatch_legacy_control(
                     let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
                     let (top, left, bottom, right) = rect;
                     // Match the classic scroll box's 30-pixel drag tolerance.
-                    if !(i32::from(top) - 30..i32::from(bottom) + 30).contains(&(i32::from(v) + dv))
-                        || !(i32::from(left) - 30..i32::from(right) + 30).contains(&(i32::from(h) + dh))
-                    {
-                        return Some(PpcImportAction::Return(0));
-                    }
+                    let inside = (i32::from(top) - 30..i32::from(bottom) + 30)
+                        .contains(&(i32::from(v) + dv))
+                        && (i32::from(left) - 30..i32::from(right) + 30)
+                            .contains(&(i32::from(h) + dh));
                     let vertical = bottom.saturating_sub(top) > right.saturating_sub(left);
                     let delta = if vertical { dv } else { dh };
                     let length = if vertical { bottom.saturating_sub(top) } else { right.saturating_sub(left) };
                     let thumb = ppc_scroll_thumb(memory, control, i32::from(length) - 32)?;
+                    // Preview the pixel displacement without quantizing it to
+                    // a value. Erase on exit, cancellation and before commit.
+                    let outline = (input.mouse_button && inside).then(|| {
+                        let offset = 16 + (thumb.offset + delta).clamp(0, thumb.travel);
+                        let size = thumb.size as i16;
+                        if vertical {
+                            let y = top + offset as i16;
+                            (y, left, y + size, right)
+                        } else {
+                            let x = left + offset as i16;
+                            (top, x, bottom, x + size)
+                        }
+                    });
+                    if outline != toolbox_startup.scroll_outline {
+                        for bounds in [toolbox_startup.scroll_outline, outline].into_iter().flatten() {
+                            ppc_toggle_scroll_outline(memory, gworlds, owner, bounds);
+                        }
+                        toolbox_startup.scroll_outline = outline;
+                    }
+                    if input.mouse_button {
+                        return Some(PpcImportAction::Yield(u64::MAX));
+                    }
+                    if !inside {
+                        return Some(PpcImportAction::Return(0));
+                    }
                     if let Some(next) = thumb.dragged_value(delta) {
                         memory.write_u16_be(control + PPC_CONTROL_VALUE_OFFSET, next as u16)?;
                         let _ = ppc_draw_control(
@@ -1632,6 +1722,11 @@ pub(super) fn ppc_dispatch_legacy_control(
                 let slider = controls.iter().any(|record| {
                     record.handle == cpu.gpr[3] && (48..=63).contains(&record.proc_id)
                 });
+                let input = if slider {
+                    ppc_button_tracking_input(event_queue, input)
+                } else {
+                    input
+                };
                 let live = if slider {
                     ppc_control_ptr(memory, cpu.gpr[3])
                         .and_then(|control| memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET))
@@ -3405,6 +3500,25 @@ pub(super) fn ppc_clamp_control_value(memory: &mut PpcSectionMem, control: u32) 
     );
 }
 
+// XOR a gray frame through the owner's clip and visible regions.
+fn ppc_toggle_scroll_outline(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    owner: u32,
+    (top, left, bottom, right): (i16, i16, i16, i16),
+) {
+    let rows = (top..bottom)
+        .map(|y| {
+            (left..right)
+                .filter(|&x| y == top || y == bottom - 1 || x == left || x == right - 1)
+                .filter(|&x| (x ^ y) & 1 == 0)
+                .flat_map(|x| [x, x + 1])
+                .collect()
+        })
+        .collect();
+    ppc_invert_rows(memory, gworlds, owner, top, rows);
+}
+
 // Match the 16-pixel box and integer placement used by scrollbar_thumb_rect.
 struct PpcScrollThumb {
     value: i32,
@@ -4735,6 +4849,33 @@ fn ppc_draw_slider(
         }
     }
     wrote
+}
+
+/// Preserve the grab point on the travel axis. A track click still
+/// centres the thumb under the pointer.
+pub(super) fn ppc_slider_grab_offset(
+    memory: &mut PpcSectionMem,
+    handle: u32,
+    proc_id: i16,
+    point: (i16, i16),
+) -> Option<(i16, i16)> {
+    let control = ppc_control_ptr(memory, handle)?;
+    let layout = ppc_slider_layout(
+        proc_id,
+        ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?,
+        memory.read_u16_be(control + PPC_CONTROL_VALUE_OFFSET)? as i16,
+        memory.read_u16_be(control + PPC_CONTROL_MIN_OFFSET)? as i16,
+        memory.read_u16_be(control + PPC_CONTROL_MAX_OFFSET)? as i16,
+    );
+    if !ppc_point_in_rect(point, layout.thumb) {
+        return Some((0, 0));
+    }
+    let half = PPC_SLIDER_THUMB_WIDTH / 2;
+    Some(if layout.vertical {
+        (point.0 - layout.thumb.0 - half, 0)
+    } else {
+        (0, point.1 - layout.thumb.1 - half)
+    })
 }
 
 /// Value whose thumb is centred nearest to the point, clamped to the range.

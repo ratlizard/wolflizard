@@ -41,13 +41,19 @@ pub struct PpcToolboxStartupState {
     pub(super) definition_globals: u32,
     /// The rectangle an application LDEF message points lRect at.
     pub(super) list_definition_rect: u32,
-    /// Standard button handle and inverted face or indicator while TrackControl is suspended.
+    /// Tracked button or scroll bar handle and whether the pressed part is highlighted during TrackControl.
     pub(super) tracked_button: Option<(u32, bool)>,
+    /// Port-local outline currently inverted during a scroll box drag.
+    pub(super) scroll_outline: Option<(i16, i16, i16, i16)>,
+    /// Dialog, edit field index, TextEdit handle and original caret or word bounds.
+    pub(super) modal_edit_drag: Option<(u32, usize, u32, (u16, u16))>,
+    /// TextEdit handle, fixed anchor and moving end of a Shift-arrow selection.
+    pub(super) modal_shift_selection: Option<(u32, u16, u16)>,
     /// Dialog, DITL item number and current pressed appearance.
     pub(super) modal_dialog_button: Option<(u32, u16, bool)>,
     /// A ModalDialog slider drag still in progress: the dialog, the item
-    /// number and its control handle.
-    pub(super) modal_dialog_slider: Option<(u32, u16, u32)>,
+    /// number, control handle and pointer offset from the thumb centre.
+    pub(super) modal_dialog_slider: Option<(u32, u16, u32, (i16, i16))>,
     /// Clip region handles not lent to a window definition's wDraw. Each
     /// active draw has its own, because a definition may cause another
     /// exposure before it returns.
@@ -237,6 +243,9 @@ impl Default for PpcToolboxStartupState {
             definition_globals: 0,
             list_definition_rect: 0,
             tracked_button: None,
+            scroll_outline: None,
+            modal_edit_drag: None,
+            modal_shift_selection: None,
             modal_dialog_button: None,
             modal_dialog_slider: None,
             definition_clips_free: Vec::new(),

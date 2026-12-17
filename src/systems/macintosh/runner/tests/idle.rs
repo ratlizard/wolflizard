@@ -689,8 +689,8 @@ fn volume_query_idle_proof_tracks_working_directory_changes() {
     let mounted = IdleCycleHostSnapshot::capture(&runner.dispatcher);
     runner.dispatcher.vfs_volumes.with_mut(|volumes| volumes[0].free_blocks -= 1);
     assert_ne!(mounted, IdleCycleHostSnapshot::capture(&runner.dispatcher));
-    assert!(idle_cycle_trap_is_journal_complete(0xA007, true, true, true, 0, false));
-    assert!(!idle_cycle_trap_is_journal_complete(0xA407, true, true, true, 0, false));
+    assert!(idle_cycle_trap_is_journal_complete(0xA007, true, true, true, 0, false, false));
+    assert!(!idle_cycle_trap_is_journal_complete(0xA407, true, true, true, 0, false, false));
 }
 
 #[test]
@@ -1518,8 +1518,7 @@ fn spin_fastfwd_saved_register_deadline_rejects_expired_or_unsafe_loops() {
         (0x0001_0002, 0xA976), // Different trap.
         (0x0001_0006, 0xB080), // MOVE clobbers the comparison register.
         (0x0001_0008, 0x62F4), // Branch includes extra, unchecked work.
-        (0x0001_0008, 0x6200), // Extended branch encoding.
-        (0x0001_0008, 0x6EF6), // Signed comparison has different semantics.
+        (0x0001_0008, 0x6200), // Extended branch encoding with zero displacement.
     ] {
         let mut runner = saved_register_deadline_wait(100, 105);
         runner.bus.write_word(address, replacement);
@@ -1709,6 +1708,7 @@ fn spin_fastfwd_template_a_advances_ticks_and_skips_loop() {
     runner.set_guest_tick_for_test(100);
     runner.m68k.cpu.write_reg(Register::D3, 500);
     runner.m68k.cpu.write_reg(Register::A7, 0x0010_0000);
+    runner.m68k.cpu.write_reg(Register::PC, base + 4);
 
     let pc_after_trap = base + 4;
     let mut count = 0usize;
@@ -1717,14 +1717,20 @@ fn spin_fastfwd_template_a_advances_ticks_and_skips_loop() {
     assert!(!hit_cap, "no tick_cap was set, cap should not trip");
     assert_eq!(runner.guest_tick(), 501, "advanced to D3+imm");
     assert_eq!(runner.bus.read_long(0x016A), 501, "bus $016A in sync");
+    assert_eq!(runner.bus.read_long(0x0010_0000), 501);
+    assert_eq!(count, 0, "post-trap body remains for exact CPU execution");
+    for _ in 0..4 {
+        assert!(matches!(
+            runner.m68k.cpu.step(&mut runner.bus),
+            crate::cpu::StepResult::Ok
+        ));
+    }
     // After fall-through: Dn = final_tick - imm = 501 - 1 = 500 (= D3).
     assert_eq!(runner.m68k.cpu.read_reg(Register::D0), 500);
     // A7 += 4 (the popped tick slot).
     assert_eq!(runner.m68k.cpu.read_reg(Register::A7), 0x0010_0004);
     // PC past BHI (base + 12).
     assert_eq!(runner.m68k.cpu.read_reg(Register::PC), base + 12);
-    // 4 synthesised instructions accounted for.
-    assert_eq!(count, 4);
 }
 
 #[test]
@@ -1824,6 +1830,7 @@ fn spin_fastfwd_template_b_memory_target_variant() {
     runner.set_guest_tick_for_test(100);
     runner.m68k.cpu.write_reg(Register::A6, a6);
     runner.m68k.cpu.write_reg(Register::A7, 0x0010_0000);
+    runner.m68k.cpu.write_reg(Register::PC, base + 4);
 
     let pc_after_trap = base + 4;
     let mut count = 0usize;
@@ -1833,12 +1840,17 @@ fn spin_fastfwd_template_b_memory_target_variant() {
     // target_tick = mem_target + 1 = 400 + 1 = 401.
     assert_eq!(runner.guest_tick(), 401);
     assert_eq!(runner.bus.read_long(0x016A), 401);
+    assert_eq!(count, 0);
+    for _ in 0..3 {
+        assert!(matches!(
+            runner.m68k.cpu.step(&mut runner.bus),
+            crate::cpu::StepResult::Ok
+        ));
+    }
     // Template B exit: D0 = final_tick (no SUBQ).
     assert_eq!(runner.m68k.cpu.read_reg(Register::D0), 401);
     assert_eq!(runner.m68k.cpu.read_reg(Register::A7), 0x0010_0004);
     assert_eq!(runner.m68k.cpu.read_reg(Register::PC), base + 12);
-    // Template B synthesises 3 instructions (MOVE, CMP, BLS).
-    assert_eq!(count, 3);
 }
 
 /// A memory-target loop with stateful work before `_TickCount` must not be
@@ -1908,16 +1920,23 @@ fn spin_fastfwd_template_b_signed_ble_variant() {
     runner.set_guest_tick_for_test(100);
     runner.m68k.cpu.write_reg(Register::A5, a5);
     runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.m68k.cpu.write_reg(Register::PC, base + 4);
 
     let mut count = 0usize;
     let hit_cap = runner.try_tickcount_spin_fastfwd(base + 4, None, &mut count);
 
     assert!(!hit_cap);
     assert_eq!(runner.guest_tick(), 401);
+    assert_eq!(count, 0);
+    for _ in 0..3 {
+        assert!(matches!(
+            runner.m68k.cpu.step(&mut runner.bus),
+            crate::cpu::StepResult::Ok
+        ));
+    }
     assert_eq!(runner.m68k.cpu.read_reg(Register::D0), 401);
     assert_eq!(runner.m68k.cpu.read_reg(Register::A7), sp + 4);
     assert_eq!(runner.m68k.cpu.read_reg(Register::PC), base + 12);
-    assert_eq!(count, 3);
 }
 
 #[test]
@@ -1944,16 +1963,23 @@ fn spin_fastfwd_template_b_signed_blt_variant() {
     runner.set_guest_tick_for_test(100);
     runner.m68k.cpu.write_reg(Register::A5, a5);
     runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.m68k.cpu.write_reg(Register::PC, base + 4);
 
     let mut count = 0usize;
     let hit_cap = runner.try_tickcount_spin_fastfwd(base + 4, None, &mut count);
 
     assert!(!hit_cap);
     assert_eq!(runner.guest_tick(), 400);
+    assert_eq!(count, 0);
+    for _ in 0..3 {
+        assert!(matches!(
+            runner.m68k.cpu.step(&mut runner.bus),
+            crate::cpu::StepResult::Ok
+        ));
+    }
     assert_eq!(runner.m68k.cpu.read_reg(Register::D0), 400);
     assert_eq!(runner.m68k.cpu.read_reg(Register::A7), sp + 4);
     assert_eq!(runner.m68k.cpu.read_reg(Register::PC), base + 12);
-    assert_eq!(count, 3);
 }
 
 #[test]
@@ -2020,6 +2046,7 @@ fn spin_fastfwd_template_c_absolute_long_target_variant() {
     runner.bus.write_long(0x016A, 100);
     runner.set_guest_tick_for_test(100);
     runner.m68k.cpu.write_reg(Register::A7, 0x0010_0000);
+    runner.m68k.cpu.write_reg(Register::PC, base + 4);
 
     let pc_after_trap = base + 4;
     let mut count = 0usize;
@@ -2028,10 +2055,49 @@ fn spin_fastfwd_template_c_absolute_long_target_variant() {
     assert!(!hit_cap);
     assert_eq!(runner.guest_tick(), 400);
     assert_eq!(runner.bus.read_long(0x016A), 400);
+    assert_eq!(count, 0);
+    for _ in 0..3 {
+        assert!(matches!(
+            runner.m68k.cpu.step(&mut runner.bus),
+            crate::cpu::StepResult::Ok
+        ));
+    }
     assert_eq!(runner.m68k.cpu.read_reg(Register::D0), 400);
     assert_eq!(runner.m68k.cpu.read_reg(Register::A7), 0x0010_0004);
     assert_eq!(runner.m68k.cpu.read_reg(Register::PC), base + 14);
-    assert_eq!(count, 3);
+}
+
+#[test]
+fn spin_fastfwd_speculative_covers_elapsed_local_and_novel_shapes() {
+    // Elapsed-local loop shape (PR #7162 Template I) with zero template code:
+    //   SUBQ.W #4,A7; _TickCount; MOVE.L (A7)+,D0
+    //   SUB.L (-4,A6),D0; CMP.L D0,D7; BGT.S back
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let base = 0x0001_0000u32;
+    let a6 = 0x0010_1000u32;
+    let sp = 0x0010_0000u32;
+    runner.bus.write_word(base, 0x594F);
+    runner.bus.write_word(base + 2, 0xA975);
+    runner.bus.write_word(base + 4, 0x201F);
+    runner.bus.write_word(base + 6, 0x90AE);
+    runner.bus.write_word(base + 8, 0xFFFC);
+    runner.bus.write_word(base + 10, 0xBE80);
+    runner.bus.write_word(base + 12, 0x6EF2);
+    runner.bus.write_word(base + 14, 0x4E71);
+    runner.bus.write_long(a6 - 4, 100);
+    runner.bus.write_long(0x016A, 100);
+    runner.bus.write_long(sp, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.m68k.cpu.write_reg(Register::A6, a6);
+    runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.m68k.cpu.write_reg(Register::D7, 15);
+    runner.m68k.cpu.write_reg(Register::PC, base + 4);
+
+    let mut count = 0usize;
+    assert!(!runner.try_tickcount_spin_fastfwd(base + 4, None, &mut count));
+    assert_eq!(runner.guest_tick(), 115);
+    assert_eq!(runner.bus.read_long(sp), 115);
+    assert_eq!(count, 0);
 }
 
 #[test]
@@ -3330,7 +3396,14 @@ fn virtual_idle_cursor_is_invisible_across_fixed_slices() {
 
 #[test]
 fn track_control_custom_cdef_preserves_guest_parts_and_release_cancellation() {
-    for (initial_part, release_part) in [(42u16, 42u16), (42, 17), (42, 0), (0, 0)] {
+    for (initial_part, release_part, queued) in [
+        (42u16, 42u16, false),
+        (42, 17, false),
+        (42, 0, false),
+        (0, 0, false),
+        (42, 42, true),
+        (42, 0, true),
+    ] {
         let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
         let base = 0x0001_0000u32;
         let sp = 0x0010_0000u32;
@@ -3413,17 +3486,26 @@ fn track_control_custom_cdef_preserves_guest_parts_and_release_cancellation() {
         runner
             .bus
             .write_long(supplied_part, u32::from(release_part));
-        runner
-            .dispatcher
-            .input_state
-            .set_mouse_position_for_test((105, 125));
-        runner
-            .dispatcher
-            .input_state
-            .set_mouse_button_for_test(false);
-        runner
-            .bus
-            .write_byte(crate::memory::globals::addr::MB_STATE, 0x80);
+        if queued {
+            runner.push_mouse_up(105, 125);
+            if release_part == 0 {
+                runner.push_mouse_down(120, 140);
+            } else {
+                runner.set_mouse_position(180, 220);
+            }
+        } else {
+            runner
+                .dispatcher
+                .input_state
+                .set_mouse_position_for_test((105, 125));
+            runner
+                .dispatcher
+                .input_state
+                .set_mouse_button_for_test(false);
+            runner
+                .bus
+                .write_byte(crate::memory::globals::addr::MB_STATE, 0x80);
+        }
         let (_, running) = runner.run_steps(512, None);
         assert!(running);
         assert!(!runner.dispatcher.is_control_tracking());
@@ -3836,16 +3918,16 @@ fn changing_menu_clear_cancels_an_idle_probe_before_it_can_park() {
     assert!(runner.idle_cycle_probe.is_none());
     assert!(runner.idle_cycle_sleep.is_none());
     assert!(!idle_cycle_trap_is_journal_complete(
-        0xA938, true, true, true, 0, false
+        0xA938, true, true, true, 0, false, false
     ));
     assert!(!idle_cycle_trap_is_journal_complete(
-        0xAD38, true, true, true, 0, false
+        0xAD38, true, true, true, 0, false, false
     ));
     assert!(idle_cycle_trap_is_journal_complete(
-        0xA938, true, true, true, 0, true
+        0xA938, true, true, true, 0, true, false
     ));
     assert!(idle_cycle_trap_is_journal_complete(
-        0xAD38, true, true, true, 0, true
+        0xAD38, true, true, true, 0, true, false
     ));
 }
 
@@ -4432,12 +4514,12 @@ fn virtual_pass_with_unbounded_trap_respects_browser_slice_boundaries() {
 #[test]
 fn sound_status_idle_snapshot_tracks_queued_work_and_callbacks() {
     for selector in [0x0010_0008, 0x0510_0008] {
-        assert!(!idle_cycle_trap_is_journal_complete(0xA800, true, true, true, selector, false));
+        assert!(!idle_cycle_trap_is_journal_complete(0xA800, true, true, true, selector, false, false));
         assert!(virtual_idle_trap_is_journal_complete(0xA800, true, true, true, selector, false));
         assert!(!virtual_idle_trap_is_journal_complete(0xA800, true, true, true, selector, true));
     }
     for selector in [0x0014_0008, 0x0510_0009, 0x0000_0008] {
-        assert!(!idle_cycle_trap_is_journal_complete(0xA800, true, true, true, selector, false));
+        assert!(!idle_cycle_trap_is_journal_complete(0xA800, true, true, true, selector, false, false));
         assert!(!virtual_idle_trap_is_journal_complete(0xA800, true, true, true, selector, false));
     }
     let runner = FixtureRunner::new(1024 * 1024, FixtureRunnerConfig::default());
@@ -6129,6 +6211,113 @@ fn counted_idle_loop_rejects_read_of_unaligned_long_counters_unchanged_high_word
     );
 }
 
+fn self_posted_event_poll_loop(
+    event_mask: u16,
+    post_trap: u16,
+    post_what: u16,
+) -> FixtureRunner {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let code = 0x0002_0000u32;
+    let event = 0x0021_0100u32;
+    // loop:
+    //   CLR.W -(A7)              ; result slot
+    //   MOVE.W #event_mask, -(A7)
+    //   PEA event
+    //   CLR.L -(A7)              ; sleep = 0
+    //   CLR.L -(A7)              ; mouseRgn = NULL
+    //   _WaitNextEvent ($A860)
+    //   TST.W (A7)+
+    //   BNE.S loop
+    //   MOVEA.W #post_what, A0
+    //   MOVEQ #0, D0
+    //   post_trap ($A02F PostEvent or $A12F PPostEvent)
+    //   BRA.S loop
+    let mut words = vec![
+        0x4267,
+        0x3F3C,
+        event_mask,
+        0x4879,
+        (event >> 16) as u16,
+        event as u16,
+        0x42A7,
+        0x42A7,
+        0xA860,
+        0x4A5F,
+    ];
+    let bne_disp = (-(words.len() as i32 * 2 + 2)) as i8 as u8;
+    words.push(0x6600 | u16::from(bne_disp));
+    words.extend([0x307C, post_what, 0x7000, post_trap]);
+    let bra_disp = (-(words.len() as i32 * 2 + 2)) as i8 as u8;
+    words.push(0x6000 | u16::from(bra_disp));
+    for (i, word) in words.into_iter().enumerate() {
+        runner.bus.write_word(code + i as u32 * 2, word);
+    }
+    runner
+        .bus
+        .write_word(crate::memory::globals::addr::SYS_EVT_MASK, 0xFFFF);
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, 0x0010_0000);
+    runner.set_guest_tick_for_test(100);
+    runner.bus.write_long(0x016A, 100);
+    runner.set_instructions_per_tick(100_000);
+    runner.dispatcher.set_sent_open_app_event_for_test(true);
+    runner
+}
+
+#[test]
+fn self_posted_app_event_wait_next_event_loop_parks_and_wakes_for_input() {
+    let mut runner = self_posted_event_poll_loop(0xFFFF, 0xA02F, 12);
+    runner.run_steps_internal(
+        20_000,
+        Some(100),
+        0,
+        true,
+        false,
+        FrameFinalization::Deferred,
+    );
+    assert!(
+        runner.idle_cycle_sleep.is_some(),
+        "self-pumping WaitNextEvent(null) -> PostEvent(app1Evt) -> WaitNextEvent(app1Evt) loop should park"
+    );
+    assert_eq!(runner.guest_tick(), 100);
+    assert!(runner.dispatcher.event_queue.is_empty());
+    assert!(runner.dispatcher.os_event_queue_nodes.is_empty());
+
+    // A real host event must immediately wake the parked sleep and be delivered.
+    runner.push_mouse_down(20, 30);
+    for _ in 0..32 {
+        runner.run_steps_internal(
+            8,
+            Some(100),
+            0,
+            true,
+            false,
+            FrameFinalization::Deferred,
+        );
+        if runner.bus.read_word(0x0021_0100) == 1 {
+            break;
+        }
+    }
+    assert_eq!(runner.bus.read_word(0x0021_0100), 1);
+    assert!(runner.idle_cycle_sleep.is_none());
+
+    // Input tracing must preserve every observed event without parking.
+    let mut traced = self_posted_event_poll_loop(0xFFFF, 0xA02F, 12);
+    traced.dispatcher.input_trace_enabled = true;
+    traced.run_steps_internal(
+        20_000,
+        Some(100),
+        0,
+        true,
+        false,
+        FrameFinalization::Deferred,
+    );
+    assert!(
+        traced.idle_cycle_sleep.is_none(),
+        "input tracing must disable self-posted-event idle parking"
+    );
+}
+
 #[test]
 fn probe_promotion_preserves_pre_promotion_write_for_replay_and_invalidation() {
     let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
@@ -6222,6 +6411,243 @@ fn probe_promotion_preserves_pre_promotion_write_for_replay_and_invalidation() {
     assert!(
         runner.virtual_idle_cycle.is_none() && runner.virtual_idle_kept.is_none(),
         "external mutation of pre-promotion scratch word must invalidate replay",
+    );
+}
+
+#[test]
+fn trapless_spin_cleans_up_write_probe_on_trap_during_probe() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let code = 0x0001_0000u32;
+    let sp = 0x0030_0000u32;
+
+    // 9,000 NOPs (past the 8,192 first-probe threshold) followed by TickCount
+    // ($A975) and STOP so slice 2 arms the trapless probe and immediately hits
+    // an A-line trap inside the probe.
+    for i in 0..10_050u32 {
+        runner.bus.write_word(code + 2 * i, 0x4E71); // NOP
+    }
+    let trap_pc = code + 2 * 10_050;
+    runner.bus.write_word(trap_pc, 0xA975); // _TickCount
+    runner.bus.write_word(trap_pc + 2, 0x4E72);
+    runner.bus.write_word(trap_pc + 4, 0x2000);
+
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.bus.write_long(0x016A, 600);
+    runner.set_guest_tick_for_test(600);
+    runner.set_instructions_per_tick(100_000);
+
+    // Slice 1: 10,000 NOPs -> arms ready_to_probe for slice 2.
+    let (steps1, running1) = runner.run_gui_cpu_slice(10_000, 601);
+    assert!(running1);
+    assert_eq!(steps1, 10_000);
+    assert!(!runner.bus.write_probe_active());
+
+    // Slice 2: arms probe at NOP #10,000, hits _TickCount 50 instructions later.
+    // _TickCount writes its 32-bit Pascal result into the caller's slot at (SP).
+    let (_steps2, _running2) = runner.run_gui_cpu_slice(10_000, 601);
+    assert_eq!(runner.bus.read_long(sp), 600);
+    assert!(!runner.bus.write_probe_active());
+    assert!(runner.trapless_spin_probe.is_none());
+}
+
+#[test]
+fn trapless_spin_elides_nested_ram_poll_and_matches_vbl_exit() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let outer = 0x0001_0000u32;
+    let poll_sub = 0x0001_0100u32;
+    let vbl_proc = 0x0001_0200u32;
+    let flag_table = 0x0010_0000u32;
+    let vbl_task_ptr = 0x0020_2000u32;
+    let sp = 0x0030_0000u32;
+
+    // Outer loop: while (poll_channels() != 0) {} ; D1 = 42; STOP #$2000
+    let outer_words: [u16; 8] = [
+        0x4EB9, 0x0001, 0x0100, // JSR ($00010100).L
+        0x4A40, // TST.W D0
+        0x66F6, // BNE.S outer (-10)
+        0x722A, // MOVEQ #42, D1
+        0x4E72, 0x2000, // STOP #$2000
+    ];
+    for (i, &w) in outer_words.iter().enumerate() {
+        runner.bus.write_word(outer + 2 * i as u32, w);
+    }
+
+    // Inner helper mimicking a 6-channel audio poll with LINK/UNLK stack scratch:
+    //   LINK A6,#-4; CLR.W -2(A6); CLR.W -4(A6);
+    //   loop: MOVE.W -4(A6),D0; LEA ($00100000).L,A0; MOVE.B (0,A0,D0.W),D0;
+    //         EXT.W D0; OR.W D0,-2(A6); ADDQ.W #1,-4(A6); CMPI.W #6,-4(A6); BNE.S loop;
+    //   MOVE.W -2(A6),D0; UNLK A6; RTS
+    let poll_words: [u16; 26] = [
+        0x4E56, 0xFFFC, // LINK A6, #-4
+        0x426E, 0xFFFE, // CLR.W -2(A6)
+        0x426E, 0xFFFC, // CLR.W -4(A6)
+        0x302E, 0xFFFC, // MOVE.W -4(A6), D0
+        0x41F9, 0x0010, 0x0000, // LEA ($00100000).L, A0
+        0x1030, 0x0000, // MOVE.B (0, A0, D0.W), D0
+        0x4880, // EXT.W D0
+        0x816E, 0xFFFE, // OR.W D0, -2(A6)
+        0x526E, 0xFFFC, // ADDQ.W #1, -4(A6)
+        0x0C6E, 0x0006, 0xFFFC, // CMPI.W #6, -4(A6)
+        0x66E0, // BNE.S $010C (-32)
+        0x302E, 0xFFFE, // MOVE.W -2(A6), D0
+        0x4E5E, // UNLK A6
+        0x4E75, // RTS
+    ];
+    for (i, &w) in poll_words.iter().enumerate() {
+        runner.bus.write_word(poll_sub + 2 * i as u32, w);
+    }
+
+    // VBL callback clears the active channel flag at flag_table + 2 and returns.
+    let vbl_words: [u16; 4] = [
+        0x4239, 0x0010, 0x0002, // CLR.B ($00100002).L
+        0x4E75, // RTS
+    ];
+    for (i, &w) in vbl_words.iter().enumerate() {
+        runner.bus.write_word(vbl_proc + 2 * i as u32, w);
+    }
+
+    runner.bus.write_byte(flag_table + 2, 1);
+    runner.bus.write_word(vbl_task_ptr + 4, 1); // qType = vType
+    runner.bus.write_long(vbl_task_ptr + 6, vbl_proc);
+    runner.bus.write_word(vbl_task_ptr + 10, 2); // vblCount = 2 ticks
+    runner.bus.write_word(vbl_task_ptr + 12, 0);
+    runner.dispatcher.vbl_tasks.push(VblTask {
+        task_ptr: vbl_task_ptr,
+        architecture: CallbackTaskArchitecture::M68k,
+        slot: None,
+        pending: false,
+    });
+
+    runner.m68k.cpu.write_reg(Register::PC, outer);
+    runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.m68k.cpu.core.set_sr_noint_nosp(0x2000);
+    runner.bus.write_long(0x016A, 600);
+    runner.set_guest_tick_for_test(600);
+    runner.set_instructions_per_tick(100_000);
+
+    // Drive 10,000-step slices across ticks (matching headless_time/GUI).
+    for tick_offset in 1..=3u32 {
+        let target = 600 + tick_offset;
+        for _ in 0..20 {
+            let (_steps, running) = runner.run_gui_cpu_slice(10_000, target);
+            if !running || runner.guest_tick() >= target || runner.m68k.cpu.core.stopped != 0 {
+                break;
+            }
+        }
+        if runner.m68k.cpu.core.stopped != 0 {
+            break;
+        }
+    }
+
+    assert_eq!(runner.m68k.cpu.read_reg(Register::D1), 42);
+    assert_eq!(runner.bus.read_byte(flag_table + 2), 0);
+    assert_eq!(runner.guest_tick(), 602);
+    assert!(!runner.bus.write_probe_active());
+    assert!(runner.trapless_spin_probe.is_none());
+    // Without trapless spin elision, 2 ticks × 100,000 instructions execute ~200,000 instructions.
+    assert!(
+        runner.total_instructions() < 40_000,
+        "expected trapless spin elision to execute far fewer than 40k instructions, got {}",
+        runner.total_instructions()
+    );
+}
+
+#[test]
+fn trapless_spin_does_not_skip_ram_mutating_loop() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let code = 0x0001_0000u32;
+    let counter = 0x0010_0000u32;
+    let sp = 0x0030_0000u32;
+
+    // Tight 2-instruction compute loop incrementing RAM on every pass.
+    let words: [u16; 4] = [
+        0x52B9, 0x0010, 0x0000, // ADDQ.L #1, ($00100000).L
+        0x60F8, // BRA.S code (-8)
+    ];
+    for (i, &w) in words.iter().enumerate() {
+        runner.bus.write_word(code + 2 * i as u32, w);
+    }
+
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.bus.write_long(0x016A, 600);
+    runner.set_guest_tick_for_test(600);
+    runner.set_instructions_per_tick(200_000);
+
+    for _ in 0..3 {
+        let (steps, running) = runner.run_steps(10_000, None);
+        assert!(running);
+        assert_eq!(steps, 10_000);
+    }
+    assert_eq!(runner.bus.read_long(counter), 15_000);
+    assert_eq!(runner.total_instructions(), 30_000);
+    assert!(!runner.bus.write_probe_active());
+    assert!(runner.trapless_spin_probe.is_none());
+}
+
+#[test]
+fn trapless_spin_stops_strictly_before_m68k_timer_task() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let code = 0x0001_0000u32;
+    let timer_proc = 0x0001_0200u32;
+    let flag = 0x0010_0000u32;
+    let sp = 0x0030_0000u32;
+
+    // Pure-RAM spin waiting for a mid-tick Time Manager task to clear `flag`.
+    let spin_words: [u16; 7] = [
+        0x4A39, 0x0010, 0x0000, // TST.B ($00100000).L
+        0x66F8, // BNE.S code (-8)
+        0x724D, // MOVEQ #77, D1
+        0x4E72, 0x2000, // STOP #$2000
+    ];
+    for (i, &w) in spin_words.iter().enumerate() {
+        runner.bus.write_word(code + 2 * i as u32, w);
+    }
+    let timer_words: [u16; 4] = [
+        0x4239, 0x0010, 0x0000, // CLR.B ($00100000).L
+        0x4E75, // RTS
+    ];
+    for (i, &w) in timer_words.iter().enumerate() {
+        runner.bus.write_word(timer_proc + 2 * i as u32, w);
+    }
+
+    runner.bus.write_byte(flag, 1);
+    runner.m68k.cpu.write_reg(Register::PC, code);
+    runner.m68k.cpu.write_reg(Register::A7, sp);
+    runner.m68k.cpu.core.set_sr_noint_nosp(0x2000);
+    runner.bus.write_long(0x016A, 600);
+    runner.set_guest_tick_for_test(600);
+    runner.set_instructions_per_tick(100_000);
+    runner.dispatcher.timer_tasks.push(TimerTask {
+        task_ptr: 0x0020_3000,
+        architecture: CallbackTaskArchitecture::M68k,
+        extended: false,
+        callback: timer_proc,
+        active: true,
+        fire_at_tick: 600,
+        // Halfway through tick 600 (~50,000 instructions in).
+        fire_at_subtick: 600_500_000,
+        last_fired_tick: None,
+    });
+
+    for _ in 0..12 {
+        let (_steps, running) = runner.run_gui_cpu_slice(10_000, 601);
+        if !running || runner.m68k.cpu.core.stopped != 0 {
+            break;
+        }
+    }
+
+    assert_eq!(runner.m68k.cpu.read_reg(Register::D1), 77);
+    assert_eq!(runner.bus.read_byte(flag), 0);
+    // Must exit mid-tick on tick 600, proving the skip stopped strictly before
+    // the mid-tick Time Manager task rather than jumping to tick 601.
+    assert_eq!(runner.guest_tick(), 600);
+    assert!(!runner.bus.write_probe_active());
+    assert!(
+        runner.total_instructions() < 20_000,
+        "expected trapless skip before mid-tick timer to execute <20k instructions, got {}",
+        runner.total_instructions()
     );
 }
 
@@ -6373,6 +6799,93 @@ fn parking_only_trap_blocks_in_place_probe_promotion() {
         );
         assert!(runner.virtual_idle_cycle.is_none());
         assert!(runner.virtual_idle_kept.is_none());
+    }
+}
+
+#[test]
+fn spin_fastfwd_non_monotone_early_exit_stops_at_first_exit_tick() {
+    // while (elapsed != 3 && elapsed < 8): exponential probing at offsets
+    // 1, 2, 4, 8 would skip over offset 3 and jump straight to 8.
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let base = 0x0001_0000u32;
+    let sp = 0x0010_0000u32;
+    let words: [u16; 13] = [
+        0x594F, // SUBQ.W #4, A7
+        0xA975, // _TickCount
+        0x201F, // MOVE.L (A7)+, D0
+        0x9087, // SUB.L D7, D0
+        0x0C80, 0x0000, 0x0003, // CMPI.L #3, D0
+        0x6708, // BEQ.S done (+8 -> base+24)
+        0x0C80, 0x0000, 0x0008, // CMPI.L #8, D0
+        0x6DE8, // BLT.S base (-24 -> base+0)
+        0x4E71, // done: NOP
+    ];
+    for (i, w) in words.into_iter().enumerate() {
+        runner.bus.write_word(base + (i as u32) * 2, w);
+    }
+    runner.bus.write_long(0x016A, 100);
+    runner.set_guest_tick_for_test(100);
+    runner.m68k.cpu.write_reg(Register::D7, 100);
+    runner.m68k.cpu.write_reg(Register::A7, sp - 4);
+    runner.m68k.cpu.write_reg(Register::PC, base + 4);
+    runner.bus.write_long(sp - 4, 100);
+
+    let mut count = 0usize;
+    let hit_cap = runner.try_tickcount_spin_fastfwd(base + 4, None, &mut count);
+    assert!(!hit_cap);
+    assert_eq!(
+        runner.guest_tick(),
+        103,
+        "non-monotone exit at elapsed == 3 must stop at 103, not skip to 108",
+    );
+    assert_eq!(runner.bus.read_long(sp - 4), 103);
+
+    // Executing the exit pass on the real CPU reaches `done` with D0 == 3.
+    let (_, running) = runner.run_steps(4, None);
+    assert!(running);
+    assert_eq!(runner.m68k.cpu.read_reg(Register::PC), base + 24);
+    assert_eq!(runner.m68k.cpu.read_reg(Register::D0), 3);
+}
+
+#[test]
+fn spin_fastfwd_rejects_intermediate_tick_persistent_ram_mutation() {
+    // if (elapsed == 3) *(u16 *)flag = 1; while (elapsed < 8);
+    // Skipping from tick 100 to 108 (or to cap 105) would lose the write at 103.
+    let flag = 0x0020_0000u32;
+    for tick_cap in [None, Some(105)] {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let base = 0x0001_0000u32;
+        let sp = 0x0010_0000u32;
+        let words: [u16; 17] = [
+            0x594F, // SUBQ.W #4, A7
+            0xA975, // _TickCount
+            0x201F, // MOVE.L (A7)+, D0
+            0x9087, // SUB.L D7, D0
+            0x0C80, 0x0000, 0x0003, // CMPI.L #3, D0
+            0x6608, // BNE.S +8 -> base+24
+            0x33FC, 0x0001, (flag >> 16) as u16, flag as u16, // MOVE.W #1, (flag).L
+            0x0C80, 0x0000, 0x0008, // CMPI.L #8, D0
+            0x6DE0, // BLT.S -32 -> base+0
+            0x4E71, // done: NOP
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            runner.bus.write_word(base + (i as u32) * 2, w);
+        }
+        runner.bus.write_word(flag, 0);
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.m68k.cpu.write_reg(Register::D7, 100);
+        runner.m68k.cpu.write_reg(Register::A7, sp - 4);
+        runner.m68k.cpu.write_reg(Register::PC, base + 4);
+        runner.bus.write_long(sp - 4, 100);
+
+        let mut count = 0usize;
+        assert!(
+            !runner.try_tickcount_spin_fastfwd(base + 4, tick_cap, &mut count),
+            "persistent RAM mutation at intermediate tick 103 must be rejected (cap={tick_cap:?})",
+        );
+        assert_eq!(runner.guest_tick(), 100);
+        assert_eq!(runner.bus.read_word(flag), 0);
     }
 }
 
@@ -6609,4 +7122,287 @@ fn virtual_idle_skips_multi_anchor_empty_flush_loop_and_wakes_on_os_event() {
         cursor.dispatcher.event_queue.is_empty(),
         "real OS event must be flushed rather than skipped over by virtual_idle"
     );
+}
+
+#[test]
+fn spin_fastfwd_rejects_intermediate_tick_register_mutation() {
+    // if (elapsed == 3) D5 = 1; while (elapsed < 8);
+    // Skipping from tick 100 to 108 (or to cap 105) would leave D5 == 0.
+    for tick_cap in [None, Some(105)] {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let base = 0x0001_0000u32;
+        let sp = 0x0010_0000u32;
+        let words: [u16; 14] = [
+            0x594F, // SUBQ.W #4, A7
+            0xA975, // _TickCount
+            0x201F, // MOVE.L (A7)+, D0
+            0x9087, // SUB.L D7, D0
+            0x0C80, 0x0000, 0x0003, // CMPI.L #3, D0
+            0x6602, // BNE.S +2 -> base+18
+            0x7A01, // MOVEQ #1, D5
+            0x0C80, 0x0000, 0x0008, // CMPI.L #8, D0
+            0x6DE6, // BLT.S -26 -> base+0
+            0x4E71, // done: NOP
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            runner.bus.write_word(base + (i as u32) * 2, w);
+        }
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.m68k.cpu.write_reg(Register::D5, 0);
+        runner.m68k.cpu.write_reg(Register::D7, 100);
+        runner.m68k.cpu.write_reg(Register::A7, sp - 4);
+        runner.m68k.cpu.write_reg(Register::PC, base + 4);
+        runner.bus.write_long(sp - 4, 100);
+
+        let mut count = 0usize;
+        assert!(
+            !runner.try_tickcount_spin_fastfwd(base + 4, tick_cap, &mut count),
+            "register mutation at intermediate tick 103 must be rejected (cap={tick_cap:?})",
+        );
+        assert_eq!(runner.guest_tick(), 100);
+        assert_eq!(runner.m68k.cpu.read_reg(Register::D5), 0);
+    }
+}
+
+#[test]
+fn spin_fastfwd_rejects_intermediate_tick_non_idempotent_increment_and_time_global() {
+    // Case 1: if (elapsed == 3) D5 += 1; while (elapsed < 8);
+    // Fails 2-pass idempotency at tick 103.
+    {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let base = 0x0001_0000u32;
+        let sp = 0x0010_0000u32;
+        let words: [u16; 14] = [
+            0x594F, // SUBQ.W #4, A7
+            0xA975, // _TickCount
+            0x201F, // MOVE.L (A7)+, D0
+            0x9087, // SUB.L D7, D0
+            0x0C80, 0x0000, 0x0003, // CMPI.L #3, D0
+            0x6602, // BNE.S +2 -> base+18
+            0x5285, // ADDQ.L #1, D5
+            0x0C80, 0x0000, 0x0008, // CMPI.L #8, D0
+            0x6DE6, // BLT.S -26 -> base+0
+            0x4E71, // done: NOP
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            runner.bus.write_word(base + (i as u32) * 2, w);
+        }
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.m68k.cpu.write_reg(Register::D5, 0);
+        runner.m68k.cpu.write_reg(Register::D7, 100);
+        runner.m68k.cpu.write_reg(Register::A7, sp - 4);
+        runner.m68k.cpu.write_reg(Register::PC, base + 4);
+        runner.bus.write_long(sp - 4, 100);
+
+        let mut count = 0usize;
+        assert!(!runner.try_tickcount_spin_fastfwd(base + 4, None, &mut count));
+        assert_eq!(runner.guest_tick(), 100);
+    }
+
+    // Case 2: while (TickCount() < 200 && *(u32 *)0x020C == start_time)
+    // Reading low-memory Time ($020C), which `advance_guest_tick` increments
+    // every 60 ticks, must be rejected so we never skip past tick 120.
+    {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let base = 0x0001_0000u32;
+        let sp = 0x0010_0000u32;
+        let words: [u16; 11] = [
+            0x594F, // SUBQ.W #4, A7
+            0xA975, // _TickCount
+            0x201F, // MOVE.L (A7)+, D0
+            0xB087, // CMP.L D7, D0
+            0x6C08, // BGE.S +8 -> base+18 (NOP)
+            0x2238, 0x020C, // MOVE.L ($020C).W, D1
+            0xB286, // CMP.L D6, D1
+            0x67EE, // BEQ.S -18 -> base+0
+            0x4E71, // done: NOP
+            0x4E71,
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            runner.bus.write_word(base + (i as u32) * 2, w);
+        }
+        runner.bus.write_long(0x016A, 100);
+        runner.bus.write_long(0x020C, 5000);
+        runner.set_guest_tick_for_test(100);
+        // Steady-state registers after iteration 1 so only the `$020C` read
+        // guard prevents fast-forwarding past tick 120 (where `Time` increments).
+        runner.m68k.cpu.write_reg(Register::D1, 5000);
+        runner.m68k.cpu.write_reg(Register::D6, 5000);
+        runner.m68k.cpu.write_reg(Register::D7, 200);
+        runner.m68k.cpu.write_reg(Register::A7, sp - 4);
+        runner.m68k.cpu.write_reg(Register::PC, base + 4);
+        runner.bus.write_long(sp - 4, 100);
+
+        let mut count = 0usize;
+        assert!(
+            !runner.try_tickcount_spin_fastfwd(base + 4, None, &mut count),
+            "reading host-mutated Time ($020C) must be rejected",
+        );
+        assert_eq!(runner.guest_tick(), 100);
+    }
+}
+
+#[test]
+fn spin_fastfwd_end_to_end_trap_dispatch_honors_non_monotone_and_ram_mutation() {
+    // End-to-end via `run_steps` (exercising `_TickCount` trap dispatch and the
+    // two-arrival `spin_last_tickcount` gate).
+    // Part 1: non-monotone early exit `while (elapsed != 3 && elapsed < 8)`
+    // reaches `done` at tick 103 in far fewer steps than executing 3 full ticks.
+    {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let base = 0x0001_0000u32;
+        let sp = 0x0010_0000u32;
+        let words: [u16; 14] = [
+            0x594F, // SUBQ.W #4, A7
+            0xA975, // _TickCount
+            0x201F, // MOVE.L (A7)+, D0
+            0x9087, // SUB.L D7, D0
+            0x0C80, 0x0000, 0x0003, // CMPI.L #3, D0
+            0x6708, // BEQ.S done (+8 -> base+24)
+            0x0C80, 0x0000, 0x0008, // CMPI.L #8, D0
+            0x6DE8, // BLT.S base (-24 -> base+0)
+            0x4E72, 0x2000, // done: STOP #$2000
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            runner.bus.write_word(base + (i as u32) * 2, w);
+        }
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.set_instructions_per_tick(5_000);
+        runner.m68k.cpu.write_reg(Register::D7, 100);
+        runner.m68k.cpu.write_reg(Register::A7, sp);
+        runner.m68k.cpu.write_reg(Register::PC, base);
+
+        // Pass 1 primes `spin_last_tickcount`, pass 2 fast-forwards 100 -> 103
+        // and executes the exit pass into STOP — well under 100 steps total.
+        let (steps, running) = runner.run_steps(200, None);
+        assert!(!running, "loop should reach STOP");
+        assert!(steps < 50, "fastfwd should skip 3 ticks in <50 steps, took {steps}");
+        assert_eq!(runner.guest_tick(), 103);
+        assert_eq!(runner.m68k.cpu.read_reg(Register::D0), 3);
+    }
+
+    // Part 2: `if (elapsed == 3) flag = 1; while (elapsed < 8);`
+    // Fast-forward rejects so ordinary execution runs tick 103 and sets `flag = 1`.
+    {
+        let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+        let base = 0x0001_0000u32;
+        let flag = 0x0020_0000u32;
+        let sp = 0x0010_0000u32;
+        let words: [u16; 18] = [
+            0x594F, // SUBQ.W #4, A7
+            0xA975, // _TickCount
+            0x201F, // MOVE.L (A7)+, D0
+            0x9087, // SUB.L D7, D0
+            0x0C80, 0x0000, 0x0003, // CMPI.L #3, D0
+            0x6608, // BNE.S +8 -> base+24
+            0x33FC, 0x0001, (flag >> 16) as u16, flag as u16, // MOVE.W #1, (flag).L
+            0x0C80, 0x0000, 0x0008, // CMPI.L #8, D0
+            0x6DE0, // BLT.S -32 -> base+0
+            0x4E72, 0x2000, // done: STOP #$2000
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            runner.bus.write_word(base + (i as u32) * 2, w);
+        }
+        runner.bus.write_word(flag, 0);
+        runner.bus.write_long(0x016A, 100);
+        runner.set_guest_tick_for_test(100);
+        runner.set_instructions_per_tick(50);
+        runner.m68k.cpu.write_reg(Register::D7, 100);
+        runner.m68k.cpu.write_reg(Register::A7, sp);
+        runner.m68k.cpu.write_reg(Register::PC, base);
+
+        let (_, running) = runner.run_steps(2_000, None);
+        assert!(!running, "loop should reach STOP");
+        assert_eq!(runner.guest_tick(), 108);
+        assert_eq!(runner.bus.read_word(flag), 1, "intermediate write at tick 103 must execute");
+    }
+}
+
+#[test]
+fn self_posted_app_event_rejects_os_evt_ppost_event_patched_and_unconsumed_posts() {
+    // app4Evt (15) shares its code with MultiFinder osEvt and must not park.
+    let mut os_evt = self_posted_event_poll_loop(0xFFFF, 0xA02F, 15);
+    os_evt.run_steps_internal(
+        20_000,
+        Some(100),
+        0,
+        true,
+        false,
+        FrameFinalization::Deferred,
+    );
+    assert!(os_evt.idle_cycle_sleep.is_none());
+
+    // PPostEvent ($A12F) returns a guest queue-element pointer and must not park.
+    let mut ppost = self_posted_event_poll_loop(0xFFFF, 0xA12F, 12);
+    ppost.run_steps_internal(
+        20_000,
+        Some(100),
+        0,
+        true,
+        false,
+        FrameFinalization::Deferred,
+    );
+    assert!(ppost.idle_cycle_sleep.is_none());
+
+    // A native trap patch on PostEvent must disqualify the fast path.
+    let mut patched = self_posted_event_poll_loop(0xFFFF, 0xA02F, 12);
+    patched.m68k.cpu.write_reg(Register::A0, 12);
+    assert!(!patched.idle_query_has_unsafe_dispatch(0xA02F));
+    patched
+        .dispatcher
+        .install_trap_address(&mut patched.bus, 0xA02F, 0x0030_0000)
+        .unwrap();
+    assert!(patched.idle_query_has_unsafe_dispatch(0xA02F));
+
+    // Unconsumed posts (eventMask = 0 leaves app1Evt queued) must never park.
+    let mut unconsumed = self_posted_event_poll_loop(0x0000, 0xA02F, 12);
+    unconsumed.run_steps_internal(
+        4_000,
+        Some(100),
+        0,
+        true,
+        false,
+        FrameFinalization::Deferred,
+    );
+    assert!(unconsumed.idle_cycle_sleep.is_none());
+    assert!(!unconsumed.dispatcher.event_queue.is_empty());
+}
+
+#[test]
+fn self_posted_app_event_cancels_on_preexisting_host_app_event() {
+    let mut runner = self_posted_event_poll_loop(0xFFFF, 0xA02F, 12);
+    // Start a probe manually with a pre-existing app1Evt already in the queue
+    // (NOT recorded in `probe.self_posted_events`), then dequeue it via WNE.
+    let cpu = CpuArchitecturalSnapshot::capture(&runner.m68k.cpu.core);
+    runner.begin_idle_cycle_probe(0x0002_0010, 100, cpu);
+    runner
+        .dispatcher
+        .event_queue
+        .push_back(crate::trap::dispatch::QueuedEvent {
+            what: 12,
+            message: 0xDEAD_BEEF,
+            when: 100,
+            where_v: 0,
+            where_h: 0,
+            modifiers: 0,
+        });
+    assert!(runner.idle_cycle_probe.is_some());
+    // Execute one iteration through WaitNextEvent (which dequeues the pre-existing event).
+    runner.run_steps_internal(
+        8,
+        Some(100),
+        0,
+        true,
+        false,
+        FrameFinalization::Deferred,
+    );
+    assert!(
+        runner.idle_cycle_probe.is_none(),
+        "dequeuing an event not posted during the probe must cancel it"
+    );
+    assert_eq!(runner.bus.read_word(0x0021_0100), 12);
+    assert_eq!(runner.bus.read_long(0x0021_0102), 0xDEAD_BEEF);
 }

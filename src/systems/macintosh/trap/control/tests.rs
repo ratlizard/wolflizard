@@ -2137,6 +2137,84 @@ fn trackcontrol_calls_radio_action_with_the_radio_handle_and_part() {
 }
 
 #[test]
+fn scrollbar_thumb_ends_at_queued_release_before_later_input() {
+    use crate::memory::globals::addr;
+    for (release, pointer, pressed_again, part, value) in [
+        (200, 100, false, 129, 100),
+        (300, 188, false, 0, 40),
+        (200, 100, true, 129, 100),
+    ] {
+        let (mut disp, mut cpu, mut bus) = setup();
+        let sp = 0x300000;
+        let (handle, ptr) =
+            alloc_scrollbar_control(&mut disp, &mut bus, (60, 240, 220, 256), 255, 0, 40, 0, 100);
+        cpu.write_reg(Register::A7, sp);
+        bus.write_long(sp, 0);
+        bus.write_word(sp + 4, 125);
+        bus.write_word(sp + 6, 248);
+        bus.write_long(sp + 8, handle);
+        disp.input_state.set_mouse_button_for_test(true);
+        disp.input_state.set_mouse_position_for_test((125, 248));
+        bus.write_byte(addr::MB_STATE, 0);
+        disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        assert!(disp.scrollbar_thumb_tracking.is_some());
+
+        disp.push_mouse_up(release, 248);
+        if pressed_again {
+            disp.push_mouse_down(pointer, 248);
+        }
+        disp.input_state.set_mouse_position_for_test((pointer, 248));
+        bus.write_byte(addr::MB_STATE, if pressed_again { 0 } else { 0x80 });
+        disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        assert!(disp.scrollbar_thumb_tracking.is_none());
+        assert_eq!(cpu.read_reg(Register::A7), sp + 12);
+        assert_eq!(bus.read_word(sp + 12), part);
+        assert_eq!(bus.read_word(ptr + 18), value);
+        assert!(!disp.event_queue.iter().any(|event| event.what == 2));
+        assert_eq!(disp.event_queue.iter().any(|event| event.what == 1), pressed_again);
+    }
+}
+
+#[test]
+fn nil_action_scrollbar_waits_for_release_on_the_original_part() {
+    use crate::memory::globals::addr;
+    for (start, part) in [(68, 20), (210, 21), (90, 22), (170, 23)] {
+        for accept in [false, true] {
+            let (mut disp, mut cpu, mut bus) = setup();
+            let sp = 0x300000;
+            let (handle, ptr) =
+                alloc_scrollbar_control(&mut disp, &mut bus, (60, 240, 220, 256), 255, 0, 40, 0, 100);
+            cpu.write_reg(Register::A7, sp);
+            bus.write_long(sp, 0);
+            bus.write_word(sp + 4, start);
+            bus.write_word(sp + 6, 248);
+            bus.write_long(sp + 8, handle);
+            for (v, down, expected) in [
+                (start, true, part),
+                (125, true, 0), // thumb, still inside the control
+                (start, true, part),
+                (if accept { start } else { 125 }, false, 0),
+            ] {
+                disp.input_state.set_mouse_button_for_test(down);
+                disp.input_state.set_mouse_position_for_test((v as i16, 248));
+                bus.write_byte(addr::MB_STATE, if down { 0 } else { 0x80 });
+                disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(disp.control_tracking.is_some(), down);
+                assert_eq!(bus.read_byte(ptr + 17), expected);
+                assert_eq!(cpu.read_reg(Register::A7), if down { sp } else { sp + 12 });
+            }
+            assert_eq!(bus.read_word(sp + 12), if accept { u16::from(part) } else { 0 });
+        }
+    }
+}
+
+#[test]
 fn track_control_scrollbar_arrow_calls_action_proc_with_part_code() {
     let (mut disp, mut cpu, mut bus) = setup();
     let sp = 0x300000u32;
@@ -2391,9 +2469,17 @@ fn systemless_theme_does_not_change_trackcontrol_part_codes() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum PopupRelease {
+    Stationary,
+    Move,
+    PressAgain,
+}
+
 fn trackcontrol_popup_value_result_for_theme(
     theme_id: UiThemeId,
     select_second_item: bool,
+    release: PopupRelease,
 ) -> (u16, u32, i16, bool) {
     let (mut disp, mut cpu, mut bus) = setup_with_port();
     disp.set_ui_theme_id(theme_id);
@@ -2458,18 +2544,28 @@ fn trackcontrol_popup_value_result_for_theme(
         .as_ref()
         .map(|tracking| tracking.dropdown_rect)
         .expect("popup tracking should open a dropdown");
-    if select_second_item {
-        disp.input_state
-            .set_mouse_position_for_test((dropdown_top + 1 + 16 + 1, dropdown_left + 5));
+    let row = if select_second_item {
+        dropdown_top + 18
     } else {
-        disp.input_state
-            .set_mouse_position_for_test((dropdown_bottom + 8, dropdown_left + 5));
-    }
+        dropdown_bottom + 8
+    };
+    disp.input_state
+        .set_mouse_position_for_test((row, dropdown_left + 5));
     disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
         .unwrap()
         .unwrap();
 
-    disp.input_state.set_mouse_button_for_test(false);
+    if !matches!(release, PopupRelease::Stationary) {
+        disp.push_mouse_up(row, dropdown_left + 5);
+        if matches!(release, PopupRelease::PressAgain) {
+            disp.push_mouse_down(dropdown_top + 2, dropdown_left + 5);
+        }
+        // Move back over the first row before the retained trap resumes.
+        disp.input_state
+            .set_mouse_position_for_test((dropdown_top + 2, dropdown_left + 5));
+    }
+    disp.input_state
+        .set_mouse_button_for_test(matches!(release, PopupRelease::PressAgain));
     disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
         .unwrap()
         .unwrap();
@@ -2483,17 +2579,49 @@ fn trackcontrol_popup_value_result_for_theme(
 }
 
 #[test]
+fn popup_tracking_uses_release_before_later_input() {
+    for release in [PopupRelease::Move, PopupRelease::PressAgain] {
+        for (select, expected) in [
+            (true, (10, 0x30000C, 2, false)),
+            (false, (0, 0x30000C, 1, false)),
+        ] {
+            assert_eq!(
+                trackcontrol_popup_value_result_for_theme(
+                    UiThemeId::ClassicSystem7,
+                    select,
+                    release
+                ),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn systemless_theme_does_not_change_popup_trackcontrol_value_results() {
     // MTE 1992 describes popup contrlValue as the chosen menu item
     // number, and TrackControl as returning the release part code.
     // Theme chrome must not alter either guest-visible result.
-    let classic_select = trackcontrol_popup_value_result_for_theme(UiThemeId::ClassicSystem7, true);
-    let themed_select =
-        trackcontrol_popup_value_result_for_theme(UiThemeId::SystemlessDefault, true);
-    let classic_no_selection =
-        trackcontrol_popup_value_result_for_theme(UiThemeId::ClassicSystem7, false);
-    let themed_no_selection =
-        trackcontrol_popup_value_result_for_theme(UiThemeId::SystemlessDefault, false);
+    let classic_select = trackcontrol_popup_value_result_for_theme(
+        UiThemeId::ClassicSystem7,
+        true,
+        PopupRelease::Stationary,
+    );
+    let themed_select = trackcontrol_popup_value_result_for_theme(
+        UiThemeId::SystemlessDefault,
+        true,
+        PopupRelease::Stationary,
+    );
+    let classic_no_selection = trackcontrol_popup_value_result_for_theme(
+        UiThemeId::ClassicSystem7,
+        false,
+        PopupRelease::Stationary,
+    );
+    let themed_no_selection = trackcontrol_popup_value_result_for_theme(
+        UiThemeId::SystemlessDefault,
+        false,
+        PopupRelease::Stationary,
+    );
 
     assert_eq!(classic_select, (10, 0x30000C, 2, false));
     assert_eq!(classic_no_selection, (0, 0x30000C, 1, false));
@@ -5637,5 +5765,42 @@ fn classic_indexed_scrollbar_dims_only_inactive_interior() {
         assert_eq!(bus.read_byte(base + 25 * 128 + 14), ink, "divider");
         assert_eq!(bus.read_byte(base + 16 * 128 + 10), 255, "frame");
         assert_eq!(bus.read_byte(base + 16 * 128 + 12), 0, "background");
+    }
+}
+
+#[test]
+fn classic_pressed_indicators_keep_the_frame_and_invert_the_mark() {
+    let (mut disp, mut cpu, mut bus) = setup_with_port();
+    let screen = bus.alloc(128 * 128);
+    disp.set_screen_mode_for_test(screen, 128, 128, 128, 8);
+    bus.write_long(0x0824, screen);
+    bus.write_word(0x0828, 128);
+    disp.device_clut.replace([[0xffff; 3]; 256]);
+    disp.device_clut.set_entry(255, [0; 3]);
+    let window = bus.read_long(bus.read_long(cpu.read_reg(Register::A5)));
+    disp.set_current_port_for_test(window);
+    bus.write_long(window + 2, screen);
+    bus.write_word(window + 6, 128);
+    for offset in [12, 14, 20, 22] {
+        bus.write_word(window + offset, 128);
+    }
+
+    for proc_id in [1, 2] {
+        for value in [0, 1] {
+            let ctrl = bus.alloc(296);
+            disp.initialize_control_record(
+                &mut bus, ctrl, window, (20, 20, 40, 118), b"Sound", true, value, 0, 1, proc_id, 0,
+            );
+            // Both indicators occupy [22,34) x [24,36).
+            for pressed in [false, true, false] {
+                bus.write_byte(ctrl + 17, u8::from(pressed));
+                disp.draw_control(&mut cpu, &mut bus, ctrl);
+                let pixel = |x: u32, y: u32| bus.read_byte(screen + y * 128 + x);
+                assert_eq!(pixel(28, 24), 255, "top frame, proc {proc_id}, pressed {pressed}");
+                assert_eq!(pixel(22, 30), 255, "left frame, proc {proc_id}");
+                assert_eq!(pixel(28, 25), if pressed { 255 } else { 0 });
+                assert_eq!(pixel(28, 30), if (value != 0) ^ pressed { 255 } else { 0 });
+            }
+        }
     }
 }

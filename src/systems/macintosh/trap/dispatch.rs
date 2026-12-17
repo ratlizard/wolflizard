@@ -699,6 +699,22 @@ pub(crate) struct PendingWaitNextEventReturn {
     pub resume_sp: Option<u32>,
 }
 
+pub(crate) struct ModalEditClick {
+    pub dialog: u32,
+    pub item: i16,
+    pub point: (i16, i16),
+    pub when: u32,
+}
+
+pub(crate) struct ModalEditDrag {
+    pub dialog: u32,
+    pub item: i16,
+    pub anchor: i16,
+    pub word_end: Option<i16>,
+    pub last: (i16, i16),
+    pub release: Option<(i16, i16)>,
+}
+
 /// State for ModalDialog mouse/key tracking across frames.
 /// Mirrors MenuTrackingState; follows the same re-fire pattern.
 /// Inside Macintosh Volume I, I-415
@@ -2525,6 +2541,8 @@ pub struct TrapDispatcher {
     pub(crate) input_trace_log: Vec<String>,
     /// Queued events (mouseDown, mouseUp, etc.) to deliver via GetNextEvent
     pub(crate) event_queue: SharedProcessEventQueue,
+    pub(crate) modal_edit_click: Option<ModalEditClick>,
+    pub(crate) modal_edit_drag: Option<ModalEditDrag>,
     /// A mouseDown consumed by ModalDialog can return to the application
     /// before the physical release arrives. Keep ownership of that release
     /// even if the application disposes the dialog in the meantime.
@@ -2558,6 +2576,10 @@ pub struct TrapDispatcher {
     /// Whether the last event poll returned immediately with no event or host-visible work.
     pub(crate) last_null_event_poll: bool,
     pub(crate) last_flush_events_noop: bool,
+    /// Event pushed onto the OS event queue by the last plain `PostEvent` (`$A02F`) trap.
+    pub(crate) last_posted_os_event: Option<QueuedEvent>,
+    /// Event dequeued directly from the event queue by the last Toolbox event poll.
+    pub(crate) last_dequeued_os_event: Option<QueuedEvent>,
     /// Whether the last default SoundDispatch was the bounded channel-status query.
     pub(crate) last_bounded_sound_status: bool,
     /// Whether the current event scan performed host-visible work.
@@ -4828,6 +4850,8 @@ impl TrapDispatcher {
             input_trace_enabled: false,
             input_trace_log: Vec::new(),
             event_queue: SharedProcessEventQueue::default(),
+            modal_edit_click: None,
+            modal_edit_drag: None,
             pending_modal_dialog_mouse_up: false,
             pending_modal_dialog_mouse_down: None,
             flushed_update_events: VecDeque::new(),
@@ -4841,6 +4865,8 @@ impl TrapDispatcher {
             current_trap_word: 0,
             last_null_event_poll: false,
             last_flush_events_noop: false,
+            last_posted_os_event: None,
+            last_dequeued_os_event: None,
             last_bounded_sound_status: false,
             event_poll_requires_yield: false,
             current_trap_operation: 0,
@@ -6905,6 +6931,9 @@ impl TrapDispatcher {
         // at injection time so event masks or FlushEvents cannot leave stale
         // ownership behind to swallow a later, unrelated click.
         if self.pending_modal_dialog_mouse_up {
+            if let Some(drag) = self.modal_edit_drag.as_mut() {
+                drag.release = Some((v, h));
+            }
             self.pending_modal_dialog_mouse_up = false;
             self.pending_modal_dialog_mouse_down = None;
             return;
@@ -9724,6 +9753,8 @@ impl TrapDispatcher {
         self.current_trap_word = trap;
         self.last_null_event_poll = false;
         self.last_flush_events_noop = false;
+        self.last_posted_os_event = None;
+        self.last_dequeued_os_event = None;
         self.last_bounded_sound_status = false;
         self.current_selector_operation = None;
         let pc = cpu.read_reg(Register::PC);

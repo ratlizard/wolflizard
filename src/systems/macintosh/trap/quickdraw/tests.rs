@@ -4286,6 +4286,50 @@
         }
     }
 
+    /// After ForeColor the port's fgColor and bkColor are resolved palette
+    /// indices, and a shape whose colors need no lookup skips the ColorTable.
+    /// The blend mode still reads it and blends. Cythera's DeBevel draws the
+    /// character window's slot outlines with ForeColor, PenMode(blend) and
+    /// LineTo; without the table they came out solid black and white.
+    #[test]
+    fn blend_mode_blends_when_the_port_colors_are_resolved_indices() {
+        const DESTINATION: u8 = 10;
+        const HALFWAY: u8 = 20;
+        let (mut d, mut cpu, mut bus) = setup_with_port();
+        let (screen_base, row_bytes) = setup_color_polygon_surface(&mut d, &cpu, &mut bus);
+        let mut clut = [[0x0000, 0xFFFF, 0x0000]; 256];
+        clut[0] = [0xFFFF; 3];
+        clut[255] = [0x0000; 3];
+        clut[usize::from(DESTINATION)] = [0x8000, 0x4000, 0x2000];
+        clut[usize::from(HALFWAY)] = [0xC000, 0xA000, 0x9000];
+        d.device_clut.replace(clut);
+        d.color_manager_clut.replace(clut);
+        let port = *d.current_port;
+        d.write_port_op_color(&mut bus, port, (0x8000, 0x8000, 0x8000));
+        d.fg_color = (0xFFFF, 0xFFFF, 0xFFFF);
+        bus.write_long(port + 80, 0);
+        bus.write_long(port + 84, 255);
+        d.resolved_port_color_fields.insert(port, 0x03);
+        d.pn_pat = [0xFF; 8];
+        let pixel = Rect {
+            top: 0,
+            left: 0,
+            bottom: 1,
+            right: 1,
+        };
+
+        for (mode, expected) in [(8, 0u8), (32, HALFWAY)] {
+            bus.write_byte(screen_base, DESTINATION);
+            d.pn_mode = mode;
+            d.draw_rect(&mut cpu, &mut bus, &pixel, ShapeOp::Paint);
+            assert_eq!(
+                read_surface_pixel(&bus, screen_base, row_bytes, 0, 0),
+                expected,
+                "pen mode {mode}"
+            );
+        }
+    }
+
     #[test]
     fn initfonts_procedure_call_preserves_stack_pointer() {
         let (mut d, mut cpu, mut bus) = setup();

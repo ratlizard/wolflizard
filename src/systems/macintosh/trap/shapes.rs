@@ -1823,7 +1823,14 @@ impl super::TrapDispatcher {
             let bg_resolved = is_color && (resolved_color_fields & 0x02) != 0;
             let fg_generated = generated_pen_rgb.is_some() || generated_fill_rgb.is_some();
             let bg_generated = generated_back_rgb.is_some() || generated_fill_rgb.is_some();
+            // The blend mode works on the RGB of the pen and of each pixel
+            // underneath, so it reads the ColorTable even when both port
+            // colors are resolved indices. Without the table the blend arm
+            // below falls through to a plain copy: on 15 December 2026
+            // Cythera's character window drew its slot outlines (DeBevel,
+            // blend at half OpColor) solid black and white.
             let needs_clut = pixel_size == 1
+                || self.pn_mode == BLEND_TRANSFER_MODE
                 || installed_raw_pixpat.is_some()
                 || fg_generated
                 || !fg_resolved

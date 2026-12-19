@@ -2308,7 +2308,7 @@ fn set_dialog_item_text_updates_the_layout_of_the_dialog_text_record() {
 }
 
 #[test]
-fn modal_dialog_tab_selects_the_next_field_and_arrows_move_its_caret() {
+fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
     let pef = synthetic_pef_with_import(b"GetNewDialog");
     let mut loaded = load_pef_application(&pef).unwrap();
     let mut dlog = vec![0; 22];
@@ -2380,9 +2380,17 @@ fn modal_dialog_tab_selects_the_next_field_and_arrows_move_its_caret() {
     for (message, modifiers, expected_field, start, end) in [
         (tab, 0, 1usize, 0, 5),
         (right, 0, 1, 5, 5),
+        // Paste the initially empty scrap over the last letter, then retype it.
+        (left, shift, 1, 4, 5),
+        (0x0956, 0x0100, 1, 4, 4),
+        (0x0173, 0, 1, 5, 5),
         (left, 0, 1, 4, 4),
         (left, shift, 1, 3, 4),
         (left, shift, 1, 2, 4),
+        // Copy "ia" from Alias without losing the moving edge.
+        (0x0863, 0x0100, 1, 2, 4),
+        // An ignored Command-S leaves the left edge active for Shift-Right.
+        (0x0173, 0x0100, 1, 2, 4),
         (right, shift, 1, 3, 4),
         (right, shift, 1, 4, 4),
         (right, shift, 1, 4, 5),
@@ -2393,6 +2401,24 @@ fn modal_dialog_tab_selects_the_next_field_and_arrows_move_its_caret() {
         (left, shift, 0, 0, 0),
         (right, shift, 0, 0, 1),
         (left, shift, 0, 0, 0),
+        (right, shift, 0, 0, 1),
+        // Replace P with "ia", then cut and paste just the "a".
+        (0x0976, 0x0100, 0, 2, 2),
+        (left, shift, 0, 1, 2),
+        (0x0758, 0x0100, 0, 1, 1),
+        (0x0976, 0x0100, 0, 2, 2),
+        // At a caret, Copy and Cut both clear the scrap. Reselect and
+        // copy "i" between them so each starts with nonempty scrap.
+        (0x0843, 0x0100, 0, 2, 2),
+        (left, 0, 0, 1, 1),
+        (left, shift, 0, 0, 1),
+        (0x0843, 0x0100, 0, 0, 1),
+        (right, 0, 0, 1, 1),
+        (0x0778, 0x0100, 0, 1, 1),
+        // Command-Backspace and Command-Forward Delete leave both
+        // neighbors of the insertion point intact.
+        (0x3308, 0x0100, 0, 1, 1),
+        (0x757f, 0x0100, 0, 1, 1),
     ] {
         loaded.cpu.pc = loaded.entry_pc;
         loaded.cpu.lr = PPC_HALT_PC;
@@ -2426,6 +2452,28 @@ fn modal_dialog_tab_selects_the_next_field_and_arrows_move_its_caret() {
             loaded.memory.read_u32_be(te_ptr + PPC_TE_HTEXT_OFFSET),
             Some(item_text_handles[expected_field])
         );
+        if matches!(message, 0x0863 | 0x0758 | 0x0976 | 0x0843 | 0x0778 | 0x3308 | 0x757f) {
+            let expected = match message {
+                0x0863 => {
+                    assert_eq!(ppc_te_scrap_bytes(&mut loaded.memory), b"ia");
+                    &b"Alias"[..]
+                }
+                0x0758 => {
+                    assert_eq!(ppc_te_scrap_bytes(&mut loaded.memory), b"a");
+                    b"iilot"
+                }
+                0x0843 | 0x0778 => {
+                    let scrap = if start == end { &b""[..] } else { &b"i"[..] };
+                    assert_eq!(ppc_te_scrap_bytes(&mut loaded.memory), scrap);
+                    b"iailot"
+                }
+                _ => b"iailot",
+            };
+            assert_eq!(
+                ppc_te_text_bytes(&mut loaded.memory, &test_handle_records!(loaded), te_handle),
+                Some(expected.to_vec())
+            );
+        }
         assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET), Some(start));
         assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET), Some(end));
     }
@@ -2789,13 +2837,45 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         );
     }
 
-    // Double-click and hold the first word. Moving into the second
-    // selects it in full, and reversing restores the original word.
+    // Set up a two-word field for drag and double-click tracking.
     for &byte in b"Pilot Pilot" {
         modal(&mut loaded, PpcQueuedEvent {
             what: 3, message: u32::from(byte), ..pointer(3, 86)
         });
     }
+    // Returning to the drag origin is a fresh click, even within DoubleTime.
+    for (when, button, what, h, expected) in [
+        (40, true, 1, 81, (0, 0)),
+        (43, true, 0, 200, (0, 11)),
+        (46, false, 2, 200, (0, 11)),
+        (49, false, 1, 81, (0, 0)),
+    ] {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: button, mouse_v: 62, mouse_h: h, ..PpcInputSnapshot::default()
+        });
+        modal(&mut loaded, PpcQueuedEvent { when, ..pointer(what, h) });
+        assert_eq!(selection(&mut loaded), expected);
+    }
+
+    // Down moves to the end of the single line. A quick return to
+    // the original position must place the caret, not select a word.
+    modal(&mut loaded, PpcQueuedEvent {
+        when: 52, message: (0x7d << 8) | 0x1f, ..pointer(3, 81)
+    });
+    assert_eq!(selection(&mut loaded), (11, 11));
+    modal(&mut loaded, PpcQueuedEvent { when: 55, ..pointer(1, 81) });
+    assert_eq!(selection(&mut loaded), (0, 0));
+
+    // A background press interrupts the pair even if the caret stays put.
+    modal(&mut loaded, PpcQueuedEvent { when: 58, ..pointer(1, 5) });
+    modal(&mut loaded, PpcQueuedEvent { when: 61, ..pointer(1, 81) });
+    assert_eq!(selection(&mut loaded), (0, 0));
+
+    // Shift at the same insertion point keeps the caret, even within DoubleTime.
+    modal(&mut loaded, PpcQueuedEvent { when: 66, modifiers: 0x0200, ..pointer(1, 81) });
+    assert_eq!(selection(&mut loaded), (0, 0));
+
+    // A genuine double-click still extends and reverses by whole words.
     modal(&mut loaded, PpcQueuedEvent { when: 100, ..pointer(1, 86) });
     for (button, what, h, expected) in [
         (true, 1, 86, (0, 5)),
@@ -2853,7 +2933,17 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         });
         assert_eq!(selection(&mut loaded), (start, 12));
     }
+    // A second Shift-click inside the range retracts the moving edge.
+    for (when, h, start) in [(6230, 90, 2), (6240, 81, 0)] {
+        modal(&mut loaded, PpcQueuedEvent {
+            when, modifiers: 0x0200, ..pointer(1, h)
+        });
+        assert_eq!(selection(&mut loaded), (start, 12));
+    }
     // Shift-Right retracts the moving edge of the backward drag.
+    // Clicking outside the dialog leaves both selection endpoints in place.
+    modal(&mut loaded, PpcQueuedEvent { when: 6250, ..pointer(1, 5) });
+    assert_eq!(selection(&mut loaded), (0, 12));
     for (key, start) in [(0x1d, 1), (0x1d, 2), (0x1c, 1)] {
         modal(&mut loaded, PpcQueuedEvent {
             when: 6300, modifiers: 0x0200, message: key, ..pointer(3, 81)

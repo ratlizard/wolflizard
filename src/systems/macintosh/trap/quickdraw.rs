@@ -559,7 +559,7 @@ impl super::TrapDispatcher {
             old
         } else {
             let record = bus.alloc(crate::quickdraw::PIXPAT_RECORD_SIZE);
-            let handle = bus.alloc(4);
+            let handle = bus.alloc_master_pointer();
             if record == 0 || handle == 0 {
                 if record != 0 { bus.free(record); }
                 if handle != 0 { bus.free(handle); }
@@ -596,7 +596,7 @@ impl super::TrapDispatcher {
         if record == 0 {
             return 0;
         }
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         if handle == 0 {
             bus.free(record);
             return 0;
@@ -809,7 +809,7 @@ impl super::TrapDispatcher {
                         bus.write_word(ptr + 4, left);
                         bus.write_word(ptr + 6, bottom);
                         bus.write_word(ptr + 8, right);
-                        let handle = bus.alloc(4);
+                        let handle = bus.alloc_master_pointer();
                         bus.write_long(handle, ptr);
                         handle
                     };
@@ -886,7 +886,7 @@ impl super::TrapDispatcher {
                         bus.write_word(ptr + 4, left);
                         bus.write_word(ptr + 6, bottom);
                         bus.write_word(ptr + 8, right);
-                        let handle = bus.alloc(4);
+                        let handle = bus.alloc_master_pointer();
                         bus.write_long(handle, ptr);
                         handle
                     };
@@ -1986,7 +1986,7 @@ impl super::TrapDispatcher {
                 let sp = cpu.read_reg(Register::A7);
                 let ptr = bus.alloc(10);
                 bus.write_word(ptr, 10);
-                let handle = bus.alloc(4);
+                let handle = bus.alloc_master_pointer();
                 bus.write_long(handle, ptr);
                 // Write result into the caller's pre-allocated slot at SP
                 bus.write_long(sp, handle);
@@ -3408,9 +3408,20 @@ impl super::TrapDispatcher {
                 // Tail-call the guest proc with StdBits' Pascal frame
                 // (srcBits, srcRect, dstRect, mode, maskRgn — no dstBits, since
                 // the destination is the port) and let it drive the blit.
+                //
+                // The proc returns through glue that counts the call finished
+                // and then returns to the caller, so the re-entry guard below
+                // covers only CopyBits calls made while the proc is running.
                 if let Some(bits_proc) = self.custom_bits_proc(bus, cpu) {
                     let return_pc = cpu.read_reg(Register::PC);
                     let mut frame_sp = cpu.read_reg(Register::A7);
+                    let glue = self.bits_proc_return_glue(bus);
+                    if let Some(glue) = glue {
+                        frame_sp = frame_sp.wrapping_sub(4);
+                        bus.write_long(frame_sp, return_pc);
+                        let active = bus.read_word(glue + BITS_PROC_GLUE_ACTIVE_OFFSET);
+                        bus.write_word(glue + BITS_PROC_GLUE_ACTIVE_OFFSET, active.wrapping_add(1));
+                    }
                     for arg in [src_bits_ptr, src_rect_ptr, dst_rect_ptr] {
                         frame_sp = frame_sp.wrapping_sub(4);
                         bus.write_long(frame_sp, arg);
@@ -3421,7 +3432,7 @@ impl super::TrapDispatcher {
                     bus.write_long(frame_sp, mask_rgn);
                     self.bits_proc_reentry = Some((bits_proc, frame_sp));
                     frame_sp = frame_sp.wrapping_sub(4);
-                    bus.write_long(frame_sp, return_pc);
+                    bus.write_long(frame_sp, glue.unwrap_or(return_pc));
                     cpu.write_reg(Register::A7, frame_sp);
                     cpu.write_reg(Register::PC, bits_proc);
                     return Some(Ok(()));
@@ -7439,7 +7450,7 @@ impl super::TrapDispatcher {
                         bus.write_word(entry + 4, std_clut[i as usize][1]);
                         bus.write_word(entry + 6, std_clut[i as usize][2]);
                     }
-                    let h = bus.alloc(4);
+                    let h = bus.alloc_master_pointer();
                     bus.write_long(h, ct_ptr);
                     h
                 } else {
@@ -7504,7 +7515,7 @@ impl super::TrapDispatcher {
                             bus.write_byte(ct_ptr + off, b);
                         }
                         bus.write_long(ct_ptr, self.next_color_table_seed());
-                        let h = bus.alloc(4);
+                        let h = bus.alloc_master_pointer();
                         bus.write_long(h, ct_ptr);
                         self.remember_recent_resource_ctable_fetch(ct_id, h);
                         h
@@ -7660,7 +7671,7 @@ impl super::TrapDispatcher {
                         };
 
                         let pixel_buf = bus.alloc(row_bytes * height);
-                        let pixel_buf_handle = bus.alloc(4);
+                        let pixel_buf_handle = bus.alloc_master_pointer();
                         bus.write_long(pixel_buf_handle, pixel_buf);
                         self.track_handle_ptr(pixel_buf, pixel_buf_handle);
                         let pixmap = bus.alloc(50);
@@ -7683,7 +7694,7 @@ impl super::TrapDispatcher {
                         bus.write_long(pixmap + 42, ctab_handle); // pmTable
                         bus.write_long(pixmap + 46, 0);
 
-                        let pixmap_handle = bus.alloc(4);
+                        let pixmap_handle = bus.alloc_master_pointer();
                         bus.write_long(pixmap_handle, pixmap);
 
                         let associated_gdevice = if no_new_device {
@@ -7706,7 +7717,7 @@ impl super::TrapDispatcher {
                         bus.write_word(vis_rgn_ptr + 4, left as u16);
                         bus.write_word(vis_rgn_ptr + 6, bottom as u16);
                         bus.write_word(vis_rgn_ptr + 8, right as u16);
-                        let vis_rgn = bus.alloc(4);
+                        let vis_rgn = bus.alloc_master_pointer();
                         bus.write_long(vis_rgn, vis_rgn_ptr);
 
                         // Allocate clipRgn = infinite
@@ -7716,7 +7727,7 @@ impl super::TrapDispatcher {
                         bus.write_word(clip_rgn_ptr + 4, (-32767_i16) as u16);
                         bus.write_word(clip_rgn_ptr + 6, 32767_u16);
                         bus.write_word(clip_rgn_ptr + 8, 32767_u16);
-                        let clip_rgn = bus.alloc(4);
+                        let clip_rgn = bus.alloc_master_pointer();
                         bus.write_long(clip_rgn, clip_rgn_ptr);
 
                         // Build CGrafPort with correct layout
@@ -9466,7 +9477,7 @@ impl super::TrapDispatcher {
 
                 // Allocate a minimal Picture header (will be replaced on ClosePicture)
                 let pic = bus.alloc(12);
-                let handle = bus.alloc(4);
+                let handle = bus.alloc_master_pointer();
                 bus.write_long(handle, pic);
 
                 // Write picFrame into the picture header
@@ -9843,7 +9854,7 @@ impl super::TrapDispatcher {
                                     let pixel_bytes =
                                         bus.read_bytes(inline_pixel_ptr, pixel_len as usize);
                                     bus.write_bytes(pixel_ptr, &pixel_bytes);
-                                    let pixel_handle = bus.alloc(4);
+                                    let pixel_handle = bus.alloc_master_pointer();
                                     if pixel_handle == 0 {
                                         bus.free(pixel_ptr);
                                         bus.free(icon_ptr);
@@ -9856,7 +9867,7 @@ impl super::TrapDispatcher {
                                     }
                                 }
                             } else {
-                                let pixel_handle = bus.alloc(4);
+                                let pixel_handle = bus.alloc_master_pointer();
                                 if pixel_handle == 0 {
                                     bus.free(icon_ptr);
                                     allocation_failed = true;
@@ -9878,7 +9889,7 @@ impl super::TrapDispatcher {
                                     let ctab_bytes =
                                         bus.read_bytes(ctab_ptr, ctab_total_bytes as usize);
                                     bus.write_bytes(ctab_copy_ptr, &ctab_bytes);
-                                    let ctab_handle = bus.alloc(4);
+                                    let ctab_handle = bus.alloc_master_pointer();
                                     if ctab_handle == 0 {
                                         bus.free(ctab_copy_ptr);
                                         Self::free_handle_and_target(bus, icon_data_handle);
@@ -9910,7 +9921,7 @@ impl super::TrapDispatcher {
                                     if bmap_size == 0 { 0 } else { bmap_data_ptr },
                                 );
                                 bus.write_long(icon_ptr + 78, icon_data_handle);
-                                let icon_handle = bus.alloc(4);
+                                let icon_handle = bus.alloc_master_pointer();
                                 if icon_handle == 0 {
                                     Self::free_handle_and_target(bus, icon_pm_table_handle);
                                     Self::free_handle_and_target(bus, icon_data_handle);
@@ -10769,7 +10780,11 @@ impl super::TrapDispatcher {
                         // A full heap leaves no save handle: rgnSave stays
                         // untouched and the whole span is collected.
                         let ptr = bus.alloc(10);
-                        let handle = if ptr != 0 { bus.alloc(4) } else { 0 };
+                        let handle = if ptr != 0 {
+                            bus.alloc_master_pointer()
+                        } else {
+                            0
+                        };
                         if handle != 0 {
                             bus.write_word(ptr, 10);
                             bus.write_long(handle, ptr);
@@ -11569,7 +11584,7 @@ impl super::TrapDispatcher {
                 // Allocate a placeholder PolyRec (will be filled by ClosePoly).
                 let poly = bus.alloc(14);
                 bus.write_word(poly, 14); // polySize (header only, updated later)
-                let handle = bus.alloc(4);
+                let handle = bus.alloc_master_pointer();
                 bus.write_long(handle, poly);
                 bus.write_long(sp, handle);
                 self.recording_polygon = Some(super::dispatch::PolygonRecording {
@@ -13136,7 +13151,7 @@ impl super::TrapDispatcher {
                 let pat_xdata = Self::allocate_empty_handle(bus);
                 let pat_xmap = Self::allocate_empty_handle(bus);
                 let rec = bus.alloc(28);
-                let handle = bus.alloc(4);
+                let handle = bus.alloc_master_pointer();
                 if [pat_map, pat_data, pat_xdata, pat_xmap, rec, handle].contains(&0) {
                     Self::free_pixmap_handle(bus, pat_map);
                     for nested in [pat_data, pat_xdata, pat_xmap] {
@@ -15787,7 +15802,7 @@ impl super::TrapDispatcher {
         for i in 0..50u32 {
             bus.write_byte(pixmap + i, bus.read_byte(gd_pmap + i));
         }
-        let pixmap_handle = bus.alloc(4);
+        let pixmap_handle = bus.alloc_master_pointer();
         bus.write_long(pixmap_handle, pixmap);
         self.cache_portbits_pixmap_handle(bus, port + 2, pixmap_handle);
 
@@ -15798,7 +15813,7 @@ impl super::TrapDispatcher {
         bus.write_word(vis_rgn_ptr + 4, gd_left as u16);
         bus.write_word(vis_rgn_ptr + 6, gd_bottom as u16);
         bus.write_word(vis_rgn_ptr + 8, gd_right as u16);
-        let vis_rgn = bus.alloc(4);
+        let vis_rgn = bus.alloc_master_pointer();
         bus.write_long(vis_rgn, vis_rgn_ptr);
 
         // Allocate clipRgn = infinite rect (-32767..32767)
@@ -15808,7 +15823,7 @@ impl super::TrapDispatcher {
         bus.write_word(clip_rgn_ptr + 4, (-32767_i16) as u16);
         bus.write_word(clip_rgn_ptr + 6, 32767_u16);
         bus.write_word(clip_rgn_ptr + 8, 32767_u16);
-        let clip_rgn = bus.alloc(4);
+        let clip_rgn = bus.alloc_master_pointer();
         bus.write_long(clip_rgn, clip_rgn_ptr);
 
         // Mark as CGrafPort and install allocated handles.
@@ -16030,7 +16045,7 @@ impl super::TrapDispatcher {
         }
 
         let ptr = bus.alloc(0);
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         bus.write_long(handle, ptr);
         bus.write_long(gd + 6, handle);
         handle
@@ -16447,7 +16462,7 @@ impl super::TrapDispatcher {
             bus.write_word(entry + 4, screen_clut[i as usize][1]);
             bus.write_word(entry + 6, screen_clut[i as usize][2]);
         }
-        let ctab_handle = bus.alloc(4);
+        let ctab_handle = bus.alloc_master_pointer();
         bus.write_long(ctab_handle, ctab);
 
         // Allocate the main screen PixMap.
@@ -16477,7 +16492,7 @@ impl super::TrapDispatcher {
         bus.write_long(pixmap + 42, ctab_handle); // pmTable (+42) = CTabHandle
         bus.write_long(pixmap + 46, 0); // pmReserved (+46)
 
-        let pixmap_handle = bus.alloc(4);
+        let pixmap_handle = bus.alloc_master_pointer();
         bus.write_long(pixmap_handle, pixmap);
 
         // Allocate GDevice record (50 bytes)
@@ -16508,7 +16523,7 @@ impl super::TrapDispatcher {
             .expect("validated screen depth has a classic Video.h mode");
         bus.write_long(gd + 42, u32::from(depth_mode));
 
-        let gd_handle = bus.alloc(4);
+        let gd_handle = bus.alloc_master_pointer();
         bus.write_long(gd_handle, gd);
 
         self.main_gdevice_handle = gd_handle;
@@ -16534,7 +16549,7 @@ impl super::TrapDispatcher {
         for off in 0..ctab_size {
             bus.write_byte(new_ctab + off, bus.read_byte(main_ctab + off));
         }
-        let new_ctab_handle = bus.alloc(4);
+        let new_ctab_handle = bus.alloc_master_pointer();
         bus.write_long(new_ctab_handle, new_ctab);
 
         let new_pm = bus.alloc(50);
@@ -16542,7 +16557,7 @@ impl super::TrapDispatcher {
             bus.write_byte(new_pm + off, bus.read_byte(main_pm + off));
         }
         bus.write_long(new_pm + 42, new_ctab_handle);
-        let new_pmh = bus.alloc(4);
+        let new_pmh = bus.alloc_master_pointer();
         bus.write_long(new_pmh, new_pm);
 
         let new_gd = bus.alloc(50);
@@ -16562,7 +16577,7 @@ impl super::TrapDispatcher {
         }
         bus.write_long(new_gd + 42, 128); // default B/W mode per IWQD 5-25
 
-        let new_gdh = bus.alloc(4);
+        let new_gdh = bus.alloc_master_pointer();
         bus.write_long(new_gdh, new_gd);
         new_gdh
     }
@@ -16971,7 +16986,7 @@ impl super::TrapDispatcher {
             Self::write_palette_color_info(bus, palette_ptr, index, rgb, src_usage, src_tolerance);
         }
 
-        let palette_handle = bus.alloc(4);
+        let palette_handle = bus.alloc_master_pointer();
         bus.write_long(palette_handle, palette_ptr);
         self.palette_updates.insert(palette_handle, PM_ALL_UPDATES);
         palette_handle
@@ -17223,7 +17238,7 @@ impl super::TrapDispatcher {
             bus.write_word(palette_ptr + offset, 0);
         }
 
-        let palette_handle = bus.alloc(4);
+        let palette_handle = bus.alloc_master_pointer();
         bus.write_long(palette_handle, palette_ptr);
         self.palette_updates.insert(palette_handle, PM_ALL_UPDATES);
         if trace_palette_enabled() {
@@ -18837,7 +18852,7 @@ impl super::TrapDispatcher {
     ) -> u32 {
         let entry_count = Self::indexed_ctab_entry_count(depth);
         let ctab_ptr = bus.alloc(8 + entry_count * 8);
-        let ctab_handle = bus.alloc(4);
+        let ctab_handle = bus.alloc_master_pointer();
         bus.write_long(ctab_handle, ctab_ptr);
         self.overwrite_color_table_handle(bus, ctab_handle, depth, source_ctab_handle, ct_flags);
         ctab_handle
@@ -18870,7 +18885,7 @@ impl super::TrapDispatcher {
     ) -> u32 {
         let entry_count = Self::indexed_ctab_entry_count(depth);
         let ctab_ptr = bus.alloc(8 + entry_count * 8);
-        let ctab_handle = bus.alloc(4);
+        let ctab_handle = bus.alloc_master_pointer();
         bus.write_long(ctab_handle, ctab_ptr);
         let _ = self.overwrite_color_table_handle_with_clut(bus, ctab_handle, clut, ct_flags);
         ctab_handle
@@ -19153,7 +19168,7 @@ impl super::TrapDispatcher {
         bus.write_word(gd + 40, right as u16);
         bus.write_long(gd + 42, 0);
 
-        let gd_handle = bus.alloc(4);
+        let gd_handle = bus.alloc_master_pointer();
         bus.write_long(gd_handle, gd);
         let pixmap = bus.read_long(pixmap_handle);
         let ctab_handle = if pixmap != 0 {
@@ -19209,7 +19224,7 @@ impl super::TrapDispatcher {
         if pixel_buf == 0 && pixel_bytes > 0 {
             return C_NO_MEM_ERR;
         }
-        let pixel_buf_handle = bus.alloc(4);
+        let pixel_buf_handle = bus.alloc_master_pointer();
         if pixel_buf_handle == 0 {
             return C_NO_MEM_ERR;
         }
@@ -19238,7 +19253,7 @@ impl super::TrapDispatcher {
         bus.write_long(pixmap + 42, ctab_handle);
         bus.write_long(pixmap + 46, 0);
 
-        let pixmap_handle = bus.alloc(4);
+        let pixmap_handle = bus.alloc_master_pointer();
         if pixmap_handle == 0 {
             return C_NO_MEM_ERR;
         }
@@ -22326,11 +22341,41 @@ impl super::TrapDispatcher {
             return None;
         }
         if let Some((active_proc, active_sp)) = self.bits_proc_reentry {
-            if active_proc == bits_proc && cpu.read_reg(Register::A7) <= active_sp {
+            if active_proc == bits_proc
+                && cpu.read_reg(Register::A7) <= active_sp
+                && self.bits_proc_call_active(bus)
+            {
                 return None;
             }
         }
         Some(bits_proc)
+    }
+
+    /// Whether a replacement bitsProc entered from CopyBits has yet to return.
+    /// Without return glue there is no way to tell, so the call is assumed to
+    /// be running.
+    fn bits_proc_call_active(&self, bus: &MacMemoryBus) -> bool {
+        self.bits_proc_return_glue == 0
+            || bus.read_word(self.bits_proc_return_glue + BITS_PROC_GLUE_ACTIVE_OFFSET) != 0
+    }
+
+    /// Return glue for replacement bitsProcs: it lowers the count of running
+    /// procs kept in its own last word, then returns to the CopyBits caller
+    /// whose address sits above the proc's arguments.
+    fn bits_proc_return_glue(&mut self, bus: &mut MacMemoryBus) -> Option<u32> {
+        if self.bits_proc_return_glue != 0 {
+            return Some(self.bits_proc_return_glue);
+        }
+        let glue = bus.alloc(BITS_PROC_GLUE_ACTIVE_OFFSET + 2);
+        if glue == 0 {
+            return None;
+        }
+        bus.write_word(glue, 0x5379); // SUBQ.W #1,(abs).L
+        bus.write_long(glue + 2, glue + BITS_PROC_GLUE_ACTIVE_OFFSET);
+        bus.write_word(glue + 6, 0x4E75); // RTS
+        bus.write_word(glue + BITS_PROC_GLUE_ACTIVE_OFFSET, 0);
+        self.bits_proc_return_glue = glue;
+        Some(glue)
     }
 
     fn copy_bits_fully_clipped_in_current_port(
@@ -25187,7 +25232,7 @@ impl super::TrapDispatcher {
         // NewPixMap allocates the PixMap handle before its color table.
         // Imaging With QuickDraw (1994), pp. 4-85--4-86.
         let pm_ptr = bus.alloc(50);
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         if pm_ptr == 0 || handle == 0 {
             if pm_ptr != 0 {
                 bus.free(pm_ptr);
@@ -25221,7 +25266,7 @@ impl super::TrapDispatcher {
 
     fn allocate_empty_handle(bus: &mut MacMemoryBus) -> u32 {
         let ptr = bus.alloc(0);
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         if ptr == 0 || handle == 0 {
             if ptr != 0 {
                 bus.free(ptr);
@@ -25245,7 +25290,7 @@ impl super::TrapDispatcher {
         for offset in 0..size {
             bus.write_byte(destination + offset, bus.read_byte(source + offset));
         }
-        let destination_handle = bus.alloc(4);
+        let destination_handle = bus.alloc_master_pointer();
         bus.write_long(destination_handle, destination);
         Some(destination_handle)
     }
@@ -25325,7 +25370,7 @@ impl super::TrapDispatcher {
         let pat_data_handle = if bus.read_long(pp_ptr + 6) != 0 {
             bus.read_long(pp_ptr + 6)
         } else {
-            let handle = bus.alloc(4);
+            let handle = bus.alloc_master_pointer();
             bus.write_long(pp_ptr + 6, handle);
             handle
         };
@@ -25351,7 +25396,7 @@ impl super::TrapDispatcher {
         let pat_map_handle = if bus.read_long(pp_ptr + 2) != 0 {
             bus.read_long(pp_ptr + 2)
         } else {
-            let handle = bus.alloc(4);
+            let handle = bus.alloc_master_pointer();
             bus.write_long(pp_ptr + 2, handle);
             handle
         };
@@ -25371,7 +25416,7 @@ impl super::TrapDispatcher {
         let ctab_handle = if bus.read_long(pat_map + 42) != 0 {
             bus.read_long(pat_map + 42)
         } else {
-            let handle = bus.alloc(4);
+            let handle = bus.alloc_master_pointer();
             bus.write_long(pat_map + 42, handle);
             handle
         };
@@ -26290,7 +26335,7 @@ impl super::TrapDispatcher {
                 bus.read_byte(resource_ptr + data_offset + i),
             );
         }
-        let pixel_data_handle = bus.alloc(4);
+        let pixel_data_handle = bus.alloc_master_pointer();
         bus.write_long(pixel_data_handle, pixel_data_ptr);
 
         let ctab_handle = if table_offset != 0 && table_offset > data_offset {
@@ -26301,7 +26346,7 @@ impl super::TrapDispatcher {
             for i in 0..ctab_len {
                 bus.write_byte(ctab_ptr + i, bus.read_byte(raw_ctab + i));
             }
-            let handle = bus.alloc(4);
+            let handle = bus.alloc_master_pointer();
             bus.write_long(handle, ctab_ptr);
             handle
         } else {
@@ -26309,7 +26354,7 @@ impl super::TrapDispatcher {
         };
 
         let pixmap_ptr = bus.alloc(50);
-        let pixmap_handle = bus.alloc(4);
+        let pixmap_handle = bus.alloc_master_pointer();
         bus.write_long(pixmap_handle, pixmap_ptr);
         bus.write_long(pixmap_ptr, pixel_data_ptr);
         bus.write_word(pixmap_ptr + 4, raw_row_bytes);
@@ -26323,7 +26368,7 @@ impl super::TrapDispatcher {
         bus.write_long(pixmap_ptr + 42, ctab_handle);
 
         let crsr_ptr = bus.alloc(96);
-        let crsr_handle = bus.alloc(4);
+        let crsr_handle = bus.alloc_master_pointer();
         bus.write_long(crsr_handle, crsr_ptr);
         bus.write_word(crsr_ptr, crsr_type);
         bus.write_long(crsr_ptr + 2, pixmap_handle);
@@ -26569,3 +26614,6 @@ pub(crate) fn qd_map_coordinate(value: i16, src0: i16, src1: i16, dst0: i16, dst
     };
     (scaled as i16).wrapping_add(dst0)
 }
+
+/// Offset of the running-proc count within the bitsProc return glue.
+const BITS_PROC_GLUE_ACTIVE_OFFSET: u32 = 8;

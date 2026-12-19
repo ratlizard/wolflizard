@@ -2542,7 +2542,7 @@ impl super::TrapDispatcher {
             return -50;
         }
 
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         if handle == 0 {
             return -108;
         }
@@ -4675,7 +4675,11 @@ impl super::TrapDispatcher {
     /// Store `bytes` in a new handle; NIL when memory is exhausted.
     fn new_alias_handle(&mut self, bus: &mut MacMemoryBus, bytes: &[u8]) -> u32 {
         let alias_data = bus.alloc(bytes.len() as u32);
-        let alias_handle = if alias_data != 0 { bus.alloc(4) } else { 0 };
+        let alias_handle = if alias_data != 0 {
+            bus.alloc_master_pointer()
+        } else {
+            0
+        };
         if alias_handle == 0 {
             bus.free(alias_data);
             return 0;
@@ -5216,7 +5220,7 @@ impl super::TrapDispatcher {
 
     fn sync_scrap_handle(&mut self, bus: &mut MacMemoryBus) -> u32 {
         let handle = self.scrap.ensure_handle(|| {
-            let handle = bus.alloc(4);
+            let handle = bus.alloc_master_pointer();
             if handle != 0 {
                 bus.write_long(handle, 0);
             }
@@ -6070,7 +6074,7 @@ impl super::TrapDispatcher {
         // leak into controls below rView.
         let saved_clip_handle = bus.read_long(state.port.wrapping_add(28));
         let cell_clip_ptr = bus.alloc(10);
-        let cell_clip_handle = bus.alloc(4);
+        let cell_clip_handle = bus.alloc_master_pointer();
         if cell_clip_ptr == 0 || cell_clip_handle == 0 {
             if cell_clip_ptr != 0 {
                 bus.free(cell_clip_ptr);
@@ -6672,6 +6676,8 @@ impl super::TrapDispatcher {
                 control_flags: 0,
                 keys_enabled: false,
                 palette: None,
+                action_filter: 0,
+                action_filter_ref_con: None,
             },
         );
         self.prepare_classic_controller_palette(bus, instance);
@@ -6721,6 +6727,199 @@ impl super::TrapDispatcher {
         } else {
             -8961
         }
+    }
+
+    fn classic_controller_filter_trampoline(&mut self, bus: &mut MacMemoryBus) -> Option<u32> {
+        if self.movie_controller_filter_trampoline == 0 {
+            let address = bus.alloc(8);
+            if address == 0 {
+                return None;
+            }
+            bus.write_word(address, 0x203C); // MOVE.L #CLASSIC_CONTROLLER_FILTER_RETURN,D0
+            bus.write_long(address + 2, CLASSIC_CONTROLLER_FILTER_RETURN);
+            bus.write_word(address + 6, 0xA82A); // _ComponentDispatch
+            self.movie_controller_filter_trampoline = address;
+        }
+        Some(self.movie_controller_filter_trampoline)
+    }
+
+    /// Hands MCDoAction and MCIdle to the controller's guest action filter
+    /// before the controller acts, as the standard controller does. Returns
+    /// true when the filter is now running; the call then completes in
+    /// `finish_classic_controller_filter`.
+    fn begin_classic_controller_filter<C: CpuOps>(
+        &mut self,
+        cpu: &mut C,
+        bus: &mut MacMemoryBus,
+        instance: u32,
+        call_num: u16,
+        param_size: u32,
+        sp: u32,
+    ) -> bool {
+        let (action, param) = match (call_num, param_size) {
+            (9, 6) => (bus.read_word(sp + 8), bus.read_long(sp + 4)),
+            (0x1A, 0) => (1, 0),                     // mcActionIdle
+            (0x18, 4) => (2, bus.read_long(sp + 4)), // mcActionDraw
+            _ => return false,
+        };
+        self.enter_classic_controller_filter(
+            cpu,
+            bus,
+            super::dispatch::ClassicControllerFilterFrame {
+                instance,
+                call_num,
+                param_size,
+                sp,
+                // A call through the trap's saved address ($AC2A) has had
+                // its return address popped already; resume there instead.
+                return_pc: self
+                    .current_trap_caller
+                    .unwrap_or_else(|| cpu.read_reg(Register::PC)),
+                action,
+                stop_notice_result: None,
+                original_form: true,
+            },
+            param,
+        )
+    }
+
+    /// Calls the controller's action filter for `frame.action`, returning to
+    /// the Component Manager through the filter return glue.
+    fn enter_classic_controller_filter<C: CpuOps>(
+        &mut self,
+        cpu: &mut C,
+        bus: &mut MacMemoryBus,
+        frame: super::dispatch::ClassicControllerFilterFrame,
+        param: u32,
+    ) -> bool {
+        let Some(controller) = self.movie_controllers.get(&frame.instance).copied() else {
+            return false;
+        };
+        let filter = controller.action_filter;
+        let sp = frame.sp;
+        if filter == 0 || filter & 1 != 0 || filter >= bus.ram_size() || sp < 20 {
+            return false;
+        }
+        // Without room for the return glue the controller acts unfiltered.
+        let Some(trampoline) = self.classic_controller_filter_trampoline(bus) else {
+            return false;
+        };
+        match controller.action_filter_ref_con {
+            // pascal Boolean (*MCActionFilter)(MovieController mc,
+            //     short *action, void *params)
+            None => {
+                let action_ptr = sp - 2;
+                bus.write_word(action_ptr, frame.action);
+                bus.write_word(sp - 4, 0);
+                bus.write_long(sp - 8, frame.instance);
+                bus.write_long(sp - 12, action_ptr);
+                bus.write_long(sp - 16, param);
+            }
+            // pascal Boolean (*MCActionFilterWithRefCon)(MovieController mc,
+            //     short action, void *params, long refCon)
+            Some(ref_con) => {
+                bus.write_word(sp - 2, 0);
+                bus.write_long(sp - 6, frame.instance);
+                bus.write_word(sp - 8, frame.action);
+                bus.write_long(sp - 12, param);
+                bus.write_long(sp - 16, ref_con);
+            }
+        }
+        bus.write_long(sp - 20, trampoline);
+        self.movie_controller_filter_frames
+            .push(super::dispatch::ClassicControllerFilterFrame {
+                original_form: controller.action_filter_ref_con.is_none(),
+                ..frame
+            });
+        cpu.write_reg(Register::A7, sp - 20);
+        cpu.write_reg(Register::PC, filter);
+        // Keep the dispatcher's auto-pop return from replacing the filter entry.
+        self.preserve_auto_pop_pc_once = self.current_trap_caller.is_some();
+        true
+    }
+
+    /// Completes a movie-controller call after its action filter returns: a
+    /// true result consumes the action, otherwise the controller performs it.
+    /// When idle time ends playback, the filter then sees mcActionPlay with a
+    /// zero rate before the call returns.
+    fn finish_classic_controller_filter<C: CpuOps>(&mut self, cpu: &mut C, bus: &mut MacMemoryBus) {
+        let frame = self
+            .movie_controller_filter_frames
+            .pop()
+            .expect("checked pending controller filter");
+        let original_form = frame.original_form;
+        let result_slot = frame.sp - if original_form { 4 } else { 2 };
+        let handled = bus.read_byte(result_slot) != 0;
+        let result = if let Some(result) = frame.stop_notice_result {
+            result
+        } else if handled {
+            // A consumed MCDraw reports that the controller drew, as the
+            // PowerPC controller does.
+            i32::from(frame.call_num == 0x18)
+        } else {
+            // The original filter form may rewrite the action in place.
+            let rewritten = original_form
+                .then(|| bus.read_word(frame.sp - 2))
+                .filter(|&action| action != frame.action);
+            if let (Some(action), 9) = (rewritten, frame.call_num) {
+                bus.write_word(frame.sp + 8, action);
+            }
+            let movie = self.movie_controllers.get(&frame.instance).map(|c| c.movie);
+            let playing = |disp: &Self| {
+                movie
+                    .and_then(|m| disp.movie_states.get(&m))
+                    .is_some_and(|m| m.rate != 0)
+            };
+            let was_playing = playing(self);
+            let result = match (rewritten, frame.call_num) {
+                // MCIdle and MCDraw hand a rewritten action to the controller
+                // with their own parameter; MCIdle keeps its result convention.
+                (Some(action), 0x1A) => {
+                    match self.classic_movie_controller_action(bus, frame.instance, action, 0) {
+                        0 => 1,
+                        result => result,
+                    }
+                }
+                (Some(action), 0x18) => {
+                    let window = bus.read_long(frame.sp + 4);
+                    self.classic_movie_controller_action(bus, frame.instance, action, window)
+                }
+                _ => self.classic_movie_controller_call(
+                    bus,
+                    frame.instance,
+                    frame.call_num,
+                    frame.param_size,
+                    frame.sp,
+                ),
+            };
+            let idle = rewritten.unwrap_or(frame.action) == 1;
+            if idle
+                && was_playing
+                && !playing(self)
+                && self.enter_classic_controller_filter(
+                    cpu,
+                    bus,
+                    super::dispatch::ClassicControllerFilterFrame {
+                        action: 8, // mcActionPlay
+                        stop_notice_result: Some(result),
+                        ..frame
+                    },
+                    0,
+                )
+            {
+                return;
+            }
+            result
+        };
+        let result_sp = frame.sp + 8 + frame.param_size;
+        bus.write_long(result_sp, result as u32);
+        cpu.write_reg(Register::A7, result_sp);
+        cpu.write_reg(Register::D0, result as u32);
+        cpu.write_reg(Register::PC, frame.return_pc);
+        // A guest patch that chains to the saved ComponentDispatch address
+        // reaches here through the auto-pop gateway; the stack is already
+        // restored above, so only the resume address needs keeping.
+        self.preserve_auto_pop_pc_once = self.current_trap_caller.is_some();
     }
 
     fn classic_movie_controller_action(
@@ -6851,6 +7050,27 @@ impl super::TrapDispatcher {
                 let result = self.classic_movie_controller_action(bus, instance, 1, 0);
                 if result == 0 { 1 } else { result }
             }
+            // MCGetIndMovie(mc, index): a standard controller holds one movie.
+            (5, 2) => match self.movie_controllers.get(&instance) {
+                Some(controller) if bus.read_word(sp + 4) == 0 => controller.movie as i32,
+                Some(_) => 0,
+                None => -3000,
+            },
+            // MCSetActionFilter(mc, filter) and
+            // MCSetActionFilterWithRefCon(mc, filter, refCon).
+            (8, 4) | (0x2D, 8) => {
+                let (filter, ref_con) = if selector == 8 {
+                    (bus.read_long(sp + 4), None)
+                } else {
+                    (bus.read_long(sp + 8), Some(bus.read_long(sp + 4)))
+                };
+                let Some(controller) = self.movie_controllers.get_mut(&instance) else {
+                    return -3000;
+                };
+                controller.action_filter = filter;
+                controller.action_filter_ref_con = ref_con;
+                0
+            }
             (0x18, 4) => {
                 let window = bus.read_long(sp + 4);
                 let result = self.draw_classic_movie_controller(bus, instance, window);
@@ -6949,6 +7169,8 @@ impl super::TrapDispatcher {
                         control_flags: previous.map_or(0, |c| c.control_flags),
                         keys_enabled: previous.is_some_and(|c| c.keys_enabled),
                         palette: previous.and_then(|c| c.palette),
+                        action_filter: previous.map_or(0, |c| c.action_filter),
+                        action_filter_ref_con: previous.and_then(|c| c.action_filter_ref_con),
                     },
                 );
                 self.prepare_classic_controller_palette(bus, instance);
@@ -11980,7 +12202,7 @@ impl super::TrapDispatcher {
             (true, 0x1C5) => {
                 let sp = cpu.read_reg(Register::A7);
                 let handle = bus.read_long(sp);
-                let result = self.rsrc_map_entry_for_handle(handle);
+                let result = self.rsrc_map_entry_for_handle(bus, handle);
                 if let Some(offset) = result {
                     bus.write_long(sp + 4, offset);
                     bus.write_word(0x0A60, 0);
@@ -12457,7 +12679,7 @@ impl super::TrapDispatcher {
                     };
                     bus.write_byte(new_str + i, b);
                 }
-                let handle = bus.alloc(4);
+                let handle = bus.alloc_master_pointer();
                 bus.write_long(handle, new_str);
                 bus.write_long(sp + 4, handle);
                 cpu.write_reg(Register::A7, sp + 4);
@@ -13571,8 +13793,8 @@ impl super::TrapDispatcher {
                         );
 
                         let list_ptr = bus.alloc(Self::LIST_RECORD_SIZE);
-                        let list_handle = bus.alloc(4);
-                        let cells_handle = bus.alloc(4);
+                        let list_handle = bus.alloc_master_pointer();
+                        let cells_handle = bus.alloc_master_pointer();
 
                         let list_def_proc_handle = self
                             .find_or_load_resource_any(bus, *b"LDEF", proc_id)
@@ -16325,7 +16547,7 @@ impl super::TrapDispatcher {
                         if alias_ptr != 0 {
                             let alias_data = bus.alloc(alias_data_bytes.len() as u32);
                             bus.write_bytes(alias_data, &alias_data_bytes);
-                            let alias_handle = bus.alloc(4);
+                            let alias_handle = bus.alloc_master_pointer();
                             bus.write_long(alias_handle, alias_data);
                             bus.write_long(alias_ptr, alias_handle);
                             self.track_handle_ptr(alias_data, alias_handle);
@@ -16538,7 +16760,7 @@ impl super::TrapDispatcher {
                             );
                             let alias_data = bus.alloc(alias_data_bytes.len() as u32);
                             bus.write_bytes(alias_data, &alias_data_bytes);
-                            let alias_handle = bus.alloc(4);
+                            let alias_handle = bus.alloc_master_pointer();
                             bus.write_long(alias_handle, alias_data);
                             bus.write_long(alias_ptr, alias_handle);
                             self.track_handle_ptr(alias_data, alias_handle);
@@ -19696,6 +19918,14 @@ impl super::TrapDispatcher {
                         );
                     }
                     let instance = bus.read_long(sp + 4 + param_size);
+                    if !self.tune_players.contains_key(&instance)
+                        && !self.classic_graphics_importers.contains_key(&instance)
+                        && self.begin_classic_controller_filter(
+                            cpu, bus, instance, call_num, param_size, sp,
+                        )
+                    {
+                        return Some(Ok(()));
+                    }
                     let result = if self.tune_players.contains_key(&instance) {
                         self.dispatch_tune_player_call(instance, call_num, sp, bus);
                         0
@@ -19717,6 +19947,12 @@ impl super::TrapDispatcher {
                         "[QUICKTIME] ComponentDispatch internal D0=${:08X} sp=${:08X}",
                         d0, sp
                     );
+                }
+                if d0 == CLASSIC_CONTROLLER_FILTER_RETURN
+                    && !self.movie_controller_filter_frames.is_empty()
+                {
+                    self.finish_classic_controller_filter(cpu, bus);
+                    return Some(Ok(()));
                 }
                 match d0 as u16 {
                     0x0003 => {
@@ -20882,3 +21118,6 @@ mod movie_palette_tests;
 
 #[cfg(test)]
 mod movie_controller_tests;
+
+/// Private Component Manager request the action-filter return glue issues.
+const CLASSIC_CONTROLLER_FILTER_RETURN: u32 = 0x0000_7F2A;

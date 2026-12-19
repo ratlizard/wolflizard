@@ -69,6 +69,9 @@ pub(super) struct GuiDriver {
     pub(super) settled_frame_presentation: bool,
     /// `--fit-game-window`: centre windows that stick out of the main window.
     pub(super) fit_game_window: bool,
+    /// `--guest-date`: guest clock at launch, in seconds since 1904; the host
+    /// clock when unset.
+    pub(super) guest_start_time: Option<u32>,
     arrows_as_numpad: bool,
     #[cfg(target_os = "macos")]
     native_integrations: bool,
@@ -174,6 +177,7 @@ impl GuiDriver {
             mounts: Vec::new(),
             settled_frame_presentation: false,
             fit_game_window: false,
+            guest_start_time: None,
             arrows_as_numpad,
             addressing_24_bit,
             screen_depth,
@@ -196,6 +200,9 @@ impl GuiDriver {
             None => game::new_runner_with_addressing(!self.addressing_24_bit),
         };
         runner.set_ui_theme(self.ui_theme);
+        if let Some(start_time) = self.guest_start_time {
+            runner.set_app_start_time(start_time);
+        }
         if self.gpu {
             runner.set_classic_gl_gpu_renderer(Box::new(
                 super::wgpu_classic_gl::ClassicGlRenderer::new(),
@@ -228,6 +235,7 @@ impl GuiDriver {
         let entry_point = app.entry_point(a5_base);
         super::seed_preference_files(&mut runner, &self.preferences_files);
         game::init_game_owned(&mut runner, app);
+        runner.launch_restored_application();
         super::prepare_text_presentation(&mut runner);
         runner.set_arrows_as_numpad(self.arrows_as_numpad);
         runner.set_settled_frame_presentation(self.settled_frame_presentation);

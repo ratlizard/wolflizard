@@ -113,12 +113,12 @@ pub fn load_game(runner: &mut FixtureRunner, file_data: &[u8]) -> Result<LoadedA
         load_web_pack(runner, file_data)
     } else if is_stuffit_archive(file_data) {
         load_stuffit(runner, file_data)
+    } else if is_zip_archive(file_data) {
+        load_zip(runner, file_data)
     } else if crate::binhex::looks_like_binhex(file_data) {
         load_binhex(runner, file_data)
     } else if crate::disk_image::looks_like_dc42_or_hfs(file_data) {
         load_disk_image(runner, file_data)
-    } else if is_zip_archive(file_data) {
-        load_zip(runner, file_data)
     } else {
         load_macbinary(runner, file_data)
     }
@@ -382,15 +382,13 @@ pub fn load_game_from_path(
     // Finder metadata resource fork on the host; that is not the launchable app.
     if is_web_pack(&file_data)
         || is_stuffit_archive(&file_data)
+        || is_zip_archive(&file_data)
         || crate::binhex::looks_like_binhex(&file_data)
     {
         return load_game(runner, &file_data);
     }
     if crate::disk_image::looks_like_dc42_or_hfs(&file_data) {
         return load_shared_disk_image(runner, std::rc::Rc::new(file_data));
-    }
-    if is_zip_archive(&file_data) {
-        return load_game(runner, &file_data);
     }
 
     // Try loading resource fork from macOS extended attribute path first
@@ -557,6 +555,8 @@ pub fn mount_locked_volume_from_path(
             file_type: file.file_type,
             creator: file.creator,
             finder_flags: file.finder_flags,
+            created_date: 0,
+            modified_date: 0,
         })
         .collect();
     mount_locked_volume_contents(
@@ -678,6 +678,9 @@ fn mount_locked_volume_contents_with_shared_data(
             }
         }
         dispatcher.set_vfs_entry_metadata(&path, file.file_type, file.creator, file.finder_flags);
+        if file.created_date != 0 || file.modified_date != 0 {
+            dispatcher.set_vfs_entry_dates(&path, file.created_date, file.modified_date);
+        }
     }
     Ok(MountedVolume {
         name,
@@ -1044,6 +1047,8 @@ fn launch_installed_disc_folder(
                 creator: file.creator,
                 finder_flags: file.finder_flags,
                 executable_priority: 1,
+                created_date: file.created_date,
+                modified_date: file.modified_date,
             })
         })
         .collect();
@@ -1652,6 +1657,8 @@ fn load_exported_host_tree(
             creator: *b"????",
             finder_flags: 0,
             executable_priority: 2,
+            created_date: 0,
+            modified_date: 0,
         }),
     }
     load_host_payload(runner, payload, "exported host tree")
@@ -1846,6 +1853,8 @@ fn collect_host_directory(
                 creator,
                 finder_flags,
                 executable_priority: 0,
+                created_date: 0,
+                modified_date: 0,
             });
             continue;
         }
@@ -1987,6 +1996,10 @@ struct PayloadFile {
     creator: [u8; 4],
     finder_flags: u16,
     executable_priority: u8,
+    /// Catalog creation and modification dates (seconds since 1904), or 0
+    /// when the source does not record them.
+    created_date: u32,
+    modified_date: u32,
 }
 
 /// A filter suite can also contain registration tools, previewers, and sample
@@ -2418,6 +2431,8 @@ fn parse_macbinary_payload(
         creator,
         finder_flags: (u16::from(file_data[73]) << 8) | u16::from(file_data[101]),
         executable_priority,
+        created_date: 0,
+        modified_date: 0,
     })
 }
 
@@ -2614,6 +2629,8 @@ fn expand_squz_payload_file(
                     creator: target_creator,
                     finder_flags: target_finder_flags,
                     executable_priority,
+                    created_date: 0,
+                    modified_date: 0,
                 }));
             }
             if crate::runner::trace_load_enabled() {
@@ -2665,6 +2682,8 @@ fn expand_squz_payload_file(
         creator: target_creator,
         finder_flags: target_finder_flags,
         executable_priority,
+        created_date: 0,
+        modified_date: 0,
     }))
 }
 
@@ -2969,6 +2988,8 @@ fn payload_from_forks(
                 creator,
                 finder_flags,
                 executable_priority,
+                created_date: 0,
+                modified_date: 0,
             }],
             lazy_host_files: Vec::new(),
         });
@@ -3028,6 +3049,8 @@ fn payload_from_forks(
             creator,
             finder_flags,
             executable_priority,
+            created_date: 0,
+            modified_date: 0,
         }],
         volumes: Vec::new(),
         installer_roots: Vec::new(),
@@ -3157,6 +3180,8 @@ fn expand_installer_maker_payload(
                         creator: entry.creator,
                         finder_flags: entry.finder_flags,
                         executable_priority,
+                        created_date: 0,
+                        modified_date: 0,
                     }],
                     volumes: Vec::new(),
                     installer_roots: Vec::new(),
@@ -3185,11 +3210,12 @@ fn expand_installer_maker_payload(
 }
 
 /// Where an installer's per-language folder lands in the shared application tree.
+/// The folder mirrors the application folder: its files sit beside the
+/// application and its `RSRC` folder merges into the application's.
 // Only the US locale is handled, inferred from the catalog layout rather than the installer's actions.
 fn vise_locale_overlay_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix("US/")?;
-    let rest = rest.strip_prefix("RSRC/").unwrap_or(rest);
-    Some(format!("Universal/App/RSRC/{rest}"))
+    Some(format!("Universal/App/{rest}"))
 }
 
 fn apply_vise_locale_overlay(entries: &mut Vec<crate::game::vise::ViseEntry<'_>>) {
@@ -3202,11 +3228,6 @@ fn apply_vise_locale_overlay(entries: &mut Vec<crate::game::vise::ViseEntry<'_>>
             .filter_map(|entry| vise_locale_overlay_path(&entry.path))
             .collect::<std::collections::HashSet<_>>();
         entries.retain(|entry| !overlaid.contains(&entry.path));
-        // US/X and US/RSRC/X land on the same path; two writers would mix their forks.
-        let mut seen = std::collections::HashSet::new();
-        entries.retain(|entry| {
-            vise_locale_overlay_path(&entry.path).is_none_or(|path| seen.insert(path))
-        });
         for entry in entries.iter_mut() {
             if let Some(path) = vise_locale_overlay_path(&entry.path) {
                 entry.path = path;
@@ -3570,7 +3591,7 @@ fn payload_from_disk_image_with_shared_data(
             || ProcessForkBytes::from(file.data),
             ProcessForkBytes::from,
         );
-        let file_payload = payload_from_forks(
+        let mut file_payload = payload_from_forks(
             &file.path,
             data,
             file.rsrc,
@@ -3579,6 +3600,18 @@ fn payload_from_disk_image_with_shared_data(
             file.finder_flags,
             executable_priority,
         )?;
+        // Keep the catalog dates on the file itself, and on its packed
+        // original where one is kept for installers; files expanded from it
+        // are new and get their own.
+        for entry in file_payload
+            .files
+            .iter_mut()
+            .chain(file_payload.packed_originals.iter_mut())
+            .filter(|entry| entry.name == file.path)
+        {
+            entry.created_date = file.created_date;
+            entry.modified_date = file.modified_date;
+        }
         payload.installer_roots.extend(file_payload.installer_roots);
         payload.dirs.extend(file_payload.dirs);
         payload.files.extend(file_payload.files);
@@ -3923,6 +3956,14 @@ fn insert_payload_into_vfs(
             file.creator,
             file.finder_flags,
         );
+        // Most sources record no dates; skip publishing the metadata again.
+        if file.created_date != 0 || file.modified_date != 0 {
+            runner.dispatcher_mut().set_vfs_entry_dates(
+                &file.name,
+                file.created_date,
+                file.modified_date,
+            );
+        }
     }
 }
 
@@ -3974,6 +4015,7 @@ fn load_selected_executable(
             ));
         }
     }
+    runner.record_launch_media_files();
     if executable.is_installer {
         runner.arm_installer_handoff();
     }
@@ -4456,6 +4498,72 @@ pub(crate) fn select_installed_application(
         .map(|candidate| candidate.name)
 }
 
+/// Choose an application that restored saved files added to the launch
+/// media, whose files `baseline` lists.
+///
+/// After an installer chosen from the media, the best added application is
+/// chosen, such as one the installer wrote in an earlier session. Otherwise
+/// only one that `SYSTEMLESS_LOAD_EXECUTABLE` names is. With the override
+/// set, an added application must match it more closely than the launched
+/// one does, so naming the installer keeps it.
+pub(crate) fn select_restored_application(
+    runner: &mut FixtureRunner,
+    baseline: &std::collections::BTreeSet<String>,
+    launched_installer: bool,
+) -> Option<String> {
+    select_restored_application_with_override(
+        runner,
+        baseline,
+        launched_installer,
+        executable_name_override().as_deref(),
+    )
+}
+
+fn select_restored_application_with_override(
+    runner: &mut FixtureRunner,
+    baseline: &std::collections::BTreeSet<String>,
+    launched_installer: bool,
+    executable_override: Option<&str>,
+) -> Option<String> {
+    if !launched_installer && executable_override.is_none() {
+        return None;
+    }
+    let launched_rank = runner.dispatcher().launched_app_path().map_or(0, |path| {
+        executable_override_match_rank(path, executable_override)
+    });
+    let prefer_powerpc = runner.prefers_powerpc_executables() || prefer_powerpc();
+    let mut selected = None;
+    for file in runner.vfs_file_summaries() {
+        if baseline.contains(&file.path) {
+            continue;
+        }
+        let Some(snapshot) = runner.vfs_file_snapshot(&file.path) else {
+            continue;
+        };
+        maybe_select_executable_with_override_and_preference(
+            &mut selected,
+            &snapshot.path,
+            &snapshot.data_fork,
+            &snapshot.resource_fork,
+            snapshot.file_type == u32::from_be_bytes(*b"APPL"),
+            snapshot.data_fork.len(),
+            snapshot.creator.to_be_bytes(),
+            1,
+            executable_override,
+            prefer_powerpc,
+        );
+    }
+
+    selected
+        .filter(|candidate| !candidate.is_installer)
+        .filter(|candidate| {
+            executable_override.is_none()
+                || executable_override_match_rank(&candidate.name, executable_override)
+                    > launched_rank
+        })
+        .map(|candidate| candidate.name)
+}
+
 fn executable_override_match_rank(name: &str, executable_override: Option<&str>) -> u8 {
     match executable_override {
         Some(needle) if name == needle => 2,
@@ -4470,7 +4578,7 @@ fn executable_name_override() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn prefer_powerpc() -> bool {
+pub(crate) fn prefer_powerpc() -> bool {
     matches!(
         std::env::var("SYSTEMLESS_PREFER_POWERPC").ok().as_deref(),
         Some("1" | "true" | "True" | "TRUE" | "yes" | "Yes" | "YES")
@@ -5427,11 +5535,13 @@ mod tests {
             creator: *b"ttxt",
             finder_flags: 0,
             executable_priority: 0,
+            created_date: 0,
+            modified_date: 0,
         }
     }
 
     #[test]
-    fn vise_locale_overlay_keeps_one_entry_per_target_path() {
+    fn vise_locale_overlay_replaces_the_shared_entries_it_covers() {
         let entry = |path: &str, data_unpacked_len| crate::game::vise::ViseEntry {
             path: path.to_string(),
             file_type: *b"TEXT",
@@ -5449,9 +5559,10 @@ mod tests {
         };
         let mut entries = vec![
             entry("Universal/App/RSRC/a", 1),
-            entry("US/a", 2),
-            entry("US/RSRC/a", 3),
-            entry("Universal/App/RSRC/b", 4),
+            entry("Universal/App/a", 2),
+            entry("US/a", 3),
+            entry("US/RSRC/a", 4),
+            entry("Universal/App/RSRC/b", 5),
         ];
         apply_vise_locale_overlay(&mut entries);
         let kept = entries
@@ -5460,15 +5571,19 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             kept,
-            [("Universal/App/RSRC/a", 2), ("Universal/App/RSRC/b", 4)]
+            [
+                ("Universal/App/a", 3),
+                ("Universal/App/RSRC/a", 4),
+                ("Universal/App/RSRC/b", 5)
+            ]
         );
     }
 
     #[test]
-    fn vise_locale_overlay_maps_language_folder_into_shared_resources() {
+    fn vise_locale_overlay_maps_language_folder_onto_the_application_folder() {
         assert_eq!(
             vise_locale_overlay_path("US/PM7.0 RSRC").as_deref(),
-            Some("Universal/App/RSRC/PM7.0 RSRC")
+            Some("Universal/App/PM7.0 RSRC")
         );
         assert_eq!(
             vise_locale_overlay_path("US/RSRC/Plugins/ColorPkr.add").as_deref(),
@@ -5609,6 +5724,8 @@ mod tests {
             creator: *b"ttxt",
             finder_flags: 0,
             executable_priority: 0,
+            created_date: 0,
+            modified_date: 0,
         };
         // Model the loader's expanded output and its immutable source sibling.
         // Archive decoding is independent of the File Manager policy tested here.
@@ -5642,6 +5759,8 @@ mod tests {
             creator: *b"TEST",
             finder_flags: 0,
             executable_priority: 1,
+            created_date: 0,
+            modified_date: 0,
         };
         let mut script = file("Install Disk/Copy Script", *b"bbkr");
         script.rsrc.clear();
@@ -5696,6 +5815,8 @@ mod tests {
             creator: *b"BrSq",
             finder_flags: 0,
             executable_priority: 1,
+            created_date: 0,
+            modified_date: 0,
         }
     }
 
@@ -6420,6 +6541,8 @@ mod tests {
                 creator: *b"TEST",
                 finder_flags: 0,
                 executable_priority: 1,
+                created_date: 0,
+                modified_date: 0,
             }],
             volumes: vec![("Bolo™ CD".to_string(), info)],
             installer_roots: Vec::new(),
@@ -6648,6 +6771,8 @@ mod tests {
                 creator: *b"FILT",
                 finder_flags: 0,
                 executable_priority: 1,
+                created_date: 0,
+                modified_date: 0,
             });
         }
         payload.files.push(PayloadFile {
@@ -6658,6 +6783,8 @@ mod tests {
             creator: *b"VIEW",
             finder_flags: 0,
             executable_priority: 1,
+            created_date: 0,
+            modified_date: 0,
         });
 
         assert!(reject_filter_suite_without_host(&payload, &runner)
@@ -6937,6 +7064,123 @@ mod tests {
         assert_eq!(
             select_installed_application(&mut runner, &baseline).as_deref(),
             Some("Harry 1.0.0 ƒ/Harry 1.0.0")
+        );
+    }
+
+    /// An archive holding only an installer, launched with it, and the
+    /// archive's file list.
+    fn installer_archive_runner() -> (FixtureRunner, std::collections::BTreeSet<String>) {
+        let mut runner = new_runner();
+        insert_forks_into_vfs(
+            &mut runner,
+            "Disk/Installer",
+            Vec::new(),
+            make_single_resource_fork_bytes(*b"CODE", 0, &[0; 128]),
+            *b"APPL",
+            *b"bjbc",
+            0,
+        );
+        runner
+            .dispatcher_mut()
+            .set_launched_app_path("Disk/Installer");
+        let baseline = runner
+            .vfs_file_summaries()
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        insert_forks_into_vfs(
+            &mut runner,
+            "MacintoshHD/Game ƒ/Game",
+            vec![0; 4096],
+            make_single_resource_fork_bytes(*b"CODE", 0, &[0; 256]),
+            *b"APPL",
+            *b"GAME",
+            0,
+        );
+        (runner, baseline)
+    }
+
+    #[test]
+    fn restored_application_replaces_archive_installer() {
+        let (mut runner, baseline) = installer_archive_runner();
+
+        assert_eq!(
+            select_restored_application_with_override(&mut runner, &baseline, true, None)
+                .as_deref(),
+            Some("MacintoshHD/Game ƒ/Game")
+        );
+    }
+
+    #[test]
+    fn restored_application_follows_executable_override() {
+        let (mut runner, baseline) = installer_archive_runner();
+
+        assert_eq!(
+            select_restored_application_with_override(
+                &mut runner,
+                &baseline,
+                true,
+                Some("MacintoshHD/Game ƒ/Game"),
+            )
+            .as_deref(),
+            Some("MacintoshHD/Game ƒ/Game")
+        );
+        assert_eq!(
+            select_restored_application_with_override(
+                &mut runner,
+                &baseline,
+                true,
+                Some("Disk/Installer"),
+            ),
+            None,
+            "naming the installer keeps it"
+        );
+    }
+
+    #[test]
+    fn restored_application_replaces_other_archive_application_only_when_named() {
+        let (mut runner, baseline) = installer_archive_runner();
+
+        assert_eq!(
+            select_restored_application_with_override(&mut runner, &baseline, false, None),
+            None
+        );
+        assert_eq!(
+            select_restored_application_with_override(
+                &mut runner,
+                &baseline,
+                false,
+                Some("Game ƒ/Game"),
+            )
+            .as_deref(),
+            Some("MacintoshHD/Game ƒ/Game")
+        );
+    }
+
+    #[test]
+    fn restored_files_without_application_keep_archive_installer() {
+        let mut runner = new_runner();
+        runner
+            .dispatcher_mut()
+            .set_launched_app_path("Disk/Installer");
+        let baseline = runner
+            .vfs_file_summaries()
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        insert_forks_into_vfs(
+            &mut runner,
+            "MacintoshHD/Game Prefs",
+            vec![1, 2, 3],
+            Vec::new(),
+            *b"pref",
+            *b"GAME",
+            0,
+        );
+
+        assert_eq!(
+            select_restored_application_with_override(&mut runner, &baseline, true, None),
+            None
         );
     }
 
@@ -8079,6 +8323,54 @@ mod tests {
         corrupt[start + 2] = if corrupt[start + 2] == b'!' { b'"' } else { b'!' };
         assert!(pack_game_sources_for_web(&[&corrupt], &[]).is_err());
         assert!(pack_game_sources_for_web(&[&original[..original.len() - 4]], &[]).is_err());
+    }
+
+    #[test]
+    fn load_game_routes_zip_containing_binhex_marker_to_zip_loader() {
+        let rsrc = make_single_resource_fork_bytes(*b"CODE", 0, &[0; 128]);
+        let app = make_macbinary_application("ZipApp", b"app-data", &rsrc);
+        let cursor = Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("README.txt", options).unwrap();
+        writer
+            .write_all(b"Note: (This file must be converted with BinHex 4.0)\r:not-a-binhex:")
+            .unwrap();
+        writer.start_file("ZipApp.bin", options).unwrap();
+        writer.write_all(&app).unwrap();
+        let zip = writer.finish().unwrap().into_inner();
+        assert!(is_zip_archive(&zip));
+        assert!(
+            zip.windows(b"with BinHex".len())
+                .any(|w| w == b"with BinHex"),
+            "stored ZIP must contain the literal BinHex marker bytes"
+        );
+        let mut runner = new_runner();
+        load_game(&mut runner, &zip).expect("ZIP with embedded BinHex text must load as ZIP");
+        assert!(runner.dispatcher().vfs.contains_key("README.txt"));
+    }
+
+    #[test]
+    fn load_game_routes_binhex_with_hfs_magic_at_offset_1024_to_binhex_loader() {
+        let rsrc = make_single_resource_fork_bytes(*b"CODE", 0, &[0; 128]);
+        let mut hqx = vec![b' '; 1024];
+        hqx.extend_from_slice(b"BD\r\n");
+        hqx.extend_from_slice(&crate::binhex::make_test_binhex(
+            "BinHexApp",
+            *b"APPL",
+            *b"TEST",
+            0,
+            b"data",
+            &rsrc,
+        ));
+        assert!(
+            crate::disk_image::looks_like_dc42_or_hfs(&hqx),
+            "fixture must trigger raw HFS signature at offset 1024"
+        );
+        let mut runner = new_runner();
+        load_game(&mut runner, &hqx)
+            .expect("valid BinHex containing BD at offset 1024 must still load as BinHex");
     }
 
     #[test]
@@ -9297,6 +9589,8 @@ mod tests {
             file_type: *b"APPL",
             creator: *b"TEST",
             finder_flags: 0x0400,
+            created_date: 2_967_667_200,
+            modified_date: 2_967_753_600,
         };
         let image = DiskImageContents {
             volume_name: "Disc".into(),
@@ -9331,6 +9625,9 @@ mod tests {
             let metadata = dispatcher.vfs_metadata.get(path).unwrap();
             assert_eq!(metadata.creator, u32::from_be_bytes(*b"TEST"));
             assert_eq!(metadata.finder_flags, 0x0400);
+            // The installed copy keeps the catalog dates of the original.
+            assert_eq!(metadata.created_date, 2_967_667_200, "{path}");
+            assert_eq!(metadata.modified_date, 2_967_753_600, "{path}");
         }
         assert!(dispatcher
             .vfs_directories
@@ -9345,6 +9642,59 @@ mod tests {
             runner.dispatcher().vfs.get("Disc/Install/Game"),
             Some(b"data fork".as_slice())
         );
+    }
+
+    #[test]
+    fn disk_image_payload_keeps_catalog_file_dates() {
+        use crate::disk_image::{DiskImageContents, DiskImageFile, DiskImageVolumeInfo};
+        const CREATED: u32 = 2_967_667_200;
+        const MODIFIED: u32 = 2_967_753_600;
+        let rsrc = make_single_resource_fork_bytes(*b"TEST", 128, b"payload");
+        let mut squz = Vec::new();
+        squz.extend_from_slice(&(rsrc.len() as u32).to_be_bytes());
+        squz.extend_from_slice(b"PLR1");
+        squz.extend_from_slice(b"PLRM");
+        squz.extend_from_slice(&0u16.to_be_bytes());
+        squz.extend_from_slice(&[0; 42]);
+        squz.extend_from_slice(b"KG\0\0");
+        squz.extend_from_slice(&(rsrc.len() as u32).to_be_bytes());
+        squz.extend_from_slice(&(rsrc.len() as u32).to_be_bytes());
+        squz.extend_from_slice(&rsrc);
+        let file =
+            |path: &str, data: Vec<u8>, file_type: [u8; 4], creator: [u8; 4]| DiskImageFile {
+                path: path.into(),
+                data,
+                rsrc: Vec::new(),
+                file_type,
+                creator,
+                finder_flags: 0,
+                created_date: CREATED,
+                modified_date: MODIFIED,
+            };
+        let image = DiskImageContents {
+            volume_name: "Disc".into(),
+            volume_info: DiskImageVolumeInfo::default(),
+            dirs: vec!["Disc".into(), "Disc/Pieces".into()],
+            files: vec![
+                file("Disc/Pieces/Part", b"part".to_vec(), *b"DATA", *b"TEST"),
+                file("Disc/Pieces/Packed", squz, *b"SQUZ", *b"BrSq"),
+            ],
+        };
+        let payload = payload_from_disk_image(image, 0).unwrap();
+        // An installer reading the media restores the packed original.
+        let original = &payload.packed_originals[0];
+        assert_eq!(original.name, "Disc/Pieces/Packed");
+        assert_eq!(
+            (original.created_date, original.modified_date),
+            (CREATED, MODIFIED)
+        );
+        let mut runner = new_runner();
+        insert_payload_into_vfs(&mut runner, payload, &mut None);
+        for path in ["Disc/Pieces/Part", "Disc/Pieces/Packed"] {
+            let metadata = runner.dispatcher().vfs_metadata.get(path).unwrap();
+            assert_eq!(metadata.created_date, CREATED, "{path}");
+            assert_eq!(metadata.modified_date, MODIFIED, "{path}");
+        }
     }
 
     #[test]

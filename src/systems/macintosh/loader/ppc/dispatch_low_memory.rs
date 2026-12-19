@@ -29,6 +29,8 @@ pub enum PpcLowMemoryAccessor {
     SetTopMapHndl,
     GetFractEnable,
     SetFractEnable,
+    /// LMGetMMU32Bit: the MMU32Bit byte at $0CB2.
+    GetMmu32Bit,
     SetFScaleDisable,
     SetLastSpExtra,
     SetMenuDisable,
@@ -38,6 +40,9 @@ pub enum PpcLowMemoryAccessor {
     SetSysFontFam,
     GetSysFontSize,
     SetSysFontSize,
+    /// LMGetApFontID/LMSetApFontID: the ApFontID word at $0984.
+    GetApFontId,
+    SetApFontId,
 }
 
 const PPC_MENU_HOOK_ADDR: u32 = 0x0a30;
@@ -104,7 +109,8 @@ pub(super) fn dispatch_low_memory_import(
                 | PpcLowMemoryAccessor::GetScrVRes
                 | PpcLowMemoryAccessor::GetTheMenu
                 | PpcLowMemoryAccessor::GetSysFontFam
-                | PpcLowMemoryAccessor::GetSysFontSize => {
+                | PpcLowMemoryAccessor::GetSysFontSize
+                | PpcLowMemoryAccessor::GetApFontId => {
                     let address = match accessor {
                         PpcLowMemoryAccessor::GetFsFcbLen => addr::FS_FCB_LEN,
                         PpcLowMemoryAccessor::GetScrHRes => addr::SCR_H_RES,
@@ -112,6 +118,7 @@ pub(super) fn dispatch_low_memory_import(
                         PpcLowMemoryAccessor::GetTheMenu => addr::THE_MENU,
                         PpcLowMemoryAccessor::GetSysFontFam => addr::SYS_FONT_FAM,
                         PpcLowMemoryAccessor::GetSysFontSize => addr::SYS_FONT_SIZE,
+                        PpcLowMemoryAccessor::GetApFontId => addr::AP_FONT_ID,
                         _ => unreachable!(),
                     };
                     return Some(
@@ -137,6 +144,10 @@ pub(super) fn dispatch_low_memory_import(
                     let value = memory.read_u8(addr::FRACT_ENABLE).unwrap_or(0);
                     return Some(PpcImportAction::Return(u32::from(value)));
                 }
+                PpcLowMemoryAccessor::GetMmu32Bit => {
+                    let value = memory.read_u8(addr::MMU32_BIT).unwrap_or(1);
+                    return Some(PpcImportAction::Return(u32::from(value)));
+                }
                 PpcLowMemoryAccessor::SetFractEnable => {
                     memory.write_u8(addr::FRACT_ENABLE, cpu.gpr[3] as u8)
                 }
@@ -154,6 +165,9 @@ pub(super) fn dispatch_low_memory_import(
                 }
                 PpcLowMemoryAccessor::SetSysFontSize => {
                     memory.write_u16_be(addr::SYS_FONT_SIZE, cpu.gpr[3] as u16)
+                }
+                PpcLowMemoryAccessor::SetApFontId => {
+                    memory.write_u16_be(addr::AP_FONT_ID, cpu.gpr[3] as u16)
                 }
             };
             Some(written.map_or(PpcImportAction::Halt, |_| PpcImportAction::ReturnPreserve))

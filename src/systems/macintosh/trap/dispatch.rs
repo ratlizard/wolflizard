@@ -702,7 +702,7 @@ pub(crate) struct PendingWaitNextEventReturn {
 pub(crate) struct ModalEditClick {
     pub dialog: u32,
     pub item: i16,
-    pub point: (i16, i16),
+    pub caret: i16,
     pub when: u32,
 }
 
@@ -1188,11 +1188,22 @@ pub use crate::callback_manager::{ProcessTimerTask as TimerTask, ProcessVblTask 
 pub(crate) const LOADSEG_GETRESOURCE_SENTINEL: u16 = 0x51F0;
 pub(crate) const RESOURCE_CHECKLOAD_SENTINEL: u16 = 0x51F2;
 
+/// What releasing a resource file's state left behind.
+struct ReleasedResourceFile {
+    name: Option<String>,
+    /// The 68K Resource Manager's current file afterwards.
+    surviving_current: u16,
+    freed_ptrs: usize,
+    freed_handles: usize,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ResourceCheckLoadState {
     pub return_pc: u32,
     pub result_sp: Option<u32>,
     pub reference: u32,
+    /// Handle of the resource map `reference` points into.
+    pub map_handle: u32,
     pub temporary_map: Option<(u32, u32)>,
     pub res_load_before: Option<u8>,
     pub d_regs: [u32; 8],
@@ -2005,6 +2016,10 @@ pub struct TrapDispatcher {
     pub(crate) movie_states: FastHashMap<u32, MovieState>,
     /// Classic movie-controller state, shared by Toolbox and component calls.
     pub(crate) movie_controllers: FastHashMap<u32, ClassicMovieController>,
+    /// Movie-controller calls waiting on their guest action filters.
+    pub(crate) movie_controller_filter_frames: Vec<ClassicControllerFilterFrame>,
+    /// Glue the action filter returns to, re-entering the Component Manager.
+    pub(crate) movie_controller_filter_trampoline: u32,
     /// Movie Toolbox current error value for GetMoviesError.
     pub(crate) movie_error: i16,
     /// Movie Toolbox sticky error value for GetMoviesStickyError.
@@ -2084,6 +2099,9 @@ pub struct TrapDispatcher {
     /// HLE `_LoadSeg` after that native `_GetResource` hook returns.
     pub(crate) loadseg_getresource_trampoline_addr: Option<u32>,
     pub(crate) resource_checkload_stack: Vec<ResourceCheckLoadState>,
+    /// Paths of the native process's resource files mirrored for 68K code,
+    /// by reference number.
+    mirrored_native_resource_files: HashMap<u16, String>,
     pub(crate) resource_checkload_trampoline: Option<u32>,
 
     /// One-shot flag for auto-pop traps whose HLE handler deliberately
@@ -2440,6 +2458,9 @@ pub struct TrapDispatcher {
     pub(crate) window_manager_port: u32,
     /// Pointer to the color Window Manager port returned by GetCWMgrPort.
     pub(crate) window_manager_cport: u32,
+    /// Record standing for the single window layer that LayerDispatch reports.
+    /// Allocated on first use; 0 until then.
+    pub(crate) root_layer: u32,
     /// Counter for generating periodic update events
     pub(crate) event_counter: u32,
     /// Current window title (from WIND resource)
@@ -2981,9 +3002,12 @@ pub struct TrapDispatcher {
     /// `(bitsProc address, stack pointer at the tail call)`. A custom bitsProc
     /// normally reaches the real transfer by calling CopyBits again; without
     /// this guard that second call would be handed back to the same proc
-    /// forever. While the stack pointer is still at or below the recorded value
-    /// we are nested inside the proc, so CopyBits performs the blit itself.
+    /// forever. While the proc has not returned through its glue and the stack
+    /// pointer is still at or below the recorded value we are nested inside the
+    /// proc, so CopyBits performs the blit itself.
     pub(crate) bits_proc_reentry: Option<(u32, u32)>,
+    /// Glue a replacement bitsProc returns through; 0 until first needed.
+    pub(crate) bits_proc_return_glue: u32,
     pub(crate) picture_stream_stack: Vec<super::picture_stream::PictureStreamFrame>,
     pub(crate) picture_write_stack: Vec<super::picture_stream::PictureWriteFrame>,
     pub(crate) picture_callback_stack: Vec<super::picture_callbacks::PictureCallbackFrame>,
@@ -3181,6 +3205,24 @@ pub struct TrapDispatcher {
 
 pub(crate) type ResourceFileMap = ProcessResourceFileMap;
 
+/// Resource Manager traps that can add, remove or rename resources, or
+/// change resource or map attributes, in some open file.
+fn changes_resource_map(trap: u16) -> bool {
+    matches!(
+        trap & !0x0400,
+        0xA9A7 // SetResAttrs
+            | 0xA9A9 // SetResInfo
+            | 0xA9AA // ChangedResource
+            | 0xA9AB // AddResource
+            | 0xA9AC // AddReference
+            | 0xA9AD // RmveResource
+            | 0xA9AE // RmveReference
+            | 0xA9B0 // WriteResource
+            | 0xA999 // UpdateResFile
+            | 0xA9F7 // SetResFileAttrs
+    )
+}
+
 /// State owned by a classic movie-controller component instance.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClassicMovieController {
@@ -3191,6 +3233,30 @@ pub(crate) struct ClassicMovieController {
     pub control_flags: u32,
     pub keys_enabled: bool,
     pub palette: Option<ClassicMovieControllerPalette>,
+    /// Guest action filter installed with MCSetActionFilter or
+    /// MCSetActionFilterWithRefCon; zero when none is installed.
+    pub action_filter: u32,
+    /// Reference constant of a MCSetActionFilterWithRefCon filter. `None`
+    /// selects the original filter form, which receives the action by address.
+    pub action_filter_ref_con: Option<u32>,
+}
+
+/// A movie-controller call suspended while its guest action filter runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClassicControllerFilterFrame {
+    pub instance: u32,
+    pub call_num: u16,
+    pub param_size: u32,
+    /// Stack pointer of the suspended call, at its component selector.
+    pub sp: u32,
+    pub return_pc: u32,
+    pub action: u16,
+    /// Set when the filter is being told that idle time ended playback; the
+    /// suspended call then returns this result without acting again.
+    pub stop_notice_result: Option<i32>,
+    /// Whether the filter was called in the original form, which takes the
+    /// action by address, rather than the WithRefCon form.
+    pub original_form: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4743,6 +4809,8 @@ impl TrapDispatcher {
             standalone_memory_manager: SharedProcessMemoryManager::default(),
             movie_states: HashMap::default(),
             movie_controllers: HashMap::default(),
+            movie_controller_filter_frames: Vec::new(),
+            movie_controller_filter_trampoline: 0,
             movie_error: 0,
             movie_sticky_error: 0,
             dialogs_drawn_by_app: std::collections::HashSet::default(),
@@ -4765,6 +4833,7 @@ impl TrapDispatcher {
             loadseg_getresource_state: None,
             loadseg_getresource_trampoline_addr: None,
             resource_checkload_stack: Vec::new(),
+            mirrored_native_resource_files: HashMap::default(),
             resource_checkload_trampoline: None,
             preserve_auto_pop_pc_once: false,
             pending_window_disposals: Vec::new(),
@@ -4878,6 +4947,7 @@ impl TrapDispatcher {
             front_window: 0,
             window_manager_port: 0,
             window_manager_cport: 0,
+            root_layer: 0,
             event_counter: 0,
             window_title: String::new(),
             window_bounds: (0, 0, 342, 512),
@@ -5078,6 +5148,7 @@ impl TrapDispatcher {
             pending_native_trap_calls: HashMap::default(),
             native_trap_return_counts: HashMap::default(),
             bits_proc_reentry: None,
+            bits_proc_return_glue: 0,
             picture_stream_stack: Vec::new(),
             picture_write_stack: Vec::new(),
             picture_callback_stack: Vec::new(),
@@ -7593,6 +7664,7 @@ impl TrapDispatcher {
             resource_manager
                 .resource_handles_by_key
                 .insert((refnum, res_type, res_id), handle);
+            resource_manager.stale_guest_resource_maps.insert(refnum);
         });
     }
 
@@ -7609,6 +7681,29 @@ impl TrapDispatcher {
             resource_manager
                 .resource_handles_by_key
                 .remove(&(refnum, res_type, res_id));
+            resource_manager.stale_guest_resource_maps.insert(refnum);
+            // System references added by AddReference in other files share
+            // this handle through its data.
+            let ptr = resource_manager
+                .loaded_handles
+                .get(&handle)
+                .map(|entry| entry.0);
+            let sharing: Vec<u16> = resource_manager
+                .resources
+                .iter()
+                .flat_map(|resources| resources.files.iter())
+                .filter(|(_, file)| {
+                    file.loaded.iter().any(|(key, &loaded_ptr)| {
+                        Some(loaded_ptr) == ptr
+                            && file
+                                .attrs
+                                .get(key)
+                                .is_some_and(|attrs| attrs & Self::RES_SYS_REF_ATTR as u8 != 0)
+                    })
+                })
+                .map(|(&file_refnum, _)| file_refnum)
+                .collect();
+            resource_manager.stale_guest_resource_maps.extend(sharing);
         });
     }
 
@@ -7951,7 +8046,7 @@ impl TrapDispatcher {
             bus.write_word(0x0A60, (-108i16) as u16);
             return u16::MAX;
         }
-        let map_handle = bus.alloc(4);
+        let map_handle = bus.alloc_master_pointer();
         if map_handle == 0 {
             bus.free(map_ptr);
             bus.write_word(0x0A60, (-108i16) as u16);
@@ -8149,18 +8244,14 @@ impl TrapDispatcher {
             .map(|name| name.as_str())
     }
 
-    pub(crate) fn close_resource_file_refnum(
+    /// Forget the resources of the file open under `refnum`: its map entry,
+    /// backing data and the handles and data its resources were loaded into.
+    /// The file's access path and guest map are left to the caller.
+    fn release_resource_file(
         &mut self,
         bus: &mut MacMemoryBus,
         refnum: u16,
-    ) -> bool {
-        if refnum == 0 {
-            return false;
-        }
-
-        let _ = self.flush_resource_file_refnum(bus, refnum);
-
-        let closing_current = self.current_resource_refnum() == refnum;
+    ) -> Option<ReleasedResourceFile> {
         let closed = self.with_resource_manager_mut(|resource_manager| {
             let resources = resource_manager.resources.as_mut()?;
             if !resources.files.contains_key(&refnum) {
@@ -8210,20 +8301,8 @@ impl TrapDispatcher {
                 resources.current_file,
             ))
         });
-        let Some((file_ptrs, externally_referenced_ptrs, closed_name, surviving_classic_current)) =
-            closed
-        else {
-            return false;
-        };
-        if closing_current {
-            self.process_file_system
-                .resource_manager
-                .current_resource_file
-                .with_mut(|current_file| {
-                    *current_file = surviving_classic_current as i16;
-                });
-        }
-        Self::unlink_resource_file_map(bus, refnum);
+        let (file_ptrs, externally_referenced_ptrs, closed_name, surviving_current) = closed?;
+        self.mirrored_native_resource_files.remove(&refnum);
         self.clear_resource_file_backing_data(refnum);
         self.clear_resource_file_handle_index(refnum);
         self.with_resource_manager_mut(|resource_manager| {
@@ -8272,6 +8351,38 @@ impl TrapDispatcher {
             }
         });
 
+        Some(ReleasedResourceFile {
+            name: closed_name,
+            surviving_current,
+            freed_ptrs,
+            freed_handles: file_handles.len(),
+        })
+    }
+
+    pub(crate) fn close_resource_file_refnum(
+        &mut self,
+        bus: &mut MacMemoryBus,
+        refnum: u16,
+    ) -> bool {
+        if refnum == 0 {
+            return false;
+        }
+
+        let _ = self.flush_resource_file_refnum(bus, refnum);
+
+        let closing_current = self.current_resource_refnum() == refnum;
+        let Some(released) = self.release_resource_file(bus, refnum) else {
+            return false;
+        };
+        if closing_current {
+            self.process_file_system
+                .resource_manager
+                .current_resource_file
+                .with_mut(|current_file| {
+                    *current_file = released.surviving_current as i16;
+                });
+        }
+        Self::unlink_resource_file_map(bus, refnum);
         self.open_files.remove(&refnum);
         self.file_positions.remove(&refnum);
         self.write_refnums.remove(&refnum);
@@ -8281,10 +8392,7 @@ impl TrapDispatcher {
         if trace_resfile_enabled() {
             eprintln!(
                 "[RSRC] close resource refnum={} name={:?} freed_ptrs={} freed_handles={}",
-                refnum,
-                closed_name,
-                freed_ptrs,
-                file_handles.len()
+                refnum, released.name, released.freed_ptrs, released.freed_handles
             );
         }
 
@@ -9514,7 +9622,7 @@ impl TrapDispatcher {
             bus.write_long(map_ptr + 16, 0); // no older map in this minimal chain
             bus.write_word(map_ptr + 20, 0); // application resource-map refnum
 
-            let map_handle = bus.alloc(4);
+            let map_handle = bus.alloc_master_pointer();
             bus.write_long(map_handle, map_ptr);
             bus.write_long(0x0A50, map_handle); // TopMapHndl
 
@@ -9574,7 +9682,14 @@ impl TrapDispatcher {
                 .as_ref()
                 .is_some_and(|resources| resources.files.contains_key(&refnum))
             {
-                continue;
+                match self.mirrored_native_resource_files.get(&refnum) {
+                    // The native process closed the file mirrored under this
+                    // reference number and opened another that reuses it.
+                    Some(mirrored) if mirrored != path => {
+                        let _ = self.release_resource_file(bus, refnum);
+                    }
+                    _ => continue,
+                }
             }
             let Some(fork) = self.vfs_rsrc.get(path).and_then(|bytes| ResourceFork::parse(bytes))
             else {
@@ -9582,6 +9697,8 @@ impl TrapDispatcher {
             };
             self.merge_resources_from_fork(&fork, bus, refnum);
             self.set_resource_file_name(refnum, path.clone());
+            self.mirrored_native_resource_files
+                .insert(refnum, path.clone());
             if refnum == current {
                 continue;
             }
@@ -10385,6 +10502,10 @@ impl TrapDispatcher {
             });
         self.current_trap_operation = declared_route.operation_id;
         self.current_trap_adapter = selected_adapter;
+        if result.is_ok() && changes_resource_map(effective_trap) {
+            self.mark_all_guest_resource_maps_stale();
+        }
+        self.sync_stale_guest_resource_maps(bus);
         debug_assert!(
             declared_route.allows(selected_adapter),
             "generated adapter registry drift for ${effective_trap:04X}: {selected_adapter:?}"

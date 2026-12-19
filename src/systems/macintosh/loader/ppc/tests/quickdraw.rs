@@ -2056,6 +2056,60 @@ fn pen_pattern_belongs_to_the_port_that_set_it() {
     );
 }
 
+/// Cythera tints its conversation box with PenPat(gray), PenMode(srcOr) and
+/// an RGBForeColor blue over the scene. The pattern's set bits take the pen
+/// color and its clear bits leave the scene, as on the 68K path; ORing the
+/// two index values left the scene nearly unchanged.
+#[test]
+fn pat_or_with_a_pen_pattern_paints_the_pen_color_on_set_bits_only() {
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PaintRect")).unwrap();
+    let scratch = PPC_DATA_BASE + 0x5000;
+    loaded.memory.add_region(scratch, vec![0; 0x400]);
+    let solid = scratch;
+    loaded.memory.write_bytes(solid, &[0xff; 8]).unwrap();
+    let gray = scratch + 0x08;
+    loaded
+        .memory
+        .write_bytes(gray, &[0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55])
+        .unwrap();
+    let rect = scratch + 0x10;
+    loaded.memory.write_u16_be(rect + 4, 2).unwrap();
+    loaded.memory.write_u16_be(rect + 6, 2).unwrap();
+    let red = scratch + 0x20;
+    loaded.memory.write_u16_be(red, 0xffff).unwrap();
+    let main = PPC_MAIN_GWORLD;
+    let front = ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, main)
+        .unwrap()
+        .front_buffer;
+
+    // The pen's pixel, from a solid patCopy.
+    loaded.cpu.gpr[3] = red;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::RGBForeColor);
+    run_pen_pat(&mut loaded, solid);
+    loaded.cpu.gpr[3] = rect;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PaintRect);
+    let pen = ppc_quickdraw_read_pixel(&mut loaded.memory, front, (0, 0)).unwrap();
+    // A scene whose index shares no bit with the pen's.
+    let scene = !pen & 0xff;
+    assert_ne!(pen | scene, pen);
+    for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        ppc_quickdraw_write_raw_pixel(&mut loaded.memory, front, (x, y), scene);
+    }
+
+    run_pen_pat(&mut loaded, gray);
+    loaded.cpu.gpr[3] = 1;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PenMode);
+    loaded.cpu.gpr[3] = rect;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PaintRect);
+    for (x, y, set) in [(0, 0, true), (1, 0, false), (0, 1, false), (1, 1, true)] {
+        assert_eq!(
+            ppc_quickdraw_read_pixel(&mut loaded.memory, front, (x, y)),
+            Some(if set { pen } else { scene }),
+            "({x}, {y})"
+        );
+    }
+}
+
 #[test]
 fn pen_patterns_reuse_the_ports_own_pixpat_and_leave_a_callers_alone() {
     let (mut loaded, port, state_ptr, caller) = color_port_pen_state_fixture();

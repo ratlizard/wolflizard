@@ -421,6 +421,49 @@ fn exit_to_shell_launches_best_application_created_by_installer() {
 }
 
 #[test]
+fn restored_application_launches_in_place_of_archive_installer() {
+    let app_code0 = minimal_code0(0, 0x2000, 0, 0);
+    let app_fork = make_resource_fork_bytes(&[(*b"CODE", 0, &app_code0)]);
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+
+    assert!(
+        !runner.launch_restored_application(),
+        "without recorded launch media nothing is replaced"
+    );
+    runner.record_launch_media_files();
+    runner.arm_installer_handoff();
+    runner
+        .dispatcher
+        .vfs
+        .insert("Installed/Main Game".to_string(), Vec::new());
+    runner
+        .dispatcher
+        .vfs_rsrc
+        .insert("Installed/Main Game".to_string(), app_fork);
+    runner.dispatcher.set_vfs_entry_finfo(
+        "Installed/Main Game",
+        u32::from_be_bytes(*b"APPL"),
+        u32::from_be_bytes(*b"GAME"),
+        0,
+    );
+
+    runner.set_quickdraw_gpu_renderer(Box::new(crate::quickdraw::gpu::ReferenceRenderer {
+        calls: Default::default(),
+        failure: 0,
+    }));
+
+    assert!(runner.launch_restored_application());
+    assert_eq!(
+        runner.dispatcher.launched_app_path(),
+        Some("Installed/Main Game")
+    );
+    assert!(
+        runner.bus.quickdraw_gpu_renderer.is_some(),
+        "the frontend's GPU backend stays attached"
+    );
+}
+
+#[test]
 fn halted_by_exit_to_shell_rejects_invalid_pc_halts() {
     let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
     runner
@@ -987,6 +1030,96 @@ fn mixed_mode_resource_chain_mirrors_files_opened_before_the_current_one() {
     let order = runner.dispatcher.resource_search_order();
     assert_eq!(order.first(), Some(&143));
     assert!(order.contains(&128));
+}
+
+#[test]
+fn mixed_mode_resource_chain_replaces_a_mirrored_file_whose_refnum_is_reused() {
+    // PageMaker 7 opens its import filters one at a time; each is closed
+    // before the next opens, so the next file reuses the reference number.
+    // 68K filter code must then see the new file's resources, not the old.
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let first = make_resource_fork_bytes(&[(*b"CCOD", -1277, &[0x11; 8])]);
+    let second = make_resource_fork_bytes(&[(*b"CCOD", -2045, &[0x22; 8])]);
+    runner
+        .dispatcher
+        .vfs_rsrc
+        .insert("Filters/First".to_string(), first);
+    runner
+        .dispatcher
+        .vfs_rsrc
+        .insert("Filters/Second".to_string(), second);
+
+    runner.dispatcher.mirror_native_resource_chain(
+        &mut runner.bus,
+        &[(1036, "Filters/First".to_string())],
+        1036,
+    );
+    runner
+        .dispatcher
+        .set_current_resource_refnum(&mut runner.bus, 1036);
+    assert!(
+        runner
+            .dispatcher
+            .find_or_load_resource_any(&mut runner.bus, *b"CCOD", -1277)
+            .is_some()
+    );
+
+    runner.dispatcher.mirror_native_resource_chain(
+        &mut runner.bus,
+        &[(1036, "Filters/Second".to_string())],
+        1036,
+    );
+    runner
+        .dispatcher
+        .set_current_resource_refnum(&mut runner.bus, 1036);
+    let (refnum, ptr) = runner
+        .dispatcher
+        .find_or_load_resource_any(&mut runner.bus, *b"CCOD", -2045)
+        .expect("the reused reference number names the new file");
+    assert_eq!(refnum, 1036);
+    assert_eq!(runner.bus.read_bytes(ptr, 8), vec![0x22; 8]);
+    assert!(
+        runner
+            .dispatcher
+            .find_or_load_resource_any(&mut runner.bus, *b"CCOD", -1277)
+            .is_none()
+    );
+    assert_eq!(
+        runner.dispatcher.resource_file_name(1036),
+        Some("Filters/Second")
+    );
+}
+
+#[test]
+fn mixed_mode_resource_chain_keeps_a_file_the_68k_side_opened() {
+    let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
+    let own = make_resource_fork_bytes(&[(*b"STR ", 128, b"\x03own")]);
+    let other = make_resource_fork_bytes(&[(*b"STR ", 129, b"\x05other")]);
+    runner
+        .dispatcher
+        .vfs_rsrc
+        .insert("Other".to_string(), other);
+    let fork = crate::managers::resource::ResourceFork::parse(&own).unwrap();
+    runner
+        .dispatcher
+        .merge_resources_from_fork(&fork, &mut runner.bus, 1036);
+    runner.dispatcher.set_resource_file_name(1036, "Own");
+
+    runner.dispatcher.mirror_native_resource_chain(
+        &mut runner.bus,
+        &[(1036, "Other".to_string())],
+        1036,
+    );
+    runner
+        .dispatcher
+        .set_current_resource_refnum(&mut runner.bus, 1036);
+    assert!(
+        runner
+            .dispatcher
+            .find_or_load_resource_any(&mut runner.bus, *b"STR ", 128)
+            .is_some()
+    );
+    assert_eq!(runner.dispatcher.resource_file_name(1036), Some("Own"));
 }
 
 mod screen_size_config_tests {

@@ -2265,6 +2265,25 @@ fn ppc_te_word_bounds_handles_separators_and_numeric_commas() {
     assert_eq!(ppc_te_word_bounds(b"caf\x8E-bar", 3), (0, 8));
     for (text, ranges) in [
         ("a,c", &[(0, 1), (1, 2), (2, 3)][..]),
+        ("a+c", &[(0, 1), (1, 2), (2, 3)][..]),
+        ("a\\c", &[(0, 1), (1, 2), (2, 3)][..]),
+        ("12_34", &[(0, 2), (2, 3), (3, 5)][..]),
+        ("a..c", &[(0, 1), (1, 2), (2, 3), (3, 4)][..]),
+        ("a''c", &[(0, 1), (1, 2), (2, 3), (3, 4)][..]),
+        ("'ab.", &[(0, 1), (1, 3), (3, 4)][..]),
+        ("a.1'b", &[(0, 1), (1, 3), (3, 4), (4, 5)][..]),
+        (".12", &[(0, 3)][..]),
+        ("ab.12", &[(0, 2), (2, 5)][..]),
+        ("$12%", &[(0, 4)][..]),
+        ("a$12", &[(0, 1), (1, 4)][..]),
+        ("12%34", &[(0, 3), (3, 5)][..]),
+        ("$ab%", &[(0, 1), (1, 3), (3, 4)][..]),
+        ("$$1.2%%", &[(0, 1), (1, 6), (6, 7)][..]),
+        ("..12", &[(0, 1), (1, 4)][..]),
+        ("-.12", &[(0, 1), (1, 4)][..]),
+        (".ab", &[(0, 1), (1, 3)][..]),
+        ("a.b'c", &[(0, 5)][..]),
+        ("1'234.5", &[(0, 7)][..]),
         ("a--c", &[(0, 1), (1, 2), (2, 3), (3, 4)][..]),
         ("1-23", &[(0, 1), (1, 2), (2, 4)][..]),
         ("a-c", &[(0, 3)][..]),
@@ -2296,4 +2315,83 @@ fn ppc_te_word_bounds_handles_separators_and_numeric_commas() {
             }
         }
     }
+}
+
+#[test]
+fn ppc_te_word_bounds_macroman_currency() {
+    // Mac OS 8.1 Roman TextEdit attaches currency marks on one side only.
+    for prefix in [0xA3, 0xB4, 0xDB] {
+        let text = [b'a', prefix, b'1', b'2', prefix];
+        assert_eq!(ppc_te_word_bounds(&text, 0), (0, 1));
+        for offset in 1..4 {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (1, 4));
+        }
+        assert_eq!(ppc_te_word_bounds(&text, 4), (4, 5));
+    }
+    let text = b"\xA212\xA234";
+    assert_eq!(ppc_te_word_bounds(text, 0), (0, 1));
+    for offset in 1..4 {
+        assert_eq!(ppc_te_word_bounds(text, offset), (1, 4));
+    }
+    assert_eq!(ppc_te_word_bounds(text, 4), (4, 6));
+}
+
+#[test]
+fn ppc_te_word_bounds_attach_per_mille_only_to_preceding_digits() {
+    let text = b"12\xE434";
+    for offset in 0..3 {
+        assert_eq!(ppc_te_word_bounds(text, offset), (0, 3));
+    }
+    assert_eq!(ppc_te_word_bounds(text, 3), (3, 5));
+    assert_eq!(ppc_te_word_bounds(b"a\xE412", 1), (1, 2));
+}
+
+#[test]
+fn ppc_te_word_bounds_split_macroman_punctuation() {
+    // Mac OS 8.1 Roman selection keeps letters and ligatures inside words.
+    for letter in [0xA7, 0xBF, 0xDE, 0xDF] {
+        assert_eq!(ppc_te_word_bounds(&[b'a', letter, b'b'], 1), (0, 3));
+    }
+    for separator in [
+        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA8, 0xA9, 0xAA, 0xAD, 0xB0, 0xB1, 0xB2,
+        0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xC0, 0xC1, 0xC2,
+        0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xD0, 0xD1, 0xD6, 0xD7, 0xDA, 0xDB, 0xDC,
+        0xDD, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xF0,
+    ] {
+        let text = [b'a', b'b', separator, b'c', b'd'];
+        for (offset, expected) in [(0, (0, 2)), (2, (2, 3)), (4, (3, 5))] {
+            assert_eq!(ppc_te_word_bounds(&text, offset), expected);
+        }
+        assert_eq!(ppc_te_word_bounds(&[b'a', b'-', separator], 0), (0, 1));
+        assert_eq!(ppc_te_word_bounds(&[separator, b'-', b'a'], 2), (2, 3));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_respect_macroman_quotes_and_apostrophes() {
+    for quote in 0xD2..=0xD5 {
+        let text = [quote, b'a', b'b', quote];
+        assert_eq!(ppc_te_word_bounds(&text, 0), (0, 1));
+        assert_eq!(ppc_te_word_bounds(&text, 1), (1, 3));
+        assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+        assert_eq!(ppc_te_word_bounds(&[b'a', b'-', quote], 0), (0, 1));
+    }
+    for quote in 0xD2..=0xD4 {
+        assert_eq!(ppc_te_word_bounds(&[b'a', quote, b'b'], 0), (0, 1));
+    }
+    for text in [b"can\xD5t", b"12\xD534"] {
+        assert_eq!(ppc_te_word_bounds(text, 2), (0, 5));
+    }
+    assert_eq!(ppc_te_word_bounds(b"a\xD51", 1), (1, 2));
+}
+
+#[test]
+fn ppc_te_word_bounds_group_macroman_nonbreaking_spaces_with_spaces() {
+    let text = b"ab\xCA \xCAcd";
+    assert_eq!(ppc_te_word_bounds(text, 0), (0, 2));
+    for offset in 2..5 {
+        assert_eq!(ppc_te_word_bounds(text, offset), (2, 5));
+    }
+    assert_eq!(ppc_te_word_bounds(text, 6), (5, 7));
+    assert_eq!(ppc_te_word_bounds(b"a-\xCA", 0), (0, 1));
 }

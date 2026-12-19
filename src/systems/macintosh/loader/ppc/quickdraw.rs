@@ -1653,6 +1653,38 @@ fn ppc_fill_rows_with_pixpat(
                 let source = sampler.sample(x, y);
                 let pixel = if mode & 7 == 0 {
                     source
+                } else if let PpcPixPatKind::Mono {
+                    pat1,
+                    fore_pixel,
+                    back_pixel,
+                } = &sampler.kind
+                {
+                    // A one-bit pattern combines its bits with the
+                    // destination, not its colors' index values (Imaging
+                    // With QuickDraw (1994), pp. 3-6--3-8): patOr paints the
+                    // foreground where a bit is set and leaves the rest. The
+                    // index values in OR made Cythera's conversation tint
+                    // (PenPat gray, patOr, rgb(0, 0, 168)) leave the scene
+                    // nearly unchanged where the 68K path paints a blue
+                    // half-tone.
+                    let bit_x = i32::from(x).rem_euclid(8) as u32;
+                    let bit_y = i32::from(y).rem_euclid(8) as usize;
+                    let bit = ((pat1[bit_y] >> (7 - bit_x)) & 1 != 0) != (mode & 4 != 0);
+                    if !bit {
+                        continue;
+                    }
+                    match mode & 3 {
+                        1 => *fore_pixel,
+                        2 => {
+                            let Some(destination) =
+                                ppc_quickdraw_read_pixel(memory, front_buffer, (buf_x, buf_y))
+                            else {
+                                continue;
+                            };
+                            destination ^ *fore_pixel
+                        }
+                        _ => *back_pixel,
+                    }
                 } else {
                     let Some(destination) =
                         ppc_quickdraw_read_pixel(memory, front_buffer, (buf_x, buf_y))

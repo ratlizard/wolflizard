@@ -1678,35 +1678,76 @@ pub(super) fn ppc_te_hit_test(
 pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
     let mut word_start = offset.min(text.len().saturating_sub(1));
     let mut word_end = word_start;
-    if text.get(word_start) == Some(&b' ') {
-        while word_start > 0 && text[word_start - 1] == b' ' {
+    let is_space = |b: u8| matches!(b, b' ' | 0xCA); // MacRoman nonbreaking space
+    if text.get(word_start).copied().is_some_and(is_space) {
+        while word_start > 0 && is_space(text[word_start - 1]) {
             word_start -= 1;
         }
-        while text.get(word_end) == Some(&b' ') {
+        while text.get(word_end).copied().is_some_and(is_space) {
             word_end += 1;
         }
         return (word_start, word_end);
     }
     // Roman TextEdit joins hyphenated letters, but splits numeric ranges
     // and repeated hyphens. Keep accented MacRoman letters eligible.
-    let letter = |b: u8| b.is_ascii_alphabetic() || (!b.is_ascii() && !matches!(b, 0xD0 | 0xD1));
+    // Currency, trademark and math symbols split words just like punctuation.
+    let macroman_separator = |b: u8| {
+        matches!(
+            b,
+            0xA0..=0xA6 | 0xA8..=0xAA | 0xAD | 0xB0..=0xBD | 0xC0..=0xC9
+                | 0xD0..=0xD7 | 0xDA..=0xDD | 0xE0..=0xE4 | 0xF0
+        )
+    };
+    let letter = |b: u8| {
+        b.is_ascii_alphabetic() || (!b.is_ascii() && !is_space(b) && !macroman_separator(b))
+    };
     let is_separator = |i: usize| match text[i] {
-        b'/' | b';' | b':' | b'=' | b'(' | b')' | b'[' | b']' => true,
+        // Periods and both forms of apostrophe join like neighbors only.
+        b'.' | b'\'' | 0xD5 => {
+            if i == 0 || i + 1 == text.len() {
+                return true;
+            }
+            let (prev, next) = (text[i - 1], text[i + 1]);
+            !((letter(prev) && letter(next)) || (prev.is_ascii_digit() && next.is_ascii_digit()))
+        }
+        b if is_space(b) || macroman_separator(b) => true,
         b'-' => !(i > 0 && letter(text[i - 1]) && text.get(i + 1).copied().is_some_and(letter)),
         b',' => {
             !(i > 0
                 && text[i - 1].is_ascii_digit()
                 && text.get(i + 1).is_some_and(u8::is_ascii_digit))
         }
-        _ => false,
+        b => b.is_ascii_punctuation(),
     };
-    if word_start < text.len() && is_separator(word_start) {
+    // Roman TextEdit attaches these marks on one side only. Start a
+    // click on the mark at its digit, then include the mark after scanning
+    // so it still separates adjacent words ("a$12", "12%34").
+    // MacRoman £, ¥ and the currency sign (0xDB) prefix amounts like $.
+    let prefix = |i: usize| {
+        matches!(text.get(i), Some(b'.' | b'$' | 0xA3 | 0xB4 | 0xDB))
+            && text.get(i + 1).is_some_and(u8::is_ascii_digit)
+    };
+    let suffix = |i: usize| {
+        i > 0 && matches!(text.get(i), Some(b'%' | 0xA2 | 0xE4)) && text[i - 1].is_ascii_digit()
+    };
+    if prefix(word_start) {
+        word_start += 1;
+    } else if suffix(word_start) {
+        word_start -= 1;
+    } else if word_start < text.len() && is_separator(word_start) {
         return (word_start, word_start + 1);
     }
+    word_end = word_start;
     while word_start > 0 && text[word_start - 1] > b' ' && !is_separator(word_start - 1) {
         word_start -= 1;
     }
+    if word_start > 0 && prefix(word_start - 1) {
+        word_start -= 1;
+    }
     while word_end < text.len() && text[word_end] > b' ' && !is_separator(word_end) {
+        word_end += 1;
+    }
+    if suffix(word_end) {
         word_end += 1;
     }
     (word_start, word_end)
@@ -1717,11 +1758,12 @@ pub(super) fn ppc_te_click(
     memory: &mut PpcSectionMem,
     handles: &[PpcHandleRecord],
     te_handle: u32,
-    v: i16,
-    h: i16,
+    (v, h): (i16, i16),
     extend: bool,
     tick_count: u32,
+    direction: Option<&mut Option<(u32, u16, u16)>>,
 ) -> Option<(u16, u16)> {
+    let previous = direction.as_deref().copied().flatten();
     let te_ptr = ppc_te_record_ptr(memory, te_handle)?;
     let text = ppc_te_text_bytes(memory, handles, te_handle)?;
     let (offset, glyph) = ppc_te_hit_test(memory, handles, te_handle, v, h)?;
@@ -1735,7 +1777,9 @@ pub(super) fn ppc_te_click(
     let double_time = memory
         .read_u32_be(crate::memory::globals::addr::DOUBLE_TIME)
         .unwrap_or(PPC_DEFAULT_DOUBLE_TIME_TICKS);
-    let is_double = previous_time != 0
+    // Shift extends from the anchor even on a rapid second press.
+    let is_double = !extend
+        && previous_time != 0
         && previous_offset == offset as u16
         && tick_count.wrapping_sub(previous_time) <= double_time;
     let (selection_start, selection_end, anchor) = if is_double && !text.is_empty() {
@@ -1752,14 +1796,24 @@ pub(super) fn ppc_te_click(
                 .read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET)
                 .unwrap_or(0),
         );
-        if offset < old_start {
-            (offset, old_end, (old_end, old_end))
-        } else {
-            (old_start, offset, (old_start, old_start))
-        }
+        // A repeated Shift-click moves the same edge as Shift-arrows.
+        // Ignore stale direction if the guest changed the field or selection.
+        let fixed = match previous {
+            Some((handle, a, f)) if handle == te_handle
+                && (usize::from(a.min(f)), usize::from(a.max(f))) == (old_start, old_end) =>
+            {
+                usize::from(a)
+            }
+            _ if offset < old_start => old_end,
+            _ => old_start,
+        };
+        (fixed.min(offset), fixed.max(offset), (fixed, fixed))
     } else {
         (offset, offset, (offset, offset))
     };
+    if let Some(direction) = direction {
+        *direction = extend.then_some((te_handle, anchor.0 as u16, offset as u16));
+    }
     let _ = memory.write_u16_be(
         te_ptr + PPC_TE_SEL_START_OFFSET,
         selection_start.min(i16::MAX as usize) as u16,
@@ -2333,9 +2387,7 @@ pub(super) fn ppc_te_copy_or_cut(
     let Some(selected) = ppc_te_selected_bytes(memory, handles, te_handle) else {
         return PPC_NIL_HANDLE_ERR;
     };
-    if selected.is_empty() {
-        return PPC_NO_ERR;
-    }
+    // Copy and Cut at an insertion point clear the previous TextEdit scrap.
     let result = ppc_te_set_scrap_bytes(
         allocator.as_deref_mut(),
         memory,
@@ -2345,7 +2397,7 @@ pub(super) fn ppc_te_copy_or_cut(
         handles,
         &selected,
     );
-    if result != PPC_NO_ERR || !cut {
+    if result != PPC_NO_ERR || !cut || selected.is_empty() {
         return result;
     }
     ppc_te_replace_selection(

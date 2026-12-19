@@ -26,6 +26,8 @@ pub(super) struct RuntimeConfig {
     pub debug_socket: Option<PathBuf>,
     /// MacBinary files to seed into System Folder/Preferences at boot.
     pub preferences_files: Vec<PathBuf>,
+    /// `--guest-date`: guest clock at launch, in seconds since 1904.
+    pub guest_start_time: Option<u32>,
 }
 
 pub(super) struct RuntimeOwner {
@@ -85,6 +87,7 @@ impl RuntimeOwner {
                 driver.settled_frame_presentation = config.settled_frame_presentation;
                 driver.fit_game_window = config.fit_game_window;
                 driver.preferences_files = config.preferences_files;
+                driver.guest_start_time = config.guest_start_time;
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> Result<(), String> {
                         #[cfg(target_os = "macos")]
@@ -316,6 +319,7 @@ mod tests {
             ui_theme: systemless::systems::macintosh::ui_theme::UiThemeId::ClassicSystem7,
             debug_socket: None,
             preferences_files: Vec::new(),
+            guest_start_time: None,
         }
     }
 

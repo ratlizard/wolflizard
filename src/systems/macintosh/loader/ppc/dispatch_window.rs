@@ -185,6 +185,353 @@ pub(super) struct PpcWindowDispatchContext<'a> {
     pub(super) last_resource_error: &'a mut i16,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn ppc_sync_front_window_palette_if_changed(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    window_list: &SharedProcessWindowList,
+    current_gdevice: u32,
+    screen_clut: &mut [[u16; 3]; 256],
+    color_manager_clut: &mut [[u16; 3]; 256],
+    toolbox_startup: &mut PpcToolboxStartupState,
+    previous_front: Option<u32>,
+) {
+    if ppc_front_visible_process_window(memory, window_list) != previous_front {
+        let _ = ppc_activate_front_window_palette(
+            memory,
+            gworlds,
+            window_list,
+            current_gdevice,
+            screen_clut,
+            color_manager_clut,
+            toolbox_startup,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ppc_finalize_created_window(
+    process_memory_manager: &mut ProcessNativeMemoryManager,
+    memory: &mut PpcSectionMem,
+    heap_cursor: &mut u32,
+    heap_limit: u32,
+    last_mem_error: &mut i16,
+    handles: &mut Vec<PpcHandleRecord>,
+    gworlds: &[PpcGWorldRecord],
+    window_list: &SharedProcessWindowList,
+    current_gworld: &mut u32,
+    current_gdevice: &mut u32,
+    quickdraw_fore_color: &mut PpcRgbColor,
+    quickdraw_fore_indices: Option<&mut HashMap<u32, u8>>,
+    quickdraw_back_color: &mut PpcRgbColor,
+    screen_clut: &mut [[u16; 3]; 256],
+    color_manager_clut: &mut [[u16; 3]; 256],
+    toolbox_startup: &mut PpcToolboxStartupState,
+    event_queue: &mut VecDeque<PpcQueuedEvent>,
+    input: PpcInputSnapshot,
+    window: u32,
+    previous_front: Option<u32>,
+    activate_port: bool,
+    restore_color_port: bool,
+    when: u32,
+) {
+    let draws_frame = ppc_window_is_visible(memory, window);
+    ppc_queue_window_definition(
+        window_list,
+        toolbox_startup,
+        window,
+        WindowDefinitionEvent::Create { draws_frame },
+    );
+    ppc_recalculate_window_vis_regions(
+        process_memory_manager,
+        memory,
+        window_list,
+        heap_cursor,
+        heap_limit,
+        last_mem_error,
+        handles,
+    );
+    if let Some(fore_indices) = quickdraw_fore_indices {
+        fore_indices.remove(&window);
+    }
+    // System 7.5.3 preserves the previous port for hidden or backmost windows,
+    // as in the shared 68K Window Manager.
+    if activate_port {
+        *current_gworld = window;
+        if restore_color_port {
+            *current_gdevice =
+                ppc_gworld_device(gworlds, *current_gworld).unwrap_or(*current_gdevice);
+            ppc_restore_port_colors(
+                memory,
+                *current_gworld,
+                quickdraw_fore_color,
+                quickdraw_back_color,
+            );
+        }
+    }
+    let next_front = ppc_front_visible_process_window(memory, window_list);
+    ppc_enqueue_window_activation_transition(memory, event_queue, previous_front, next_front, when);
+    ppc_post_new_visible_window_update(
+        memory,
+        gworlds,
+        window_list,
+        handles,
+        event_queue,
+        window,
+        when,
+        input,
+    );
+    if next_front != previous_front {
+        let _ = ppc_activate_front_window_palette(
+            memory,
+            gworlds,
+            window_list,
+            *current_gdevice,
+            screen_clut,
+            color_manager_clut,
+            toolbox_startup,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ppc_finalize_window_geometry_transition(
+    process_memory_manager: &mut ProcessNativeMemoryManager,
+    memory: &mut PpcSectionMem,
+    heap_cursor: &mut u32,
+    heap_limit: u32,
+    last_mem_error: &mut i16,
+    handles: &mut Vec<PpcHandleRecord>,
+    gworlds: &mut Vec<PpcGWorldRecord>,
+    window_list: &SharedProcessWindowList,
+    current_gworld: &mut u32,
+    current_gdevice: &mut u32,
+    quickdraw_fore_color: &mut PpcRgbColor,
+    quickdraw_back_color: &mut PpcRgbColor,
+    screen_clut: &mut [[u16; 3]; 256],
+    color_manager_clut: &mut [[u16; 3]; 256],
+    toolbox_startup: &mut PpcToolboxStartupState,
+    event_queue: &mut VecDeque<PpcQueuedEvent>,
+    input: PpcInputSnapshot,
+    window: u32,
+    bring_to_front: bool,
+    was_visible: bool,
+    previous_front: Option<u32>,
+    previous_structure: Option<(i16, i16, i16, i16)>,
+    when: u32,
+) {
+    if bring_to_front {
+        ppc_reorder_window(gworlds, window_list, window, 0, true);
+    }
+    ppc_recalculate_window_vis_regions(
+        process_memory_manager,
+        memory,
+        window_list,
+        heap_cursor,
+        heap_limit,
+        last_mem_error,
+        handles,
+    );
+    let next_structure = ppc_window_global_structure_bounds(memory, window_list, gworlds, window);
+    ppc_repaint_window_geometry_transition(
+        memory,
+        gworlds,
+        window_list,
+        window,
+        was_visible,
+        previous_structure,
+        next_structure,
+        toolbox_startup.host_menu_bar_hidden,
+        event_queue,
+        when,
+        input,
+        Some(toolbox_startup.uncovered_frames()),
+    );
+    ppc_transition_front_window_chrome(
+        memory,
+        gworlds,
+        window_list,
+        previous_front,
+        toolbox_startup.host_menu_bar_hidden,
+    );
+    let next_front = ppc_front_visible_process_window(memory, window_list);
+    if bring_to_front && next_front == Some(window) {
+        *current_gworld = window;
+        *current_gdevice = ppc_gworld_device(gworlds, *current_gworld).unwrap_or(*current_gdevice);
+        ppc_register_gdevice(toolbox_startup, *current_gdevice);
+        ppc_restore_port_colors(
+            memory,
+            *current_gworld,
+            quickdraw_fore_color,
+            quickdraw_back_color,
+        );
+        let _ = ppc_set_window_hilited(memory, window, true);
+    }
+    if next_front != previous_front {
+        let _ = ppc_activate_front_window_palette(
+            memory,
+            gworlds,
+            window_list,
+            *current_gdevice,
+            screen_clut,
+            color_manager_clut,
+            toolbox_startup,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ppc_finalize_window_visibility_transition(
+    process_memory_manager: &mut ProcessNativeMemoryManager,
+    memory: &mut PpcSectionMem,
+    heap_cursor: &mut u32,
+    heap_limit: u32,
+    last_mem_error: &mut i16,
+    handles: &mut Vec<PpcHandleRecord>,
+    gworlds: &[PpcGWorldRecord],
+    window_list: &SharedProcessWindowList,
+    current_gdevice: u32,
+    screen_clut: &mut [[u16; 3]; 256],
+    color_manager_clut: &mut [[u16; 3]; 256],
+    toolbox_startup: &mut PpcToolboxStartupState,
+    event_queue: &mut EventQueue,
+    tick_count: u32,
+    input: PpcInputSnapshot,
+    window: u32,
+    was_visible: bool,
+    visible: bool,
+    exposed: Option<(i16, i16, i16, i16)>,
+    previous_front: Option<u32>,
+) {
+    ppc_recalculate_window_vis_regions(
+        process_memory_manager,
+        memory,
+        window_list,
+        heap_cursor,
+        heap_limit,
+        last_mem_error,
+        handles,
+    );
+    ppc_transition_front_window_chrome(
+        memory,
+        gworlds,
+        window_list,
+        previous_front,
+        toolbox_startup.host_menu_bar_hidden,
+    );
+    let next_front = ppc_front_visible_process_window(memory, window_list);
+    ppc_enqueue_window_activation_transition(
+        memory,
+        event_queue,
+        previous_front,
+        next_front,
+        tick_count,
+    );
+    if exposed.is_some() {
+        ppc_restore_window_removal_exposure(
+            memory,
+            gworlds,
+            window_list,
+            Some(handles),
+            exposed,
+            toolbox_startup.host_menu_bar_hidden,
+            event_queue,
+            tick_count,
+            input,
+            Some(toolbox_startup.uncovered_frames()),
+        );
+    }
+    if visible && !was_visible {
+        ppc_queue_window_definition(
+            window_list,
+            toolbox_startup,
+            window,
+            WindowDefinitionEvent::Reveal,
+        );
+        ppc_paint_revealed_window_content(memory, gworlds, window_list, handles, window);
+        ppc_erase_shown_window_with_back_pix_pat(memory, gworlds, window);
+        if ppc_front_visible_process_window(memory, window_list) != Some(window) {
+            ppc_draw_existing_window_frame(
+                memory,
+                gworlds,
+                window_list,
+                window,
+                toolbox_startup.host_menu_bar_hidden,
+            );
+        }
+        ppc_enqueue_window_update_event(event_queue, window, tick_count, input);
+    }
+    ppc_sync_front_window_palette_if_changed(
+        memory,
+        gworlds,
+        window_list,
+        current_gdevice,
+        screen_clut,
+        color_manager_clut,
+        toolbox_startup,
+        previous_front,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ppc_cleanup_removed_window_palette_and_port(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    window_list: &SharedProcessWindowList,
+    current_gworld: u32,
+    current_gdevice: u32,
+    quickdraw_fore_color: &mut PpcRgbColor,
+    quickdraw_fore_indices: &mut HashMap<u32, u8>,
+    quickdraw_back_color: &mut PpcRgbColor,
+    screen_clut: &mut [[u16; 3]; 256],
+    color_manager_clut: &mut [[u16; 3]; 256],
+    toolbox_startup: &mut PpcToolboxStartupState,
+    window: u32,
+    removed_pixmap_handle: Option<u32>,
+    removed_palette: u32,
+    was_current: bool,
+    previous_front: Option<u32>,
+) {
+    if let Some(pixmap_handle) = removed_pixmap_handle {
+        toolbox_startup
+            .indexed_screen_ctables
+            .remove(&pixmap_handle);
+        quickdraw_fore_indices.remove(&window);
+        let still_associated = toolbox_startup.application_palette == removed_palette
+            || gworlds
+                .iter()
+                .any(|record| ppc_window_palette_handle(toolbox_startup, record.port) == removed_palette);
+        if removed_palette != 0 && !still_associated {
+            ppc_release_palette_allocations_and_restore(
+                memory,
+                toolbox_startup,
+                removed_palette,
+                current_gdevice,
+                screen_clut,
+                color_manager_clut,
+            );
+        }
+    }
+    if was_current && current_gworld != window {
+        ppc_restore_port_colors(
+            memory,
+            current_gworld,
+            quickdraw_fore_color,
+            quickdraw_back_color,
+        );
+    }
+    ppc_sync_front_window_palette_if_changed(
+        memory,
+        gworlds,
+        window_list,
+        current_gdevice,
+        screen_clut,
+        color_manager_clut,
+        toolbox_startup,
+        previous_front,
+    );
+}
+
 pub(super) fn dispatch_window_import(
     context: PpcWindowDispatchContext<'_>,
 ) -> Option<PpcImportAction> {
@@ -493,65 +840,31 @@ pub(super) fn dispatch_window_import(
                 toolbox_startup.host_menu_bar_hidden,
             );
             if window != 0 {
-                let draws_frame = ppc_window_is_visible(memory, window);
-                ppc_queue_window_definition(
-                    window_list,
-                    toolbox_startup,
-                    window,
-                    WindowDefinitionEvent::Create { draws_frame },
-                );
-                ppc_recalculate_window_vis_regions(
+                ppc_finalize_created_window(
                     process_memory_manager,
                     memory,
-                    window_list,
                     heap_cursor,
                     heap_limit,
                     last_mem_error,
                     handles,
-                );
-                quickdraw_fore_indices.remove(&window);
-                // System 7.5.3 preserves the previous port for hidden or
-                // backmost windows, as in the shared 68K Window Manager.
-                if cpu.gpr[6] != 0 && cpu.gpr[8] != 0 {
-                    *current_gworld = window;
-                    *current_gdevice =
-                        ppc_gworld_device(gworlds, *current_gworld).unwrap_or(*current_gdevice);
-                    ppc_restore_port_colors(
-                        memory,
-                        *current_gworld,
-                        quickdraw_fore_color,
-                        quickdraw_back_color,
-                    );
-                }
-                let next_front = ppc_front_visible_process_window(memory, window_list);
-                ppc_enqueue_window_activation_transition(
-                    memory,
-                    event_queue,
-                    previous_front,
-                    next_front,
-                    tick_count,
-                );
-                ppc_post_new_visible_window_update(
-                    memory,
                     gworlds,
                     window_list,
-                    handles,
+                    current_gworld,
+                    current_gdevice,
+                    quickdraw_fore_color,
+                    Some(quickdraw_fore_indices),
+                    quickdraw_back_color,
+                    screen_clut,
+                    color_manager_clut,
+                    toolbox_startup,
                     event_queue,
-                    window,
-                    tick_count,
                     input,
+                    window,
+                    previous_front,
+                    cpu.gpr[6] != 0 && cpu.gpr[8] != 0,
+                    true,
+                    tick_count,
                 );
-                if next_front != previous_front {
-                    let _ = ppc_activate_front_window_palette(
-                        memory,
-                        gworlds,
-                        window_list,
-                        *current_gdevice,
-                        screen_clut,
-                        color_manager_clut,
-                        toolbox_startup,
-                    );
-                }
             }
             Some(PpcImportAction::Return(window))
         }
@@ -574,65 +887,32 @@ pub(super) fn dispatch_window_import(
                 &mut toolbox_startup.port_palettes,
             );
             if window != 0 {
-                let draws_frame = ppc_window_is_visible(memory, window);
-                ppc_queue_window_definition(
-                    window_list,
-                    toolbox_startup,
-                    window,
-                    WindowDefinitionEvent::Create { draws_frame },
-                );
-                ppc_recalculate_window_vis_regions(
+                let activate_port = ppc_window_is_visible(memory, window) && cpu.gpr[5] != 0;
+                ppc_finalize_created_window(
                     process_memory_manager,
                     memory,
-                    window_list,
                     heap_cursor,
                     heap_limit,
                     last_mem_error,
                     handles,
-                );
-                quickdraw_fore_indices.remove(&window);
-                // System 7.5.3 preserves the previous port for hidden or
-                // backmost windows, as in the shared 68K Window Manager.
-                if ppc_window_is_visible(memory, window) && cpu.gpr[5] != 0 {
-                    *current_gworld = window;
-                    *current_gdevice =
-                        ppc_gworld_device(gworlds, *current_gworld).unwrap_or(*current_gdevice);
-                    ppc_restore_port_colors(
-                        memory,
-                        *current_gworld,
-                        quickdraw_fore_color,
-                        quickdraw_back_color,
-                    );
-                }
-                let next_front = ppc_front_visible_process_window(memory, window_list);
-                ppc_enqueue_window_activation_transition(
-                    memory,
-                    event_queue,
-                    previous_front,
-                    next_front,
-                    tick_count,
-                );
-                ppc_post_new_visible_window_update(
-                    memory,
                     gworlds,
                     window_list,
-                    handles,
+                    current_gworld,
+                    current_gdevice,
+                    quickdraw_fore_color,
+                    Some(quickdraw_fore_indices),
+                    quickdraw_back_color,
+                    screen_clut,
+                    color_manager_clut,
+                    toolbox_startup,
                     event_queue,
-                    window,
-                    tick_count,
                     input,
+                    window,
+                    previous_front,
+                    activate_port,
+                    true,
+                    tick_count,
                 );
-                if next_front != previous_front {
-                    let _ = ppc_activate_front_window_palette(
-                        memory,
-                        gworlds,
-                        window_list,
-                        *current_gdevice,
-                        screen_clut,
-                        color_manager_clut,
-                        toolbox_startup,
-                    );
-                }
             }
             Some(PpcImportAction::Return(window))
         }
@@ -839,66 +1119,31 @@ pub(super) fn dispatch_window_import(
                             WindowDefinitionEvent::Move,
                         );
                     }
-                    if bring_to_front {
-                        ppc_reorder_window(gworlds, window_list, window, 0, true);
-                    }
-                    ppc_recalculate_window_vis_regions(
+                    ppc_finalize_window_geometry_transition(
                         process_memory_manager,
                         memory,
-                        window_list,
                         heap_cursor,
                         heap_limit,
                         last_mem_error,
                         handles,
-                    );
-                    let next_structure =
-                        ppc_window_global_structure_bounds(memory, window_list, gworlds, window);
-                    ppc_repaint_window_geometry_transition(
-                        memory,
                         gworlds,
                         window_list,
-                        window,
-                        was_visible,
-                        previous_structure,
-                        next_structure,
-                        toolbox_startup.host_menu_bar_hidden,
+                        current_gworld,
+                        current_gdevice,
+                        quickdraw_fore_color,
+                        quickdraw_back_color,
+                        screen_clut,
+                        color_manager_clut,
+                        toolbox_startup,
                         event_queue,
-                        tick_count,
                         input,
-                        Some(toolbox_startup.uncovered_frames()),
-                    );
-                    ppc_transition_front_window_chrome(
-                        memory,
-                        gworlds,
-                        window_list,
+                        window,
+                        bring_to_front,
+                        was_visible,
                         previous_front,
-                        toolbox_startup.host_menu_bar_hidden,
+                        previous_structure,
+                        tick_count,
                     );
-                    let next_front = ppc_front_visible_process_window(memory, window_list);
-                    if bring_to_front && next_front == Some(window) {
-                        *current_gworld = window;
-                        *current_gdevice =
-                            ppc_gworld_device(gworlds, *current_gworld).unwrap_or(*current_gdevice);
-                        ppc_register_gdevice(toolbox_startup, *current_gdevice);
-                        ppc_restore_port_colors(
-                            memory,
-                            *current_gworld,
-                            quickdraw_fore_color,
-                            quickdraw_back_color,
-                        );
-                        let _ = ppc_set_window_hilited(memory, window, true);
-                    }
-                    if next_front != previous_front {
-                        let _ = ppc_activate_front_window_palette(
-                            memory,
-                            gworlds,
-                            window_list,
-                            *current_gdevice,
-                            screen_clut,
-                            color_manager_clut,
-                            toolbox_startup,
-                        );
-                    }
                 }
             }
             Some(PpcImportAction::ReturnPreserve)
@@ -909,61 +1154,28 @@ pub(super) fn dispatch_window_import(
                 let previous_front = ppc_front_visible_process_window(memory, window_list);
                 let was_visible = ppc_window_is_visible(memory, window);
                 let _ = ppc_set_window_visible(memory, window, true);
-                ppc_recalculate_window_vis_regions(
+                ppc_finalize_window_visibility_transition(
                     process_memory_manager,
                     memory,
-                    window_list,
                     heap_cursor,
                     heap_limit,
                     last_mem_error,
                     handles,
-                );
-                ppc_transition_front_window_chrome(
-                    memory,
                     gworlds,
                     window_list,
-                    previous_front,
-                    toolbox_startup.host_menu_bar_hidden,
-                );
-                let next_front = ppc_front_visible_process_window(memory, window_list);
-                ppc_enqueue_window_activation_transition(
-                    memory,
+                    *current_gdevice,
+                    screen_clut,
+                    color_manager_clut,
+                    toolbox_startup,
                     event_queue,
-                    previous_front,
-                    next_front,
                     tick_count,
+                    input,
+                    window,
+                    was_visible,
+                    true,
+                    None,
+                    previous_front,
                 );
-                if !was_visible {
-                    ppc_queue_window_definition(
-                        window_list,
-                        toolbox_startup,
-                        window,
-                        WindowDefinitionEvent::Reveal,
-                    );
-                    ppc_paint_revealed_window_content(memory, gworlds, window_list, handles, window);
-                    ppc_erase_shown_window_with_back_pix_pat(memory, gworlds, window);
-                    if ppc_front_visible_process_window(memory, window_list) != Some(window) {
-                        ppc_draw_existing_window_frame(
-                            memory,
-                            gworlds,
-                            window_list,
-                            window,
-                            toolbox_startup.host_menu_bar_hidden,
-                        );
-                    }
-                    ppc_enqueue_window_update_event(event_queue, window, tick_count, input);
-                }
-                if ppc_front_visible_process_window(memory, window_list) != previous_front {
-                    let _ = ppc_activate_front_window_palette(
-                        memory,
-                        gworlds,
-                        window_list,
-                        *current_gdevice,
-                        screen_clut,
-                        color_manager_clut,
-                        toolbox_startup,
-                    );
-                }
                 if ppc_gworld_trace_enabled() {
                     eprintln!(
                         "[PPC-GWORLD-TRACE] ShowWindow window=${:08X} current=${:08X}",
@@ -1000,73 +1212,28 @@ pub(super) fn dispatch_window_import(
                     })
                     .flatten();
                 let _ = ppc_set_window_visible(memory, window, visible);
-                ppc_recalculate_window_vis_regions(
+                ppc_finalize_window_visibility_transition(
                     process_memory_manager,
                     memory,
-                    window_list,
                     heap_cursor,
                     heap_limit,
                     last_mem_error,
                     handles,
-                );
-                ppc_transition_front_window_chrome(
-                    memory,
                     gworlds,
                     window_list,
-                    previous_front,
-                    toolbox_startup.host_menu_bar_hidden,
-                );
-                let next_front = ppc_front_visible_process_window(memory, window_list);
-                ppc_enqueue_window_activation_transition(
-                    memory,
-                    event_queue,
-                    previous_front,
-                    next_front,
-                    tick_count,
-                );
-                ppc_restore_window_removal_exposure(
-                    memory,
-                    gworlds,
-                    window_list,
-                    Some(handles),
-                    exposed,
-                    toolbox_startup.host_menu_bar_hidden,
+                    *current_gdevice,
+                    screen_clut,
+                    color_manager_clut,
+                    toolbox_startup,
                     event_queue,
                     tick_count,
                     input,
-                    Some(toolbox_startup.uncovered_frames()),
+                    window,
+                    was_visible,
+                    visible,
+                    exposed,
+                    previous_front,
                 );
-                if visible && !was_visible {
-                    ppc_queue_window_definition(
-                        window_list,
-                        toolbox_startup,
-                        window,
-                        WindowDefinitionEvent::Reveal,
-                    );
-                    ppc_paint_revealed_window_content(memory, gworlds, window_list, handles, window);
-                    ppc_erase_shown_window_with_back_pix_pat(memory, gworlds, window);
-                    if ppc_front_visible_process_window(memory, window_list) != Some(window) {
-                        ppc_draw_existing_window_frame(
-                            memory,
-                            gworlds,
-                            window_list,
-                            window,
-                            toolbox_startup.host_menu_bar_hidden,
-                        );
-                    }
-                    ppc_enqueue_window_update_event(event_queue, window, tick_count, input);
-                }
-                if ppc_front_visible_process_window(memory, window_list) != previous_front {
-                    let _ = ppc_activate_front_window_palette(
-                        memory,
-                        gworlds,
-                        window_list,
-                        *current_gdevice,
-                        screen_clut,
-                        color_manager_clut,
-                        toolbox_startup,
-                    );
-                }
                 if ppc_gworld_trace_enabled() {
                     eprintln!(
                         "[PPC-GWORLD-TRACE] ShowHide window=${:08X} visible={} current=${:08X}",
@@ -1971,15 +2138,40 @@ pub(super) fn ppc_new_cwindow(
     gworlds: &mut Vec<PpcGWorldRecord>,
     window_list: &SharedProcessWindowList,
 ) -> u32 {
+    ppc_new_cwindow_from_gprs(
+        &cpu.gpr,
+        allocator,
+        memory,
+        heap_cursor,
+        heap_limit,
+        last_mem_error,
+        handles,
+        gworlds,
+        window_list,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ppc_new_cwindow_from_gprs(
+    gpr: &[u32; 32],
+    allocator: Option<&mut PpcProcessAllocatorView<'_>>,
+    memory: &mut PpcSectionMem,
+    heap_cursor: &mut u32,
+    heap_limit: u32,
+    last_mem_error: &mut i16,
+    handles: &mut Vec<PpcHandleRecord>,
+    gworlds: &mut Vec<PpcGWorldRecord>,
+    window_list: &SharedProcessWindowList,
+) -> u32 {
     let Some(params) = crate::window_manager::evaluate_new_window_parameters(
-        cpu.gpr[3],
-        cpu.gpr[4],
-        cpu.gpr[5],
-        cpu.gpr[6] != 0,
-        cpu.gpr[7] as u16 as i16,
-        cpu.gpr[8],
-        cpu.gpr[9] != 0,
-        cpu.gpr[10],
+        gpr[3],
+        gpr[4],
+        gpr[5],
+        gpr[6] != 0,
+        gpr[7] as u16 as i16,
+        gpr[8],
+        gpr[9] != 0,
+        gpr[10],
     ) else {
         *last_mem_error = PPC_PARAM_ERR;
         return 0;
@@ -2503,17 +2695,7 @@ pub(super) fn ppc_new_cwindow_with_storage(
                 color,
             );
             if let Some(saved) = preserved {
-                for (index, (x, y, pixel)) in saved.pixels.iter().copied().enumerate() {
-                    let _ =
-                        ppc_quickdraw_write_raw_pixel(memory, saved.front_buffer, (x, y), pixel);
-                    ppc_restore_saved_detail(
-                        memory,
-                        saved.front_buffer,
-                        (x, y),
-                        &saved.pixels,
-                        index,
-                    );
-                }
+                ppc_restore_occluded_window_pixels(memory, saved);
             }
         }
         ppc_draw_existing_window_frame(memory, gworlds, window_list, port, false);
@@ -2695,10 +2877,7 @@ pub(super) fn ppc_draw_grow_icon(
         let _ = ppc_paint_rect_bounds(memory, gworlds, PPC_MAIN_GWORLD, rect, PPC_RGB_BLACK, None);
     }
     if let Some(saved) = preserved_front_pixels {
-        for (index, (x, y, pixel)) in saved.pixels.iter().copied().enumerate() {
-            let _ = ppc_quickdraw_write_raw_pixel(memory, saved.front_buffer, (x, y), pixel);
-            ppc_restore_saved_detail(memory, saved.front_buffer, (x, y), &saved.pixels, index);
-        }
+        ppc_restore_occluded_window_pixels(memory, saved);
     }
 }
 
@@ -2741,13 +2920,21 @@ fn ppc_draw_existing_window_frame_in_open_port(
     // WDEF owns document-window frame pixels. Kiosk presentation suppresses
     // those host-synthesized pixels without changing the guest's window
     // regions, ordering, or visibility. Dialog WDEFs remain visible.
+    let draw_title_bar = ppc_window_proc_has_title_bar(proc_id) && !host_menu_bar_hidden;
+    let draw_dialog_box = !draw_title_bar && proc_id == 1;
+    let plain_dialog_content = (!draw_title_bar && matches!(proc_id, 2 | 3))
+        .then(|| ppc_window_global_content_bounds(memory, gworlds, window))
+        .flatten();
+    if !draw_title_bar && !draw_dialog_box && plain_dialog_content.is_none() {
+        return;
+    }
     // ClipAbove excludes the complete structure region of every visible
     // window above the WDEF being drawn. Native WDEF chrome targets screen
     // RAM directly, so save those pixels and restore them after the raw draw.
     // Macintosh Toolbox Essentials (1992), pp. 4-106 and 4-118--4-119.
     let preserved_front_pixels =
         ppc_front_window_occlusion_pixels(memory, gworlds, window_list, window);
-    if ppc_window_proc_has_title_bar(proc_id) && !host_menu_bar_hidden {
+    if draw_title_bar {
         let go_away = memory
             .read_u8(window.wrapping_add(PPC_CWINDOW_GO_AWAY_OFFSET))
             .unwrap_or(0)
@@ -2761,33 +2948,108 @@ fn ppc_draw_existing_window_frame_in_open_port(
             height,
             go_away,
         );
-    } else if proc_id == 1 && super::platinum::ppc_window_is_platinum_modal(memory, window) {
+    } else if draw_dialog_box && super::platinum::ppc_window_is_platinum_modal(memory, window) {
         super::platinum::ppc_draw_platinum_dialog_frame(memory, gworlds, window, height, width);
-    } else if proc_id == 1 {
+    } else if draw_dialog_box {
         super::platinum::ppc_draw_platinum_dbox_frame(memory, gworlds, window, height, width);
-    } else if matches!(proc_id, 2 | 3) {
+    } else if let Some(content) = plain_dialog_content {
         // plainDBox draws a one-pixel frame just outside the content; the
         // alternate dialog adds its drop shadow. Inside Macintosh Volume I
         // (1985), p. I-273.
-        if let Some(content) = ppc_window_global_content_bounds(memory, gworlds, window) {
-            ppc_draw_retained_dialog_frame_chrome(
-                memory,
-                gworlds,
-                content,
-                ppc_window_structure_bounds(proc_id, content),
-                proc_id,
-            );
-        }
+        ppc_draw_retained_dialog_frame_chrome(
+            memory,
+            gworlds,
+            content,
+            ppc_window_structure_bounds(proc_id, content),
+            proc_id,
+        );
     } else if proc_id == 2 {
         // plainDBox: a one-pixel black frame (Inside Macintosh Volume I,
         // p. I-299), which Cythera's To Do and Journal plaques use.
         ppc_draw_plain_box_frame(memory, gworlds, window, false);
     }
     if let Some(saved) = preserved_front_pixels {
+        ppc_restore_occluded_window_pixels(memory, saved);
+    }
+}
+
+/// Restore pixels previously captured by [`ppc_front_window_occlusion_pixels_within`].
+/// On 8bpp and 16bpp front buffers, contiguous horizontal runs are committed in
+/// bulk via `write_bytes` and `restore_detail` instead of one pixel at a time.
+pub(super) fn ppc_restore_occluded_window_pixels(
+    memory: &mut PpcSectionMem,
+    saved: PpcOccludedWindowPixels,
+) {
+    let front = saved.front_buffer;
+    if !matches!(front.depth, 8 | 16) {
         for (index, (x, y, pixel)) in saved.pixels.iter().copied().enumerate() {
-            let _ = ppc_quickdraw_write_raw_pixel(memory, saved.front_buffer, (x, y), pixel);
-            ppc_restore_saved_detail(memory, saved.front_buffer, (x, y), &saved.pixels, index);
+            let _ = ppc_quickdraw_write_raw_pixel(memory, front, (x, y), pixel);
+            ppc_restore_saved_detail(memory, front, (x, y), &saved.pixels, index);
         }
+        return;
+    }
+    let lanes = (front.depth / 8) as usize;
+    let slice = saved.pixels.as_slice();
+    let mut run_buf = Vec::new();
+    let mut start = 0usize;
+    while start < slice.len() {
+        let (x0, y0, _) = slice[start];
+        let mut end = start + 1;
+        while end < slice.len() {
+            let (x, y, _) = slice[end];
+            if y != y0 || x != x0 + (end - start) as i32 {
+                break;
+            }
+            end += 1;
+        }
+        let run_pixels = end - start;
+        let run_bytes = run_pixels * lanes;
+        let addr_ok = (x0 >= 0 && y0 >= 0)
+            .then(|| {
+                let x_u = x0 as u32;
+                let y_u = y0 as u32;
+                let end_x = x_u.checked_add(run_pixels as u32)?;
+                if y_u >= front.height
+                    || end_x > front.width
+                    || end_x.checked_mul(lanes as u32)? > front.row_bytes
+                {
+                    return None;
+                }
+                front
+                    .base_addr
+                    .checked_add(y_u.checked_mul(front.row_bytes)?)?
+                    .checked_add(x_u.checked_mul(lanes as u32)?)
+            })
+            .flatten();
+        if let Some(run_addr) = addr_ok {
+            run_buf.clear();
+            run_buf.reserve(run_bytes);
+            if lanes == 1 {
+                for &(_, _, pixel) in &slice[start..end] {
+                    run_buf.push(pixel as u8);
+                }
+            } else {
+                for &(_, _, pixel) in &slice[start..end] {
+                    run_buf.extend_from_slice(&pixel.to_be_bytes());
+                }
+            }
+            if memory.write_bytes(run_addr, &run_buf).is_some() {
+                memory.presentation().restore_detail(
+                    &saved.pixels,
+                    start * lanes,
+                    run_addr,
+                    run_bytes,
+                );
+                start = end;
+                continue;
+            }
+        }
+        for index in start..end {
+            let (x, y, pixel) = slice[index];
+            let _ = ppc_quickdraw_write_raw_pixel(memory, front, (x, y), pixel);
+            ppc_restore_saved_detail(memory, front, (x, y), &saved.pixels, index);
+        }
+        start = end;
     }
 }
 
@@ -2901,6 +3163,81 @@ pub(super) fn ppc_front_window_occlusion_pixels_within(
         return None;
     }
     let mut pixels = Vec::new();
+    let mut detail_spans: Vec<(usize, u32, usize)> = Vec::new();
+    // The row-at-a-time save takes whole rectangles, so it serves only when
+    // every window in front is one; a round window's rows go pixel by pixel.
+    let fronts_are_rectangles = fronts.iter().all(|(_, rows)| rows.is_none());
+    if fronts_are_rectangles && matches!(front_buffer.depth, 8 | 16) {
+        let lanes = (front_buffer.depth / 8) as usize;
+        let mut row_buf = Vec::new();
+        for (top, left, bottom, right) in rects {
+            let row_pixels = i32::from(right).saturating_sub(i32::from(left));
+            if row_pixels <= 0 {
+                continue;
+            }
+            let row_bytes = row_pixels as usize * lanes;
+            for y in i32::from(top)..i32::from(bottom) {
+                let row_addr = (left >= 0 && y >= 0)
+                    .then(|| {
+                        let x_u = left as u32;
+                        let y_u = y as u32;
+                        let end_x = x_u.checked_add(row_pixels as u32)?;
+                        if y_u >= front_buffer.height
+                            || end_x > front_buffer.width
+                            || end_x.checked_mul(lanes as u32)? > front_buffer.row_bytes
+                        {
+                            return None;
+                        }
+                        front_buffer
+                            .base_addr
+                            .checked_add(y_u.checked_mul(front_buffer.row_bytes)?)?
+                            .checked_add(x_u.checked_mul(lanes as u32)?)
+                    })
+                    .flatten();
+                if let Some(addr) = row_addr {
+                    row_buf.resize(row_bytes, 0);
+                    if memory.read_bytes_into(addr, &mut row_buf).is_some() {
+                        let start_index = pixels.len();
+                        pixels.reserve(row_pixels as usize);
+                        if lanes == 1 {
+                            for (dx, &byte) in row_buf.iter().enumerate() {
+                                pixels.push((i32::from(left) + dx as i32, y, u16::from(byte)));
+                            }
+                        } else {
+                            for (dx, chunk) in row_buf.chunks_exact(2).enumerate() {
+                                pixels.push((
+                                    i32::from(left) + dx as i32,
+                                    y,
+                                    u16::from_be_bytes([chunk[0], chunk[1]]),
+                                ));
+                            }
+                        }
+                        detail_spans.push((start_index * lanes, addr, row_bytes));
+                        continue;
+                    }
+                }
+                for x in i32::from(left)..i32::from(right) {
+                    if let Some(pixel) = ppc_quickdraw_read_pixel(memory, front_buffer, (x, y)) {
+                        let index = pixels.len();
+                        pixels.push((x, y, pixel));
+                        let address = front_buffer.base_addr
+                            + y as u32 * front_buffer.row_bytes
+                            + x as u32 * lanes as u32;
+                        detail_spans.push((index * lanes, address, lanes));
+                    }
+                }
+            }
+        }
+        let mut saved = crate::memory::SavedPixels::from(pixels);
+        let presentation = memory.presentation();
+        for (saved_offset, address, byte_len) in detail_spans {
+            presentation.capture_detail(&mut saved, saved_offset, address, byte_len);
+        }
+        return Some(PpcOccludedWindowPixels {
+            front_buffer,
+            pixels: saved,
+        });
+    }
     for (top, left, bottom, right) in rects {
         for y in i32::from(top)..i32::from(bottom) {
             for x in i32::from(left)..i32::from(right) {
@@ -3878,17 +4215,17 @@ pub(super) fn ppc_get_new_cwindow(
         return 0;
     };
     ppc_apply_wind_position(memory, gworlds, window_list, &bytes, bounds_ptr);
-    let mut window_cpu = cpu.clone();
-    window_cpu.gpr[3] = storage_ptr;
-    window_cpu.gpr[4] = bounds_ptr;
-    window_cpu.gpr[5] = title_ptr;
-    window_cpu.gpr[6] = u32::from(u16::from_be_bytes([bytes[10], bytes[11]]) != 0);
-    window_cpu.gpr[7] = u32::from(u16::from_be_bytes([bytes[8], bytes[9]]));
-    window_cpu.gpr[8] = behind;
-    window_cpu.gpr[9] = u32::from(u16::from_be_bytes([bytes[12], bytes[13]]) != 0);
-    window_cpu.gpr[10] = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
-    let window = ppc_new_window_from_cpu(
-        &window_cpu,
+    let mut window_gpr = cpu.gpr;
+    window_gpr[3] = storage_ptr;
+    window_gpr[4] = bounds_ptr;
+    window_gpr[5] = title_ptr;
+    window_gpr[6] = u32::from(u16::from_be_bytes([bytes[10], bytes[11]]) != 0);
+    window_gpr[7] = u32::from(u16::from_be_bytes([bytes[8], bytes[9]]));
+    window_gpr[8] = behind;
+    window_gpr[9] = u32::from(u16::from_be_bytes([bytes[12], bytes[13]]) != 0);
+    window_gpr[10] = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    let window = ppc_new_window_from_gprs(
+        &window_gpr,
         Some(&mut allocator),
         memory,
         heap_cursor,
@@ -5378,54 +5715,31 @@ pub(super) fn ppc_dispatch_legacy_window(
                 toolbox_startup.host_menu_bar_hidden,
             );
             if window != 0 {
-                let draws_frame = ppc_window_is_visible(memory, window);
-                ppc_queue_window_definition(
-                    window_list,
-                    toolbox_startup,
-                    window,
-                    WindowDefinitionEvent::Create { draws_frame },
-                );
-                ppc_recalculate_window_vis_regions(
+                ppc_finalize_created_window(
                     process_memory_manager,
                     memory,
-                    window_list,
                     heap_cursor,
                     heap_limit,
                     last_mem_error,
                     handles,
-                );
-                if cpu.gpr[6] != 0 && cpu.gpr[8] != 0 {
-                    *current_gworld = window;
-                }
-                let next_front = ppc_front_visible_process_window(memory, window_list);
-                ppc_enqueue_window_activation_transition(
-                    memory,
-                    event_queue,
-                    previous_front,
-                    next_front,
-                    when,
-                );
-                ppc_post_new_visible_window_update(
-                    memory,
                     gworlds,
                     window_list,
-                    handles,
+                    current_gworld,
+                    current_gdevice,
+                    quickdraw_fore_color,
+                    None,
+                    quickdraw_back_color,
+                    screen_clut,
+                    color_manager_clut,
+                    toolbox_startup,
                     event_queue,
-                    window,
-                    when,
                     input,
+                    window,
+                    previous_front,
+                    cpu.gpr[6] != 0 && cpu.gpr[8] != 0,
+                    false,
+                    when,
                 );
-                if next_front != previous_front {
-                    let _ = ppc_activate_front_window_palette(
-                        memory,
-                        gworlds,
-                        window_list,
-                        *current_gdevice,
-                        screen_clut,
-                        color_manager_clut,
-                        toolbox_startup,
-                    );
-                }
             }
             Some(PpcImportAction::Return(window))
         }
@@ -5452,24 +5766,24 @@ pub(super) fn ppc_dispatch_legacy_window(
                 return Some(PpcImportAction::Return(ppc_i16_result(PPC_PARAM_ERR)));
             }
 
-            let mut window_cpu = cpu.clone();
-            window_cpu.gpr[3] = 0;
-            window_cpu.gpr[4] = bounds;
-            window_cpu.gpr[5] = 0;
-            window_cpu.gpr[6] = 0;
-            window_cpu.gpr[7] = match window_class {
+            let mut window_gpr = cpu.gpr;
+            window_gpr[3] = 0;
+            window_gpr[4] = bounds;
+            window_gpr[5] = 0;
+            window_gpr[6] = 0;
+            window_gpr[7] = match window_class {
                 5 => 1985,
                 13 => 2,
                 _ => 0,
             };
-            window_cpu.gpr[8] = u32::MAX;
-            window_cpu.gpr[9] = u32::from(attributes & 1 != 0);
-            window_cpu.gpr[10] = 0;
+            window_gpr[8] = u32::MAX;
+            window_gpr[9] = u32::from(attributes & 1 != 0);
+            window_gpr[10] = 0;
             let mut allocator = PpcProcessAllocatorView {
                 memory_manager: process_memory_manager,
             };
-            let window = ppc_new_window_from_cpu(
-                &window_cpu,
+            let window = ppc_new_window_from_gprs(
+                &window_gpr,
                 Some(&mut allocator),
                 memory,
                 heap_cursor,
@@ -5614,17 +5928,17 @@ pub(super) fn ppc_dispatch_legacy_window(
                 return Some(PpcImportAction::Return(0));
             };
             ppc_apply_wind_position(memory, gworlds, window_list, &bytes, bounds);
-            let mut window_cpu = cpu.clone();
-            window_cpu.gpr[3] = params.storage_ptr();
-            window_cpu.gpr[4] = bounds;
-            window_cpu.gpr[5] = title;
-            window_cpu.gpr[6] = u32::from(u16::from_be_bytes([bytes[10], bytes[11]]) != 0);
-            window_cpu.gpr[7] = u32::from(u16::from_be_bytes([bytes[8], bytes[9]]));
-            window_cpu.gpr[8] = params.behind();
-            window_cpu.gpr[9] = u32::from(u16::from_be_bytes([bytes[12], bytes[13]]) != 0);
-            window_cpu.gpr[10] = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
-            let window = ppc_new_window_from_cpu(
-                &window_cpu,
+            let mut window_gpr = cpu.gpr;
+            window_gpr[3] = params.storage_ptr();
+            window_gpr[4] = bounds;
+            window_gpr[5] = title;
+            window_gpr[6] = u32::from(u16::from_be_bytes([bytes[10], bytes[11]]) != 0);
+            window_gpr[7] = u32::from(u16::from_be_bytes([bytes[8], bytes[9]]));
+            window_gpr[8] = params.behind();
+            window_gpr[9] = u32::from(u16::from_be_bytes([bytes[12], bytes[13]]) != 0);
+            window_gpr[10] = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+            let window = ppc_new_window_from_gprs(
+                &window_gpr,
                 Some(&mut allocator),
                 memory,
                 heap_cursor,
@@ -5641,54 +5955,32 @@ pub(super) fn ppc_dispatch_legacy_window(
                 PPC_NO_ERR
             };
             if window != 0 {
-                let draws_frame = ppc_window_is_visible(memory, window);
-                ppc_queue_window_definition(
-                    window_list,
-                    toolbox_startup,
-                    window,
-                    WindowDefinitionEvent::Create { draws_frame },
-                );
-                ppc_recalculate_window_vis_regions(
+                let activate_port = ppc_window_is_visible(memory, window) && params.behind() != 0;
+                ppc_finalize_created_window(
                     process_memory_manager,
                     memory,
-                    window_list,
                     heap_cursor,
                     heap_limit,
                     last_mem_error,
                     handles,
-                );
-                if ppc_window_is_visible(memory, window) && params.behind() != 0 {
-                    *current_gworld = window;
-                }
-                let next_front = ppc_front_visible_process_window(memory, window_list);
-                ppc_enqueue_window_activation_transition(
-                    memory,
-                    event_queue,
-                    previous_front,
-                    next_front,
-                    when,
-                );
-                ppc_post_new_visible_window_update(
-                    memory,
                     gworlds,
                     window_list,
-                    handles,
+                    current_gworld,
+                    current_gdevice,
+                    quickdraw_fore_color,
+                    None,
+                    quickdraw_back_color,
+                    screen_clut,
+                    color_manager_clut,
+                    toolbox_startup,
                     event_queue,
-                    window,
-                    when,
                     input,
+                    window,
+                    previous_front,
+                    activate_port,
+                    false,
+                    when,
                 );
-                if next_front != previous_front {
-                    let _ = ppc_activate_front_window_palette(
-                        memory,
-                        gworlds,
-                        window_list,
-                        *current_gdevice,
-                        screen_clut,
-                        color_manager_clut,
-                        toolbox_startup,
-                    );
-                }
             }
             Some(PpcImportAction::Return(window))
         }
@@ -5812,46 +6104,24 @@ pub(super) fn ppc_dispatch_legacy_window(
                 input,
                 Some(toolbox_startup.uncovered_frames()),
             );
-            if let Some(pixmap_handle) = disposed_pixmap_handle {
-                toolbox_startup
-                    .indexed_screen_ctables
-                    .remove(&pixmap_handle);
-                quickdraw_fore_indices.remove(&window);
-                let still_associated = toolbox_startup.application_palette == disposed_palette
-                    || gworlds.iter().any(|record| {
-                        ppc_window_palette_handle(toolbox_startup, record.port)
-                            == disposed_palette
-                    });
-                if disposed_palette != 0 && !still_associated {
-                    ppc_release_palette_allocations_and_restore(
-                        memory,
-                        toolbox_startup,
-                        disposed_palette,
-                        *current_gdevice,
-                        screen_clut,
-                        color_manager_clut,
-                    );
-                }
-            }
-            if was_current && *current_gworld != window {
-                ppc_restore_port_colors(
-                    memory,
-                    *current_gworld,
-                    quickdraw_fore_color,
-                    quickdraw_back_color,
-                );
-            }
-            if ppc_front_visible_process_window(memory, window_list) != previous_front {
-                let _ = ppc_activate_front_window_palette(
-                    memory,
-                    gworlds,
-                    window_list,
-                    *current_gdevice,
-                    screen_clut,
-                    color_manager_clut,
-                    toolbox_startup,
-                );
-            }
+            ppc_cleanup_removed_window_palette_and_port(
+                memory,
+                gworlds,
+                window_list,
+                *current_gworld,
+                *current_gdevice,
+                quickdraw_fore_color,
+                quickdraw_fore_indices,
+                quickdraw_back_color,
+                screen_clut,
+                color_manager_clut,
+                toolbox_startup,
+                window,
+                disposed_pixmap_handle,
+                disposed_palette,
+                was_current,
+                previous_front,
+            );
             if *current_gworld != PPC_MAIN_GWORLD {
                 ppc_enqueue_window_update_event(event_queue, *current_gworld, when, input);
             }
@@ -6103,66 +6373,31 @@ pub(super) fn ppc_dispatch_legacy_window(
                 let previous_structure =
                     ppc_window_global_structure_bounds(memory, window_list, gworlds, window);
                 if ppc_zoom_window(cpu, window_list, memory, gworlds).is_some() {
-                    if params.front() {
-                        ppc_reorder_window(gworlds, window_list, window, 0, true);
-                    }
-                    ppc_recalculate_window_vis_regions(
+                    ppc_finalize_window_geometry_transition(
                         process_memory_manager,
                         memory,
-                        window_list,
                         heap_cursor,
                         heap_limit,
                         last_mem_error,
                         handles,
-                    );
-                    let next_structure =
-                        ppc_window_global_structure_bounds(memory, window_list, gworlds, window);
-                    ppc_repaint_window_geometry_transition(
-                        memory,
                         gworlds,
                         window_list,
-                        window,
-                        was_visible,
-                        previous_structure,
-                        next_structure,
-                        toolbox_startup.host_menu_bar_hidden,
+                        current_gworld,
+                        current_gdevice,
+                        quickdraw_fore_color,
+                        quickdraw_back_color,
+                        screen_clut,
+                        color_manager_clut,
+                        toolbox_startup,
                         event_queue,
-                        when,
                         input,
-                        Some(toolbox_startup.uncovered_frames()),
-                    );
-                    ppc_transition_front_window_chrome(
-                        memory,
-                        gworlds,
-                        window_list,
+                        window,
+                        params.front(),
+                        was_visible,
                         previous_front,
-                        toolbox_startup.host_menu_bar_hidden,
+                        previous_structure,
+                        when,
                     );
-                    let next_front = ppc_front_visible_process_window(memory, window_list);
-                    if params.front() && next_front == Some(window) {
-                        *current_gworld = window;
-                        *current_gdevice =
-                            ppc_gworld_device(gworlds, *current_gworld).unwrap_or(*current_gdevice);
-                        ppc_register_gdevice(toolbox_startup, *current_gdevice);
-                        ppc_restore_port_colors(
-                            memory,
-                            *current_gworld,
-                            quickdraw_fore_color,
-                            quickdraw_back_color,
-                        );
-                        let _ = ppc_set_window_hilited(memory, window, true);
-                    }
-                    if next_front != previous_front {
-                        let _ = ppc_activate_front_window_palette(
-                            memory,
-                            gworlds,
-                            window_list,
-                            *current_gdevice,
-                            screen_clut,
-                            color_manager_clut,
-                            toolbox_startup,
-                        );
-                    }
                 }
             }
             Some(PpcImportAction::ReturnPreserve)
@@ -7728,6 +7963,33 @@ pub(super) fn ppc_dispatch_legacy_window(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ppc_new_window_from_cpu(
     cpu: &PpcCpu,
+    allocator: Option<&mut PpcProcessAllocatorView<'_>>,
+    memory: &mut PpcSectionMem,
+    heap_cursor: &mut u32,
+    heap_limit: u32,
+    last_mem_error: &mut i16,
+    handles: &mut Vec<PpcHandleRecord>,
+    gworlds: &mut Vec<PpcGWorldRecord>,
+    window_list: &SharedProcessWindowList,
+    host_menu_bar_hidden: bool,
+) -> u32 {
+    ppc_new_window_from_gprs(
+        &cpu.gpr,
+        allocator,
+        memory,
+        heap_cursor,
+        heap_limit,
+        last_mem_error,
+        handles,
+        gworlds,
+        window_list,
+        host_menu_bar_hidden,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ppc_new_window_from_gprs(
+    gpr: &[u32; 32],
     mut allocator: Option<&mut PpcProcessAllocatorView<'_>>,
     memory: &mut PpcSectionMem,
     heap_cursor: &mut u32,
@@ -7739,8 +8001,8 @@ pub(super) fn ppc_new_window_from_cpu(
     host_menu_bar_hidden: bool,
 ) -> u32 {
     let previous_front = ppc_front_visible_window(memory, gworlds, window_list);
-    let window = ppc_new_cwindow(
-        cpu,
+    let window = ppc_new_cwindow_from_gprs(
+        gpr,
         allocator.as_deref_mut(),
         memory,
         heap_cursor,
@@ -7762,7 +8024,7 @@ pub(super) fn ppc_new_window_from_cpu(
         last_mem_error,
         handles,
         window,
-        cpu.gpr[5],
+        gpr[5],
     ) {
         return 0;
     }
@@ -7780,7 +8042,7 @@ pub(super) fn ppc_new_window_from_cpu(
         *last_mem_error = PPC_MEM_FULL_ERR;
         return 0;
     };
-    let initial = ppc_read_rect(memory, cpu.gpr[4]).unwrap_or((0, 0, 1, 1));
+    let initial = ppc_read_rect(memory, gpr[4]).unwrap_or((0, 0, 1, 1));
     let wrote = ppc_write_rect(memory, state, initial.0, initial.1, initial.2, initial.3).is_some()
         && ppc_write_rect(
             memory,
@@ -7805,7 +8067,7 @@ pub(super) fn ppc_new_window_from_cpu(
         previous_front,
         host_menu_bar_hidden,
     );
-    if cpu.gpr[6] != 0 && ppc_front_visible_process_window(memory, window_list) != Some(window) {
+    if gpr[6] != 0 && ppc_front_visible_process_window(memory, window_list) != Some(window) {
         ppc_draw_existing_window_frame(memory, gworlds, window_list, window, host_menu_bar_hidden);
     }
     *last_mem_error = PPC_NO_ERR;
@@ -8088,45 +8350,24 @@ pub(super) fn ppc_close_window(
             input,
             Some(toolbox_startup.uncovered_frames()),
         );
-        if let Some(pixmap_handle) = closed_pixmap_handle {
-            toolbox_startup
-                .indexed_screen_ctables
-                .remove(&pixmap_handle);
-            quickdraw_fore_indices.remove(&window);
-            let still_associated = toolbox_startup.application_palette == closed_palette
-                || gworlds.iter().any(|record| {
-                    ppc_window_palette_handle(toolbox_startup, record.port) == closed_palette
-                });
-            if closed_palette != 0 && !still_associated {
-                ppc_release_palette_allocations_and_restore(
-                    memory,
-                    toolbox_startup,
-                    closed_palette,
-                    *current_gdevice,
-                    screen_clut,
-                    color_manager_clut,
-                );
-            }
-        }
-        if was_current && *current_gworld != window {
-            ppc_restore_port_colors(
-                memory,
-                *current_gworld,
-                quickdraw_fore_color,
-                quickdraw_back_color,
-            );
-        }
-        if ppc_front_visible_process_window(memory, window_list) != previous_front {
-            let _ = ppc_activate_front_window_palette(
-                memory,
-                gworlds,
-                window_list,
-                *current_gdevice,
-                screen_clut,
-                color_manager_clut,
-                toolbox_startup,
-            );
-        }
+        ppc_cleanup_removed_window_palette_and_port(
+            memory,
+            gworlds,
+            window_list,
+            *current_gworld,
+            *current_gdevice,
+            quickdraw_fore_color,
+            quickdraw_fore_indices,
+            quickdraw_back_color,
+            screen_clut,
+            color_manager_clut,
+            toolbox_startup,
+            window,
+            closed_pixmap_handle,
+            closed_palette,
+            was_current,
+            previous_front,
+        );
     }
     if ppc_gworld_trace_enabled() {
         eprintln!(
@@ -8387,14 +8628,7 @@ pub(super) fn ppc_drag_outline_points(
     points
 }
 
-pub(super) fn ppc_restore_drag_window_outline(
-    memory: &mut PpcSectionMem,
-    state: &PpcDragWindowTrackingState,
-) {
-    ppc_restore_drag_outline(memory, state.front_buffer, &state.saved_pixels);
-}
-
-fn ppc_restore_drag_outline(
+fn ppc_restore_outline_pixels(
     memory: &mut PpcSectionMem,
     front_buffer: PpcFrontBuffer,
     saved_pixels: &crate::memory::SavedPixels<(i32, i32, u16)>,
@@ -8403,6 +8637,55 @@ fn ppc_restore_drag_outline(
         let _ = ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), pixel);
         ppc_restore_saved_detail(memory, front_buffer, (x, y), saved_pixels, index);
     }
+}
+
+fn ppc_redraw_outline_pixels(
+    memory: &mut PpcSectionMem,
+    screen_clut: &[[u16; 3]; 256],
+    front_buffer: PpcFrontBuffer,
+    current_outline: &mut (i16, i16, i16, i16),
+    saved_pixels: &mut crate::memory::SavedPixels<(i32, i32, u16)>,
+    next_outline: (i16, i16, i16, i16),
+) {
+    if !saved_pixels.is_empty() && *current_outline == next_outline {
+        return;
+    }
+    ppc_restore_outline_pixels(memory, front_buffer, saved_pixels);
+    *current_outline = next_outline;
+    *saved_pixels = ppc_drag_outline_points(front_buffer, *current_outline)
+        .into_iter()
+        .filter_map(|(x, y)| {
+            ppc_quickdraw_read_pixel(memory, front_buffer, (x, y)).map(|pixel| (x, y, pixel))
+        })
+        .collect::<Vec<_>>()
+        .into();
+    for index in 0..saved_pixels.len() {
+        let (x, y, _) = saved_pixels[index];
+        ppc_capture_saved_detail(memory, front_buffer, (x, y), saved_pixels, index);
+    }
+    let Some(black) = ppc_physical_screen_color_pixel(front_buffer, PPC_RGB_BLACK, screen_clut)
+    else {
+        return;
+    };
+    let Some(white) = ppc_physical_screen_color_pixel(front_buffer, PPC_RGB_WHITE, screen_clut)
+    else {
+        return;
+    };
+    for (x, y, _) in saved_pixels.iter().copied() {
+        let pixel = if (x + y).rem_euclid(2) == 0 {
+            black
+        } else {
+            white
+        };
+        let _ = ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), pixel);
+    }
+}
+
+pub(super) fn ppc_restore_drag_window_outline(
+    memory: &mut PpcSectionMem,
+    state: &PpcDragWindowTrackingState,
+) {
+    ppc_restore_outline_pixels(memory, state.front_buffer, &state.saved_pixels);
 }
 
 /// Save what lies under `outline` and draw it in the gray pattern in XOR
@@ -8570,7 +8853,7 @@ pub(super) fn ppc_dispatch_drag_gray_rgn(
         Some(state) if state.call == call => state,
         stale => {
             if let Some(stale) = stale {
-                ppc_restore_drag_outline(memory, stale.front_buffer, &stale.saved_pixels);
+                ppc_restore_outline_pixels(memory, stale.front_buffer, &stale.saved_pixels);
             }
             let origin = memory
                 .read_u32_be(current_gworld.wrapping_add(2))
@@ -8625,7 +8908,7 @@ pub(super) fn ppc_dispatch_drag_gray_rgn(
     if input.mouse_button {
         let outline = offset.map(|(dv, dh)| ppc_offset_rect_bounds(state.rgn_bounds, dv, dh));
         if outline != state.outline || state.saved_pixels.is_empty() {
-            ppc_restore_drag_outline(memory, state.front_buffer, &state.saved_pixels);
+            ppc_restore_outline_pixels(memory, state.front_buffer, &state.saved_pixels);
             state.saved_pixels = match outline {
                 Some(rect) => ppc_draw_drag_outline(
                     memory,
@@ -8643,7 +8926,7 @@ pub(super) fn ppc_dispatch_drag_gray_rgn(
         startup.drag_gray_rgn_tracking = Some(state);
         return PpcImportAction::Yield(u64::MAX);
     }
-    ppc_restore_drag_outline(memory, state.front_buffer, &state.saved_pixels);
+    ppc_restore_outline_pixels(memory, state.front_buffer, &state.saved_pixels);
     if let Some(index) = event_queue.iter().position(|event| event.what == 2) {
         event_queue.remove(index);
     }
@@ -8854,16 +9137,7 @@ pub(super) fn ppc_restore_grow_window_outline(
     memory: &mut PpcSectionMem,
     state: &PpcGrowWindowTrackingState,
 ) {
-    for (index, (x, y, pixel)) in state.saved_pixels.iter().copied().enumerate() {
-        let _ = ppc_quickdraw_write_raw_pixel(memory, state.front_buffer, (x, y), pixel);
-        ppc_restore_saved_detail(
-            memory,
-            state.front_buffer,
-            (x, y),
-            &state.saved_pixels,
-            index,
-        );
-    }
+    ppc_restore_outline_pixels(memory, state.front_buffer, &state.saved_pixels);
 }
 
 pub(super) fn ppc_refresh_grow_window_outline(
@@ -8890,46 +9164,14 @@ pub(super) fn ppc_refresh_grow_window_outline(
     );
     let outline =
         ppc_window_structure_for_content(memory, window_list, state.call.window, proposed_content);
-    if !state.saved_pixels.is_empty() && state.outline == outline {
-        return;
-    }
-    ppc_restore_grow_window_outline(memory, state);
-    state.outline = outline;
-    state.saved_pixels = ppc_drag_outline_points(state.front_buffer, state.outline)
-        .into_iter()
-        .filter_map(|(x, y)| {
-            ppc_quickdraw_read_pixel(memory, state.front_buffer, (x, y)).map(|pixel| (x, y, pixel))
-        })
-        .collect::<Vec<_>>()
-        .into();
-    for index in 0..state.saved_pixels.len() {
-        let (x, y, _) = state.saved_pixels[index];
-        ppc_capture_saved_detail(
-            memory,
-            state.front_buffer,
-            (x, y),
-            &mut state.saved_pixels,
-            index,
-        );
-    }
-    let Some(black) =
-        ppc_physical_screen_color_pixel(state.front_buffer, PPC_RGB_BLACK, screen_clut)
-    else {
-        return;
-    };
-    let Some(white) =
-        ppc_physical_screen_color_pixel(state.front_buffer, PPC_RGB_WHITE, screen_clut)
-    else {
-        return;
-    };
-    for (x, y, _) in state.saved_pixels.iter().copied() {
-        let pixel = if (x + y).rem_euclid(2) == 0 {
-            black
-        } else {
-            white
-        };
-        let _ = ppc_quickdraw_write_raw_pixel(memory, state.front_buffer, (x, y), pixel);
-    }
+    ppc_redraw_outline_pixels(
+        memory,
+        screen_clut,
+        state.front_buffer,
+        &mut state.outline,
+        &mut state.saved_pixels,
+        outline,
+    );
 }
 
 pub(super) fn ppc_dispatch_grow_window(

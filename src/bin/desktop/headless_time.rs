@@ -187,6 +187,7 @@ pub(super) fn run(
         runner.import_vfs_file(&file);
     }
     game::init_game_owned(&mut runner, app);
+    runner.launch_restored_application();
     super::prepare_text_presentation(&mut runner);
     let instructions_per_tick = configure_realtime_execution_rate(&mut runner);
     let mut debug_server = super::bind_headless_debug_server(debug_socket, &mut runner);

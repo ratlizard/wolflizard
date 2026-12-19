@@ -628,7 +628,7 @@ impl super::TrapDispatcher {
         }
         let seed = self.next_color_table_seed();
         bus.write_long(ctab_ptr, seed);
-        let ctab_handle = bus.alloc(4);
+        let ctab_handle = bus.alloc_master_pointer();
         bus.write_long(ctab_handle, ctab_ptr);
         Some(ctab_handle)
     }
@@ -805,7 +805,7 @@ impl super::TrapDispatcher {
         }
 
         let aux_ptr = bus.alloc(Self::AUX_WIN_RECORD_SIZE);
-        let aux_handle = bus.alloc(4);
+        let aux_handle = bus.alloc_master_pointer();
         bus.write_long(aux_handle, aux_ptr);
         bus.write_long(aux_ptr + Self::AUX_WIN_NEXT_OFFSET, 0);
         bus.write_long(aux_ptr + Self::AUX_WIN_OWNER_OFFSET, window_ptr);
@@ -1018,7 +1018,7 @@ impl super::TrapDispatcher {
 
     fn alloc_rect_region_handle(bus: &mut MacMemoryBus, rect: Option<(i16, i16, i16, i16)>) -> u32 {
         let ptr = bus.alloc(10);
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         bus.write_long(handle, ptr);
         Self::write_region_handle_rect(bus, handle, rect);
         handle
@@ -1935,6 +1935,21 @@ impl super::TrapDispatcher {
         handle
     }
 
+    fn ensure_root_layer(&mut self, bus: &mut MacMemoryBus) -> u32 {
+        const WINDOW_RECORD_SIZE: u32 = 156;
+        if self.root_layer == 0 {
+            let layer = bus.alloc(WINDOW_RECORD_SIZE);
+            if layer == 0 {
+                return 0;
+            }
+            for offset in (0..WINDOW_RECORD_SIZE).step_by(4) {
+                bus.write_long(layer + offset, 0);
+            }
+            self.root_layer = layer;
+        }
+        self.root_layer
+    }
+
     pub(crate) fn ensure_window_manager_port(&mut self, bus: &mut MacMemoryBus) -> u32 {
         if self.window_manager_port != 0 {
             bus.write_long(Self::LOWMEM_WMGR_PORT, self.window_manager_port);
@@ -2040,7 +2055,7 @@ impl super::TrapDispatcher {
         for offset in 0..50u32 {
             bus.write_byte(pixmap + offset, bus.read_byte(gd_pmap + offset));
         }
-        let pixmap_handle = bus.alloc(4);
+        let pixmap_handle = bus.alloc_master_pointer();
         bus.write_long(pixmap_handle, pixmap);
 
         let color_port = bus.alloc(256);
@@ -4126,7 +4141,7 @@ impl super::TrapDispatcher {
             // handle must exist as soon as NewWindow/GetNewWindow returns.
             // Macintosh Toolbox Essentials (1992), pp. 4-53 through 4-54.
             let state = bus.alloc(16);
-            let state_handle = bus.alloc(4);
+            let state_handle = bus.alloc_master_pointer();
             bus.write_long(state_handle, state);
 
             // userState begins at the window's requested global content
@@ -4250,7 +4265,7 @@ impl super::TrapDispatcher {
         for (i, &b) in title.iter().take(len as usize).enumerate() {
             bus.write_byte(str_block + 1 + i as u32, b);
         }
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         bus.write_long(handle, str_block);
         bus.write_long(window_ptr + Self::WINDOW_TITLE_HANDLE_OFFSET, handle);
     }
@@ -4956,7 +4971,7 @@ impl super::TrapDispatcher {
         let gd_pmap = bus.read_long(gd_pmap_handle);
         let gd_ctab_handle = bus.read_long(gd_pmap + 42);
         bus.write_long(pixmap + 42, gd_ctab_handle); // pmTable
-        let pixmap_handle = bus.alloc(4);
+        let pixmap_handle = bus.alloc_master_pointer();
         bus.write_long(pixmap_handle, pixmap);
         self.window_original_pixmaps
             .insert(window_ptr, pixmap_handle);
@@ -5029,7 +5044,7 @@ impl super::TrapDispatcher {
         bus.write_word(vis_rgn + 4, 0u16);
         bus.write_word(vis_rgn + 6, content_rect.2 as u16);
         bus.write_word(vis_rgn + 8, content_rect.3 as u16);
-        let vis_rgn_handle = bus.alloc(4);
+        let vis_rgn_handle = bus.alloc_master_pointer();
         bus.write_long(vis_rgn_handle, vis_rgn);
         bus.write_long(window_ptr + 24, vis_rgn_handle);
 
@@ -5040,7 +5055,7 @@ impl super::TrapDispatcher {
         bus.write_word(clip_rgn + 4, 0u16);
         bus.write_word(clip_rgn + 6, content_rect.2 as u16);
         bus.write_word(clip_rgn + 8, content_rect.3 as u16);
-        let clip_rgn_handle = bus.alloc(4);
+        let clip_rgn_handle = bus.alloc_master_pointer();
         bus.write_long(clip_rgn_handle, clip_rgn);
         bus.write_long(window_ptr + 28, clip_rgn_handle);
 
@@ -5455,10 +5470,41 @@ impl super::TrapDispatcher {
             // the dispatcher consumes the pointer while leaving the result.
             // System 7.5.3 returns FALSE for ordinary WindowPtrs; this also
             // matches the clean-room compatibility behavior reported by MACE.
+            // The root layer reported by selector 3 answers TRUE.
             (true, 0x029) if cpu.read_reg(Register::D0) as u16 == 2 => {
                 let sp = cpu.read_reg(Register::A7);
-                let _window_or_layer = bus.read_long(sp);
-                bus.write_word(sp + 4, 0);
+                let window_or_layer = bus.read_long(sp);
+                let is_layer = window_or_layer != 0 && window_or_layer == self.root_layer;
+                bus.write_word(sp + 4, if is_layer { 0x0100 } else { 0 });
+                cpu.write_reg(Register::A7, sp + 4);
+                Ok(())
+            }
+
+            // LayerDispatch ($A829), selector 3: current layer.
+            //
+            // HyperCard 2.4's 68K call site reserves a four-byte result,
+            // pushes nothing else, and keeps the result to pass to selector 6.
+            // Systemless keeps every window in one list, so it reports a
+            // single root layer: a zeroed window-record-sized block that stays
+            // the same for the whole session. NIL if it cannot be allocated.
+            (true, 0x029) if cpu.read_reg(Register::D0) as u16 == 3 => {
+                let sp = cpu.read_reg(Register::A7);
+                let layer = self.ensure_root_layer(bus);
+                bus.write_long(sp, layer);
+                Ok(())
+            }
+
+            // LayerDispatch ($A829), selector 6: first window of a layer.
+            //
+            // The caller reserves a four-byte result and pushes a layer
+            // pointer, which the dispatcher consumes. HyperCard 2.4 reads the
+            // WindowList global ($09D6) instead when LayerDispatch is not
+            // implemented; with a single layer both give the frontmost window.
+            (true, 0x029) if cpu.read_reg(Register::D0) as u16 == 6 => {
+                let sp = cpu.read_reg(Register::A7);
+                let _layer = bus.read_long(sp);
+                let first_window = bus.read_long(Self::LOWMEM_WINDOW_LIST);
+                bus.write_long(sp + 4, first_window);
                 cpu.write_reg(Register::A7, sp + 4);
                 Ok(())
             }

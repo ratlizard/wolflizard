@@ -1857,9 +1857,10 @@ fn ppc_list_draw_within(
             } else {
                 PPC_RGB_BLACK
             };
-            // Imaging With QuickDraw (1994), pp. 2-20--2-21: the cell is
-            // painted within the port's visRgn and clipRgn, so a cell wider
-            // than its window stops at the window's edge.
+            // The cell is drawn through the list's port, so the port's
+            // visRgn and clipRgn bound it. A hidden window's visRgn is
+            // empty, so nothing reaches the screen (Inside Macintosh
+            // Volume I, I-283).
             let _ = ppc_paint_rect_bounds(memory, gworlds, port, cell_rect, background, None);
             // The standard LDEF draws each cell clipped to the cell
             // rectangle within rView, so a partly visible last row is cut

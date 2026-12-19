@@ -23,7 +23,7 @@ use crate::sound::{SndChannel, SndCommand, SoundManager, StereoSample};
 use crate::text_edit::{ProcessTextEditManagerState, TextEditClickTracking};
 use ppc::PpcMemory;
 use std::cell::{Cell, RefCell, RefMut, UnsafeCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::Hash;
 use std::rc::Rc;
@@ -1435,6 +1435,12 @@ pub struct ProcessResourceManagerState {
     pub(crate) resource_files: Vec<ProcessResourceFileRecord>,
     pub(crate) vfs_resource_files: ProcessVfsResourceFileRecords,
     pub(crate) vfs_resources: ProcessVfsResourceRecords,
+    /// Open resource files whose map in guest memory may no longer match
+    /// the file, brought back in line when the current trap returns.
+    pub(crate) stale_guest_resource_maps: HashSet<u16>,
+    /// Open resource files written out since their guest map last took its
+    /// header and data offsets from the fork.
+    pub(crate) rewritten_guest_resource_maps: HashSet<u16>,
 }
 
 /// Process-wide Resource Manager switches that are not represented in a
@@ -4799,6 +4805,10 @@ impl SharedProcessControlManager {
         self.with_ref(|manager| manager.proc_id(pointer))
     }
 
+    pub(crate) fn note_record_moved(&self, old_pointer: u32, new_pointer: u32) {
+        self.with_mut(|manager| manager.note_record_moved(old_pointer, new_pointer));
+    }
+
     pub(crate) fn contains_pointer(&self, pointer: u32) -> bool {
         self.with_ref(|manager| manager.contains_pointer(pointer))
     }
@@ -6553,6 +6563,29 @@ struct ClassicHeapAllocatorState {
     /// the address-keyed size records above; only placement and recycling
     /// are per zone. Inside Macintosh: Memory (1992), pp. 2-86--2-87.
     sub_zones: Vec<ClassicSubZone>,
+    /// `[start, end)` of each block of master pointers. Master pointers live
+    /// in these nonrelocatable blocks rather than among the blocks they
+    /// point to, so they never sit between a block and the space it could
+    /// grow into. Inside Macintosh: Memory (1992), pp. 1-18--1-20 and 2-85--2-86.
+    master_pointer_blocks: Vec<(u32, u32)>,
+    /// Unused master pointer slots, lowest address first.
+    free_master_pointers: BTreeSet<u32>,
+}
+
+/// A handle whose relocatable block moved, with its old and new data address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcessHandleMove {
+    pub(crate) handle: u32,
+    pub(crate) old_ptr: u32,
+    pub(crate) new_ptr: u32,
+}
+
+/// A relocatable block moved to make room for a growing nonrelocatable block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClassicBlockMove {
+    pub(crate) old_ptr: u32,
+    pub(crate) new_ptr: u32,
+    pub(crate) size: u32,
 }
 
 /// One application-created heap zone: the memory from its first block to
@@ -6608,6 +6641,8 @@ impl Default for ClassicHeapAllocatorState {
             adopted_image_allocations: HashSet::new(),
             alloc_bucket_sizes: HashMap::new(),
             sub_zones: Vec::new(),
+            master_pointer_blocks: Vec::new(),
+            free_master_pointers: BTreeSet::new(),
         }
     }
 }
@@ -6674,6 +6709,7 @@ impl SharedClassicHeapAllocator {
             && state.reserved_heap_ranges.is_empty()
             && state.alloc_bucket_sizes.is_empty()
             && state.sub_zones.is_empty()
+            && state.master_pointer_blocks.is_empty()
     }
 
     pub(crate) fn replace_pristine_state_from(&self, source: &Self) {
@@ -6977,6 +7013,214 @@ impl SharedClassicHeapAllocator {
         self.0.borrow().heap_ptr
     }
 
+    /// Master pointers per block. The Memory Manager allocates a block of
+    /// master pointers at launch and another whenever the free ones run out.
+    /// Inside Macintosh: Memory (1992), pp. 1-18--1-20 and 2-85--2-86.
+    const MASTER_POINTERS_PER_BLOCK: u32 = 1024;
+
+    /// The master pointers handed out from master pointer blocks and not
+    /// yet freed.
+    pub(crate) fn live_master_pointers(&self) -> Vec<u32> {
+        let state = self.0.borrow();
+        state
+            .master_pointer_blocks
+            .iter()
+            .flat_map(|&(start, end)| (start..end).step_by(4))
+            .filter(|slot| state.alloc_sizes.contains_key(slot))
+            .collect()
+    }
+
+    fn in_master_pointer_block(state: &ClassicHeapAllocatorState, address: u32) -> bool {
+        state
+            .master_pointer_blocks
+            .iter()
+            .any(|&(start, end)| start <= address && address < end)
+    }
+
+    /// Allocate a master pointer slot in the application heap, adding a block
+    /// of master pointers when none is free. Falls back to a lone four-byte
+    /// block when a whole master pointer block no longer fits.
+    pub(crate) fn allocate_master_pointer(&self, heap_limit: u32) -> u32 {
+        if self.0.borrow().free_master_pointers.is_empty() {
+            let block_size = Self::MASTER_POINTERS_PER_BLOCK * 4;
+            let block = self.allocate(block_size, 4, heap_limit);
+            if block == 0 {
+                return self.allocate(4, 4, heap_limit);
+            }
+            let mut state = self.0.borrow_mut();
+            state.alloc_sizes.remove(&block);
+            let capacity = state
+                .alloc_bucket_sizes
+                .remove(&block)
+                .unwrap_or(block_size);
+            let end = block + capacity;
+            state.master_pointer_blocks.push((block, end));
+            state.free_master_pointers.extend((block..end).step_by(4));
+        }
+        let mut state = self.0.borrow_mut();
+        let Some(slot) = state.free_master_pointers.pop_first() else {
+            return 0;
+        };
+        state.alloc_sizes.insert(slot, 4);
+        crate::memory::bus::trace_alloc_event("master", slot, 4, 4);
+        slot
+    }
+
+    /// Grow a block in place to `new_size`, moving relocatable blocks out of
+    /// the way. The memory after the block must be free, beyond the bump
+    /// pointer, or held by blocks that `movable` accepts; anything else (a
+    /// nonrelocatable or locked block, a master pointer block, a reserved
+    /// range, an application zone or memory the allocator does not track)
+    /// leaves the heap unchanged and returns `None`. Moved blocks go to new
+    /// space above every existing block, so the caller can copy each one from
+    /// its old address before anything is written to the grown block. Inside
+    /// Macintosh: Memory (1992), pp. 1-18--1-20 and 2-42--2-43.
+    pub(crate) fn grow_allocation_in_place(
+        &self,
+        address: u32,
+        new_size: u32,
+        heap_limit: u32,
+        mut movable: impl FnMut(u32) -> bool,
+    ) -> Option<Vec<ClassicBlockMove>> {
+        let mut state = self.0.borrow().clone();
+        let old_size = state.alloc_sizes.get(&address).copied()?;
+        let capacity = state
+            .alloc_bucket_sizes
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| Self::allocation_bucket_size(old_size));
+        let new_capacity = Self::checked_allocation_bucket_size(new_size)?;
+        if new_capacity <= capacity {
+            return None;
+        }
+        let start = address.checked_add(capacity)?;
+        let end = address.checked_add(new_capacity)?;
+        if state
+            .sub_zones
+            .iter()
+            .any(|zone| zone.start < end && address < zone.limit)
+            || Self::range_overlaps_reserved(&state, start, end - start)
+            || state
+                .master_pointer_blocks
+                .iter()
+                .any(|&(block_start, block_end)| block_start < end && start < block_end)
+        {
+            return None;
+        }
+
+        let capacity_of = |state: &ClassicHeapAllocatorState, block: u32, size: u32| {
+            state
+                .alloc_bucket_sizes
+                .get(&block)
+                .copied()
+                .unwrap_or_else(|| Self::allocation_bucket_size(size))
+        };
+        let mut blockers: Vec<(u32, u32, u32)> = state
+            .alloc_sizes
+            .iter()
+            .filter(|&(&block, _)| block != address)
+            .map(|(&block, &size)| (block, size, capacity_of(&state, block, size)))
+            .filter(|&(block, _, block_capacity)| {
+                block < end && start < block.saturating_add(block_capacity)
+            })
+            .collect();
+        blockers.sort_unstable();
+        if blockers
+            .iter()
+            .any(|&(block, _, _)| block < start || !movable(block))
+        {
+            return None;
+        }
+
+        // Every byte of the range must be accounted for: a blocker about to
+        // move, a free block, or untouched memory at or above the bump pointer.
+        let mut covering: Vec<(u32, u32)> = blockers
+            .iter()
+            .map(|&(block, _, block_capacity)| (block, block + block_capacity))
+            .collect();
+        for (&bucket, blocks) in &state.free_blocks {
+            for &block in blocks {
+                if block < end && start < block.saturating_add(bucket) {
+                    if block < start {
+                        return None;
+                    }
+                    covering.push((block, block + bucket));
+                }
+            }
+        }
+        covering.push((state.heap_ptr, u32::MAX));
+        covering.sort_unstable();
+        let mut covered = start;
+        for (from, to) in covering {
+            if covered >= end {
+                break;
+            }
+            if from > covered {
+                return None;
+            }
+            covered = covered.max(to);
+        }
+        if covered < end {
+            return None;
+        }
+
+        // Claim the range: drop the free blocks inside it, keep their tails.
+        let mut tails = Vec::new();
+        for (&bucket, blocks) in state.free_blocks.iter_mut() {
+            blocks.retain(|&block| {
+                let block_end = block + bucket;
+                if block < end && start < block_end {
+                    if block_end > end {
+                        tails.push((end, block_end - end));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for &(block, _, block_capacity) in &blockers {
+            state.alloc_sizes.remove(&block);
+            state.alloc_bucket_sizes.remove(&block);
+            state.adopted_image_allocations.remove(&block);
+            let block_end = block + block_capacity;
+            if block_end > end {
+                tails.push((end, block_end - end));
+            }
+        }
+        for (tail, len) in tails {
+            state.free_blocks.entry(len).or_default().push(tail);
+        }
+        if end >= heap_limit {
+            return None;
+        }
+        state.heap_ptr = state.heap_ptr.max(end);
+
+        let mut moves = Vec::with_capacity(blockers.len());
+        for &(block, size, block_capacity) in &blockers {
+            let (new_ptr, next_heap_ptr) =
+                Self::bump_allocation_address(&state, block_capacity, 4)?;
+            if next_heap_ptr >= heap_limit {
+                return None;
+            }
+            state.heap_ptr = next_heap_ptr;
+            state.alloc_sizes.insert(new_ptr, size);
+            if block_capacity != Self::allocation_bucket_size(size) {
+                state.alloc_bucket_sizes.insert(new_ptr, block_capacity);
+            }
+            moves.push(ClassicBlockMove {
+                old_ptr: block,
+                new_ptr,
+                size,
+            });
+        }
+        state.alloc_sizes.insert(address, new_size);
+        state.alloc_bucket_sizes.insert(address, new_capacity);
+        *self.0.borrow_mut() = state;
+        crate::memory::bus::trace_alloc_event("grow", address, new_size, new_capacity);
+        Some(moves)
+    }
+
     pub(crate) fn can_adopt_reserved_image_allocation(&self, address: u32, size: u32) -> bool {
         let Some(capacity) = Self::checked_allocation_bucket_size(size) else {
             return false;
@@ -7059,6 +7303,13 @@ impl SharedClassicHeapAllocator {
             return;
         }
         let mut state = self.0.borrow_mut();
+        if Self::in_master_pointer_block(&state, address) {
+            if state.alloc_sizes.remove(&address).is_some() {
+                state.free_master_pointers.insert(address);
+                crate::memory::bus::trace_alloc_event("free-master", address, 4, 4);
+            }
+            return;
+        }
         state.adopted_image_allocations.remove(&address);
         if let Some(size) = state.alloc_sizes.remove(&address) {
             let bucket = state
@@ -7618,6 +7869,16 @@ impl ProcessNativeMemoryManager {
         }
     }
 
+    /// Place a master pointer: in an application-created zone `TheZone`
+    /// names as an ordinary block, otherwise in a master pointer block.
+    fn place_classic_master_pointer(&self, bus: &MacMemoryBus, ceiling: u32) -> u32 {
+        let allocator = self.classic_allocator();
+        match allocator.sub_zone_at(bus.read_long(crate::memory::globals::addr::THE_ZONE)) {
+            Some(zone) => allocator.allocate_in_sub_zone(zone, 4),
+            None => allocator.allocate_master_pointer(ceiling),
+        }
+    }
+
     /// The application-created zone `TheZone` names, if any.
     pub(crate) fn current_classic_sub_zone(&self, bus: &MacMemoryBus) -> Option<u32> {
         self.classic_allocator
@@ -7683,7 +7944,11 @@ impl ProcessNativeMemoryManager {
         let available_master = state.free_blocks.get(&4).is_some_and(|blocks| {
             blocks.iter().any(|&address| address.saturating_add(4) < master_ceiling
                 && !SharedClassicHeapAllocator::range_overlaps_reserved(&state, address, 4))
-        }) || ceiling.saturating_sub(start) > 4;
+        }) || state
+            .free_master_pointers
+            .first()
+            .is_some_and(|&address| address.saturating_add(4) < master_ceiling)
+            || ceiling.saturating_sub(start) > 4;
         let mut reusable = 0;
         if available_master {
             for (&size, blocks) in &state.free_blocks {
@@ -7838,7 +8103,7 @@ impl ProcessNativeMemoryManager {
         if ptr == 0 && size > 0 {
             return Err(Self::MEM_FULL_ERR);
         }
-        let handle = self.place_classic_block(bus, 4, ceiling, None);
+        let handle = self.place_classic_master_pointer(bus, ceiling);
         let allocator = self.classic_allocator();
         if handle == 0 {
             allocator.free(ptr);
@@ -8027,7 +8292,7 @@ impl ProcessNativeMemoryManager {
     /// Memory (1992), pp. 2-33--2-34.
     pub(crate) fn new_empty_classic_handle(&mut self, bus: &mut MacMemoryBus) -> Result<u32, i16> {
         self.assert_classic_memory_bus_attached(bus);
-        let handle = self.place_classic_block(bus, 4, self.classic_heap_ceiling(), None);
+        let handle = self.place_classic_master_pointer(bus, self.classic_heap_ceiling());
         if handle == 0 {
             return Err(Self::MEM_FULL_ERR);
         }
@@ -8144,10 +8409,31 @@ impl ProcessNativeMemoryManager {
         ptr: u32,
         new_size: u32,
     ) -> i16 {
+        let ceiling = self.classic_heap_ceiling();
+        match self.set_process_ptr_size_below(bus, ptr, new_size, ceiling, &HashSet::new()) {
+            Ok(_) => Self::NO_ERR,
+            Err(error) => error,
+        }
+    }
+
+    /// Change a nonrelocatable block's logical size, growing a classic block
+    /// in place below `upper_bound` when needed. Relocatable blocks after it
+    /// that are unlocked move elsewhere, as the Memory Manager moves them to
+    /// make room, and their master pointers follow; blocks in `pinned` never
+    /// move. Returns the handles whose blocks moved. Inside Macintosh:
+    /// Memory (1992), pp. 1-18--1-20 and 2-42--2-43.
+    pub(crate) fn set_process_ptr_size_below(
+        &mut self,
+        bus: &mut MacMemoryBus,
+        ptr: u32,
+        new_size: u32,
+        upper_bound: u32,
+        pinned: &HashSet<u32>,
+    ) -> Result<Vec<ProcessHandleMove>, i16> {
         self.assert_classic_memory_bus_attached(bus);
         if ptr == 0 {
             self.set_native_mem_error(Self::NIL_HANDLE_ERR);
-            return Self::NIL_HANDLE_ERR;
+            return Err(Self::NIL_HANDLE_ERR);
         }
         let native_index = self
             .native_allocator
@@ -8168,7 +8454,7 @@ impl ProcessNativeMemoryManager {
             let allocator = self.classic_allocator();
             let Some(old_size) = allocator.allocation_size(ptr) else {
                 self.set_native_mem_error(Self::MEM_WZ_ERR);
-                return Self::MEM_WZ_ERR;
+                return Err(Self::MEM_WZ_ERR);
             };
             (
                 old_size,
@@ -8178,8 +8464,21 @@ impl ProcessNativeMemoryManager {
             )
         };
         if SharedClassicHeapAllocator::allocation_bucket_size(new_size) > capacity {
-            self.set_native_mem_error(Self::MEM_FULL_ERR);
-            return Self::MEM_FULL_ERR;
+            if native_index.is_some() {
+                self.set_native_mem_error(Self::MEM_FULL_ERR);
+                return Err(Self::MEM_FULL_ERR);
+            }
+            let moves = self.grow_classic_ptr_in_place(bus, ptr, new_size, upper_bound, pinned);
+            return match moves {
+                Some(moves) => {
+                    self.set_native_mem_error(Self::NO_ERR);
+                    Ok(moves)
+                }
+                None => {
+                    self.set_native_mem_error(Self::MEM_FULL_ERR);
+                    Err(Self::MEM_FULL_ERR)
+                }
+            };
         }
         if new_size < old_size {
             bus.fill_zeros(ptr.wrapping_add(new_size), old_size - new_size);
@@ -8195,7 +8494,130 @@ impl ProcessNativeMemoryManager {
             self.classic_allocator().set_allocation_size(ptr, new_size);
         }
         self.set_native_mem_error(Self::NO_ERR);
-        Self::NO_ERR
+        Ok(Vec::new())
+    }
+
+    /// The handle whose data is `block`, if it is a live, unlocked classic
+    /// handle the Memory Manager may move. The handle is the one tracked for
+    /// `block`, or else the only master pointer in a master pointer block
+    /// that points at it. A block more than one master pointer points at
+    /// never moves. Inside Macintosh: Memory (1992), pp. 1-18--1-20.
+    fn movable_classic_block_handle(
+        &self,
+        bus: &MacMemoryBus,
+        block: u32,
+        master_pointer_owners: &HashMap<u32, Option<u32>>,
+    ) -> Option<u32> {
+        if matches!(master_pointer_owners.get(&block), Some(None)) {
+            return None;
+        }
+        [
+            self.ptr_to_handle.get(&block),
+            master_pointer_owners.get(&block).copied().flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|&handle| self.classic_handle_is_movable(bus, handle, block))
+    }
+
+    /// Map each block a live master pointer in a master pointer block points
+    /// at to that master pointer; `None` marks a block more than one points
+    /// at.
+    fn classic_master_pointer_owners(&self, bus: &MacMemoryBus) -> HashMap<u32, Option<u32>> {
+        let mask = if bus.addressing_32_bit() {
+            u32::MAX
+        } else {
+            0x00ff_ffff
+        };
+        let mut owners = HashMap::new();
+        for slot in self.classic_allocator().live_master_pointers() {
+            let block = bus.read_long(slot) & mask;
+            if block == 0 {
+                continue;
+            }
+            owners
+                .entry(block)
+                .and_modify(|owner| *owner = None)
+                .or_insert(Some(slot));
+        }
+        owners
+    }
+
+    fn classic_handle_is_movable(&self, bus: &MacMemoryBus, handle: u32, block: u32) -> bool {
+        let master = bus.read_long(handle);
+        // In 24-bit mode the master pointer's high byte holds the handle's
+        // flags, and an application may lock it by setting bit 7 directly.
+        let (address, locked_in_master) = if bus.addressing_32_bit() {
+            (master, false)
+        } else {
+            (master & 0x00ff_ffff, master & 0x8000_0000 != 0)
+        };
+        address == block
+            && !locked_in_master
+            && self.classic_allocator().allocation_size(handle) == Some(4)
+            && self
+                .handle_state_bits
+                .get(&handle)
+                .is_none_or(|state| state & 0x80 == 0)
+            && self.handle_high_locked.get(&handle).is_none()
+    }
+
+    fn grow_classic_ptr_in_place(
+        &mut self,
+        bus: &mut MacMemoryBus,
+        ptr: u32,
+        new_size: u32,
+        upper_bound: u32,
+        pinned: &HashSet<u32>,
+    ) -> Option<Vec<ProcessHandleMove>> {
+        // A live stack above the block bounds both the growth and the new
+        // homes of moved blocks, wherever the heap cursor is.
+        let process_ceiling = self.classic_heap_ceiling();
+        let ceiling = if upper_bound > ptr && upper_bound < process_ceiling {
+            upper_bound
+        } else {
+            process_ceiling
+        };
+        let mut owners = HashMap::new();
+        let block_moves = {
+            let bus: &MacMemoryBus = bus;
+            let master_pointer_owners = self.classic_master_pointer_owners(bus);
+            self.classic_allocator()
+                .grow_allocation_in_place(ptr, new_size, ceiling, |block| {
+                    if pinned.contains(&block) {
+                        return false;
+                    }
+                    let handle =
+                        self.movable_classic_block_handle(bus, block, &master_pointer_owners);
+                    if let Some(handle) = handle {
+                        owners.insert(block, handle);
+                    }
+                    handle.is_some()
+                })?
+        };
+        let mut moves = Vec::with_capacity(block_moves.len());
+        for block_move in block_moves {
+            let bytes = bus.read_bytes(block_move.old_ptr, block_move.size as usize);
+            bus.write_bytes(block_move.new_ptr, &bytes);
+            let handle = owners[&block_move.old_ptr];
+            if self.ptr_to_handle.get(&block_move.old_ptr) == Some(handle) {
+                self.ptr_to_handle.remove(&block_move.old_ptr);
+            }
+            let master = bus.read_long(handle);
+            let master = if bus.addressing_32_bit() {
+                block_move.new_ptr
+            } else {
+                (master & 0xff00_0000) | block_move.new_ptr
+            };
+            bus.write_long(handle, master);
+            self.ptr_to_handle.insert(block_move.new_ptr, handle);
+            moves.push(ProcessHandleMove {
+                handle,
+                old_ptr: block_move.old_ptr,
+                new_ptr: block_move.new_ptr,
+            });
+        }
+        Some(moves)
     }
 
     /// Return the logical size of a native or classic relocatable block.
@@ -9283,7 +9705,7 @@ impl ProcessNativeMemoryManager {
             self.set_native_mem_error(Self::MEM_FULL_ERR);
             return Err(Self::MEM_FULL_ERR);
         }
-        let handle = allocator.allocate(4, 4, self.classic_heap_ceiling());
+        let handle = allocator.allocate_master_pointer(self.classic_heap_ceiling());
         if handle == 0 {
             *allocator.0.borrow_mut() = allocator_before;
             self.set_native_mem_error(Self::MEM_FULL_ERR);
@@ -12598,6 +13020,8 @@ mod tests {
         context.attach_classic_memory_bus(&mut bus);
 
         let original = context.memory_manager_mut().new_classic_ptr(&mut bus, 64);
+        let fixed_after = context.memory_manager_mut().new_classic_ptr(&mut bus, 8);
+        assert_eq!(fixed_after, original + 64);
         context
             .memory_manager_mut()
             .dispose_process_ptr(&mut bus, original);

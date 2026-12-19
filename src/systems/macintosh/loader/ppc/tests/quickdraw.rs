@@ -2056,6 +2056,60 @@ fn pen_pattern_belongs_to_the_port_that_set_it() {
     );
 }
 
+/// Cythera tints its conversation box with PenPat(gray), PenMode(srcOr) and
+/// an RGBForeColor blue over the scene. The pattern's set bits take the pen
+/// color and its clear bits leave the scene, as on the 68K path; ORing the
+/// two index values left the scene nearly unchanged.
+#[test]
+fn pat_or_with_a_pen_pattern_paints_the_pen_color_on_set_bits_only() {
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PaintRect")).unwrap();
+    let scratch = PPC_DATA_BASE + 0x5000;
+    loaded.memory.add_region(scratch, vec![0; 0x400]);
+    let solid = scratch;
+    loaded.memory.write_bytes(solid, &[0xff; 8]).unwrap();
+    let gray = scratch + 0x08;
+    loaded
+        .memory
+        .write_bytes(gray, &[0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55])
+        .unwrap();
+    let rect = scratch + 0x10;
+    loaded.memory.write_u16_be(rect + 4, 2).unwrap();
+    loaded.memory.write_u16_be(rect + 6, 2).unwrap();
+    let red = scratch + 0x20;
+    loaded.memory.write_u16_be(red, 0xffff).unwrap();
+    let main = PPC_MAIN_GWORLD;
+    let front = ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, main)
+        .unwrap()
+        .front_buffer;
+
+    // The pen's pixel, from a solid patCopy.
+    loaded.cpu.gpr[3] = red;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::RGBForeColor);
+    run_pen_pat(&mut loaded, solid);
+    loaded.cpu.gpr[3] = rect;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PaintRect);
+    let pen = ppc_quickdraw_read_pixel(&mut loaded.memory, front, (0, 0)).unwrap();
+    // A scene whose index shares no bit with the pen's.
+    let scene = !pen & 0xff;
+    assert_ne!(pen | scene, pen);
+    for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        ppc_quickdraw_write_raw_pixel(&mut loaded.memory, front, (x, y), scene);
+    }
+
+    run_pen_pat(&mut loaded, gray);
+    loaded.cpu.gpr[3] = 1;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PenMode);
+    loaded.cpu.gpr[3] = rect;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PaintRect);
+    for (x, y, set) in [(0, 0, true), (1, 0, false), (0, 1, false), (1, 1, true)] {
+        assert_eq!(
+            ppc_quickdraw_read_pixel(&mut loaded.memory, front, (x, y)),
+            Some(if set { pen } else { scene }),
+            "({x}, {y})"
+        );
+    }
+}
+
 #[test]
 fn pen_patterns_reuse_the_ports_own_pixpat_and_leave_a_callers_alone() {
     let (mut loaded, port, state_ptr, caller) = color_port_pen_state_fixture();
@@ -9520,4 +9574,84 @@ fn cyan_matches_the_palette_entry_mac_os_8_5_draws() {
     clut[118] = [0x2000, 0x8400, 0xfc00];
     let cyan = ppc_legacy_qd_color_to_rgb(273);
     assert_eq!(ppc_rgb_color_to_index_in_clut(cyan, &clut, 256), 3);
+}
+
+#[test]
+fn set_entries_bulk_path_handles_contiguous_protected_sparse_and_atomic_errors() {
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"SetEntries")).unwrap();
+    loaded.cpu.gpr[3] = PPC_MAIN_GDEVICE;
+    loaded.cpu.gpr[4] = 8;
+    loaded.cpu.gpr[5] = 1;
+    loaded.cpu.gpr[6] = 1;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::SetDepth);
+
+    let table = PPC_DATA_BASE + 0x2000;
+    loaded.memory.add_region(table, vec![0; 6 * 8]);
+    // Entries 0..=5: protect index 2 so device color_table writes split into two runs (0..2 and 3..6).
+    for i in 0u16..6 {
+        let addr = table + u32::from(i) * 8;
+        loaded.memory.write_u16_be(addr, i).unwrap();
+        loaded.memory.write_u16_be(addr + 2, 0x1000 + i).unwrap();
+        loaded.memory.write_u16_be(addr + 4, 0x2000 + i).unwrap();
+        loaded.memory.write_u16_be(addr + 6, 0x3000 + i).unwrap();
+    }
+    ppc_set_clut_entry_flag(&mut loaded.toolbox_startup.clut_protected, 2, true);
+    let protected_before = loaded.screen_clut[2];
+
+    loaded.cpu.gpr[3] = 0; // start = 0
+    loaded.cpu.gpr[4] = 5; // count = 5 (6 entries)
+    loaded.cpu.gpr[5] = table;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::SetEntries);
+
+    assert_eq!(loaded.screen_clut[2], protected_before);
+    let ctable = loaded
+        .memory
+        .read_u32_be(PPC_MAIN_CTABLE_HANDLE)
+        .unwrap();
+    for i in [0usize, 1, 3, 4, 5] {
+        let expected = [0x1000 + i as u16, 0x2000 + i as u16, 0x3000 + i as u16];
+        assert_eq!(loaded.screen_clut[i], expected);
+        let entry = ctable + 8 + i as u32 * 8;
+        assert_eq!(loaded.memory.read_u16_be(entry), Some(i as u16));
+        assert_eq!(loaded.memory.read_u16_be(entry + 2), Some(expected[0]));
+        assert_eq!(loaded.memory.read_u16_be(entry + 4), Some(expected[1]));
+        assert_eq!(loaded.memory.read_u16_be(entry + 6), Some(expected[2]));
+    }
+
+    // Sparse `start == -1` with duplicate destination index (last write wins).
+    let sparse_table = PPC_DATA_BASE + 0x2400;
+    loaded.memory.add_region(sparse_table, vec![0; 3 * 8]);
+    for (slot, (idx, rgb)) in [
+        (9u16, [0x1111u16, 0x2222, 0x3333]),
+        (4u16, [0x4444u16, 0x5555, 0x6666]),
+        (9u16, [0xAAAAu16, 0xBBBB, 0xCCCC]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let addr = sparse_table + slot as u32 * 8;
+        loaded.memory.write_u16_be(addr, idx).unwrap();
+        loaded.memory.write_u16_be(addr + 2, rgb[0]).unwrap();
+        loaded.memory.write_u16_be(addr + 4, rgb[1]).unwrap();
+        loaded.memory.write_u16_be(addr + 6, rgb[2]).unwrap();
+    }
+    loaded.cpu.gpr[3] = (-1i16 as u16) as u32;
+    loaded.cpu.gpr[4] = 2; // 3 entries
+    loaded.cpu.gpr[5] = sparse_table;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::SetEntries);
+    assert_eq!(loaded.screen_clut[4], [0x4444, 0x5555, 0x6666]);
+    assert_eq!(loaded.screen_clut[9], [0xAAAA, 0xBBBB, 0xCCCC]);
+    let entry9 = ctable + 8 + 9 * 8;
+    assert_eq!(loaded.memory.read_u16_be(entry9), Some(9));
+    assert_eq!(loaded.memory.read_u16_be(entry9 + 2), Some(0xAAAA));
+    assert_eq!(loaded.memory.read_u16_be(entry9 + 4), Some(0xBBBB));
+    assert_eq!(loaded.memory.read_u16_be(entry9 + 6), Some(0xCCCC));
+
+    // Partially unmapped table (request 10 entries when only 6 are mapped) must fail atomically.
+    let clut_snapshot = *loaded.screen_clut;
+    loaded.cpu.gpr[3] = 0;
+    loaded.cpu.gpr[4] = 9;
+    loaded.cpu.gpr[5] = table;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::SetEntries);
+    assert_eq!(*loaded.screen_clut, clut_snapshot);
 }

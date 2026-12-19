@@ -203,9 +203,9 @@ fn input_trace_text_bytes(value: &str) -> String {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditSelection {
-    Caret,
-    Extend,
-    Word,
+    Caret(u32),
+    Extend(u32),
+    Click(u32),
 }
 
 impl super::TrapDispatcher {
@@ -762,6 +762,12 @@ impl super::TrapDispatcher {
         let mut offset = 2u32;
         for current_item in 1..=max_index + 1 {
             let item_handle_addr = ditl_ptr + offset;
+            // The requested item's own data length does not matter. SetDItem
+            // can retype a data-less userItem as a picture or icon, which a
+            // payload check would reject.
+            if current_item == item_no {
+                return Some(item_handle_addr);
+            }
             offset += 4; // itmhand
             offset += 8; // itmr
             let item_type = bus.read_byte(ditl_ptr + offset);
@@ -771,9 +777,6 @@ impl super::TrapDispatcher {
             let remaining = ditl_len.saturating_sub(offset);
             let payload_len = Self::ditl_item_payload_len(base_type, data_len_byte, remaining)?;
             let padded = (payload_len + 1) & !1;
-            if current_item == item_no {
-                return Some(item_handle_addr);
-            }
             offset += padded;
         }
 
@@ -1005,7 +1008,7 @@ impl super::TrapDispatcher {
         for offset in (0..Self::TE_REC_MIN_SIZE).step_by(4) {
             bus.write_long(te_ptr + offset, 0);
         }
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         if handle == 0 {
             return 0;
         }
@@ -1014,7 +1017,7 @@ impl super::TrapDispatcher {
     }
 
     pub(super) fn allocate_handle_with_data(bus: &mut MacMemoryBus, size: u32) -> u32 {
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         if handle == 0 {
             return 0;
         }
@@ -2414,7 +2417,7 @@ impl super::TrapDispatcher {
 
         let metrics = get_font_metrics(self.tx_font, Self::font_lookup_size(self.tx_size));
         let line_height = metrics.ascent + metrics.descent + metrics.leading;
-        let h_text = bus.alloc(4);
+        let h_text = bus.alloc_master_pointer();
         if h_text != 0 {
             bus.write_long(h_text, 0);
         }
@@ -3769,7 +3772,7 @@ impl super::TrapDispatcher {
             let item_handle = match base_type {
                 DIALOG_ITEM_STATIC_TEXT | DIALOG_ITEM_EDIT_TEXT => {
                     let text_bytes = encode_mac_roman_lossy(&item.text);
-                    let handle = bus.alloc(4);
+                    let handle = bus.alloc_master_pointer();
                     let text_ptr = if text_bytes.is_empty() {
                         0
                     } else {
@@ -3807,7 +3810,7 @@ impl super::TrapDispatcher {
                         let title_len = bus.read_byte(cntl_ptr + 22) as usize;
                         let title = bus.read_bytes(cntl_ptr + 23, title_len.min(255));
                         let ctrl_ptr = bus.alloc(296);
-                        let handle = bus.alloc(4);
+                        let handle = bus.alloc_master_pointer();
                         bus.write_long(handle, ctrl_ptr);
                         self.initialize_control_record(
                             bus,
@@ -3867,7 +3870,7 @@ impl super::TrapDispatcher {
             .copied()
             .unwrap_or(0);
         let ctrl_ptr = bus.alloc(296);
-        let handle = bus.alloc(4);
+        let handle = bus.alloc_master_pointer();
         if ctrl_ptr == 0 || handle == 0 {
             return 0;
         }
@@ -4038,7 +4041,7 @@ impl super::TrapDispatcher {
         let mut items_handle =
             bus.read_long(dialog_ptr + crate::dialog_manager::DIALOG_ITEMS_OFFSET);
         if items_handle == 0 {
-            items_handle = bus.alloc(4);
+            items_handle = bus.alloc_master_pointer();
             let empty_ditl_ptr = bus.alloc(2);
             bus.write_word(empty_ditl_ptr, 0xFFFF);
             bus.write_long(items_handle, empty_ditl_ptr);
@@ -4342,7 +4345,7 @@ impl super::TrapDispatcher {
         let items = Self::parse_ditl(bus, ditl_data, ditl_len);
 
         let items_handle = {
-            let handle = bus.alloc(4);
+            let handle = bus.alloc_master_pointer();
             bus.write_long(handle, ditl_data);
             Self::duplicate_handle_data(bus, handle)
         };
@@ -4759,7 +4762,7 @@ impl super::TrapDispatcher {
         }
 
         let data_ptr = bus.read_long(handle);
-        let new_handle = bus.alloc(4);
+        let new_handle = bus.alloc_master_pointer();
         if data_ptr == 0 {
             bus.write_long(new_handle, 0);
             return new_handle;
@@ -5155,9 +5158,17 @@ impl super::TrapDispatcher {
             && self.te_wrap_lines(font, self.tx_face as u8, size, &text, width).len() <= 1
     }
 
-    fn apply_modal_edit_key(tracking: &mut DialogTrackingState, key: u8) {
+    // Only a change to the field should trigger an editText item hit.
+    fn apply_modal_edit_key(
+        bus: &mut MacMemoryBus,
+        tracking: &mut DialogTrackingState,
+        key: u8,
+        command: bool,
+    ) -> bool {
+        use crate::memory::globals::addr;
+
         let Some(item) = tracking.items.get_mut((tracking.edit_item - 1) as usize) else {
-            return;
+            return false;
         };
         let text = encode_mac_roman_lossy(&tracking.edit_text);
         // A freshly focused field starts with its contents selected. After
@@ -5172,7 +5183,37 @@ impl super::TrapDispatcher {
             0x1F => text.len(),
             _ => {
                 let mut buffer = crate::text_edit::TextEditBuffer::new(text, start, end);
-                buffer.apply_key(key);
+                // Use the same guest TextEdit scrap as TECut, TECopy and TEPaste.
+                match (command, key.to_ascii_lowercase()) {
+                    (true, b'c' | b'x') => {
+                        // A collapsed selection clears the TE scrap on Mac OS 8.1.
+                        Self::te_set_scrap_bytes(bus, buffer.selected_text());
+                        if key.eq_ignore_ascii_case(&b'c') || !buffer.delete_selection() {
+                            return false;
+                        }
+                    }
+                    (true, b'v') => {
+                        let len = bus.read_word(addr::TE_SCRP_LENGTH) as usize;
+                        if len == 0 {
+                            // An empty paste still replaces the selection on Mac OS 8.1.
+                            if !buffer.delete_selection() {
+                                return false;
+                            }
+                        } else {
+                            let handle = bus.read_long(addr::TE_SCRP_HANDLE);
+                            if handle == 0 || bus.read_long(handle) == 0 {
+                                return false;
+                            }
+                            let retained = buffer.text().len() - buffer.selected_text().len();
+                            if retained + len > i16::MAX as usize {
+                                return false;
+                            }
+                            buffer.replace_selection(&bus.read_bytes(bus.read_long(handle), len));
+                        }
+                    }
+                    (true, _) => return false,
+                    (false, _) => buffer.apply_key(key),
+                }
                 tracking.edit_text = decode_mac_roman(buffer.text());
                 buffer.selection().start
             }
@@ -5182,6 +5223,7 @@ impl super::TrapDispatcher {
         let caret = caret.min(i16::MAX as usize) as i16;
         item.sel_start = caret;
         item.sel_end = caret;
+        true
     }
 
     fn textedit_key_result(
@@ -5293,6 +5335,9 @@ impl super::TrapDispatcher {
 
     fn modal_word_bounds(&self, bus: &MacMemoryBus, handle: u32, pos: usize) -> (u16, u16) {
         let text = Self::te_text_bytes(bus, handle);
+        // A click past the text hits the end caret. For a double-click,
+        // Roman TextEdit selects the word containing the last character.
+        let pos = pos.min(text.len().saturating_sub(1));
         // Classic TextEdit selects a contiguous run of spaces as one word.
         if text.get(pos) == Some(&b' ') {
             let mut start = pos;
@@ -5308,8 +5353,15 @@ impl super::TrapDispatcher {
         // Roman TextEdit joins letters across a single apostrophe, hyphen
         // or period. Between digits, a comma replaces the hyphen in that set.
         let (start, end) = Self::te_word_bounds_in_text(&text, pos);
-        // MacRoman bullet, ellipsis, en dash and em dash separate words.
-        let is_separator = |b: u8| matches!(b, 0xA5 | 0xC9 | 0xD0 | 0xD1);
+        // MacRoman currency signs, legal symbols, math symbols and punctuation separate words.
+        // A right single quote also acts as an apostrophe between letters or digits.
+        let is_separator = |b: u8| {
+            matches!(
+                b,
+                0xA0..=0xA6 | 0xA8..=0xAD | 0xB0..=0xBD | 0xC0..=0xC9
+                    | 0xD0..=0xD7 | 0xDA..=0xDD | 0xE0..=0xE4 | 0xF0
+            )
+        };
         let letter = |b: u8| b.is_ascii_alphabetic() || (!b.is_ascii() && !is_separator(b));
         let mut left = start as usize;
         for i in left..end as usize {
@@ -5318,13 +5370,33 @@ impl super::TrapDispatcher {
             }
             if i > left && i + 1 < end as usize {
                 let (prev, next) = (text[i - 1], text[i + 1]);
-                if (matches!(text[i], b'\'' | b'-' | b'.') && letter(prev) && letter(next))
-                    || (matches!(text[i], b'\'' | b',' | b'.')
+                if (matches!(text[i], b'\'' | 0xD5 | b'-' | b'.') && letter(prev) && letter(next))
+                    || (matches!(text[i], b'\'' | 0xD5 | b',' | b'.')
                         && prev.is_ascii_digit()
                         && next.is_ascii_digit())
                 {
                     continue;
                 }
+            }
+            // Percent, cent (¢) and per mille (‰) signs end the preceding number,
+            // even when more digits follow ("12%34").
+            if matches!(text[i], b'%' | 0xA2 | 0xE4) && i > left && text[i - 1].is_ascii_digit() {
+                if pos <= i {
+                    return (left as u16, (i + 1) as u16);
+                }
+                left = i + 1;
+                continue;
+            }
+            // MacRoman currency prefixes ($, £, ¥, ¤) and a leading dot start a word
+            // before a digit. Internal periods joined above.
+            if matches!(text[i], b'$' | 0xA3 | 0xB4 | 0xDB | b'.')
+                && text.get(i + 1).is_some_and(u8::is_ascii_digit)
+            {
+                if pos < i {
+                    return (left as u16, i as u16);
+                }
+                left = i;
+                continue;
             }
             if i == pos {
                 return (i as u16, (i + 1) as u16);
@@ -5343,20 +5415,18 @@ impl super::TrapDispatcher {
         click: ModalEditClick,
     ) -> bool {
         let limit = bus.read_long(crate::memory::globals::addr::DOUBLE_TIME);
-        if self.modal_edit_click.take().is_some_and(|last| {
+        // Roman TextEdit keeps selecting words on subsequent rapid clicks.
+        let is_double = self.modal_edit_click.as_ref().is_some_and(|last| {
             last.dialog == click.dialog
                 && last.item == click.item
-                && last.point.0.abs_diff(click.point.0) <= 3
-                && last.point.1.abs_diff(click.point.1) <= 3
+                && last.caret == click.caret
                 && click.when.wrapping_sub(last.when) <= limit
-        }) {
-            return true;
-        }
+        });
         self.modal_edit_click = Some(click);
-        false
+        is_double
     }
 
-    /// Return the fixed end of a mouse selection before its offsets are sorted.
+    /// Return the drag anchor and, for word selection, the original word end.
     fn activate_dialog_edit_item<C: CpuOps>(
         &mut self,
         bus: &mut MacMemoryBus,
@@ -5365,7 +5435,7 @@ impl super::TrapDispatcher {
         items: &mut [DialogItem],
         edit_item: i16,
         click: Option<((i16, i16), EditSelection)>,
-    ) -> Option<i16> {
+    ) -> Option<(i16, Option<i16>)> {
         if edit_item <= 0 {
             return None;
         }
@@ -5392,11 +5462,27 @@ impl super::TrapDispatcher {
         let mut drag_anchor = None;
         if let Some((point, selection)) = click {
             // Hit-test after binding the shared TERecord to the clicked field.
-            let caret = self.te_hit_test(bus, text_handle, point, selection == EditSelection::Word);
+            // TextEdit compares insertion offsets, so clicks on opposite sides
+            // of a caret can match even when several pixels apart.
+            let caret = self.te_point_to_char(bus, text_handle, point);
+            // Shift changes how this press selects text, but its offset and
+            // time still count toward the next ordinary double-click.
+            let (when, extend, allow_word) = match selection {
+                EditSelection::Click(when) => (when, false, true),
+                EditSelection::Extend(when) => (when, true, false),
+                EditSelection::Caret(when) => (when, false, false),
+            };
+            let word = self.modal_edit_click_is_double(bus, ModalEditClick {
+                dialog: dialog_ptr,
+                item: edit_item,
+                caret,
+                when,
+            }) && allow_word;
             // As in TEClick, Shift keeps the opposite end of the selection fixed.
-            let anchor = if selection == EditSelection::Extend {
+            let anchor = if extend {
                 let start = bus.read_word(te_ptr + Self::TE_SEL_START_OFFSET) as i16;
-                if caret < start {
+                // A Shift-click at the left edge keeps the right edge fixed.
+                if caret <= start {
                     bus.read_word(te_ptr + Self::TE_SEL_END_OFFSET) as i16
                 } else {
                     start
@@ -5404,15 +5490,16 @@ impl super::TrapDispatcher {
             } else {
                 caret
             };
-            if selection == EditSelection::Word {
-                let (start, end) = self.modal_word_bounds(bus, text_handle, caret as usize);
+            if word {
+                let glyph = self.te_hit_test(bus, text_handle, point, true);
+                let (start, end) = self.modal_word_bounds(bus, text_handle, glyph as usize);
                 item.sel_start = start as i16;
                 item.sel_end = end as i16;
-                drag_anchor = Some(item.sel_start);
+                drag_anchor = Some((item.sel_start, Some(item.sel_end)));
             } else {
                 item.sel_start = caret.min(anchor);
                 item.sel_end = caret.max(anchor);
-                drag_anchor = Some(anchor);
+                drag_anchor = Some((anchor, None));
             }
             bus.write_word(te_ptr + Self::TE_SEL_START_OFFSET, item.sel_start as u16);
             bus.write_word(te_ptr + Self::TE_SEL_END_OFFSET, item.sel_end as u16);
@@ -5681,7 +5768,7 @@ impl super::TrapDispatcher {
         for offset in 0..byte_size {
             bus.write_byte(table_ptr + offset, bus.read_byte(resource_ptr + offset));
         }
-        let table_handle = bus.alloc(4);
+        let table_handle = bus.alloc_master_pointer();
         bus.write_long(table_handle, table_ptr);
         Some(table_handle)
     }
@@ -7685,146 +7772,18 @@ impl super::TrapDispatcher {
                         selected, enabled, inactive,
                     );
                 }
-                7 => {
-                    if let Some(ctrl_handle) =
-                        self.dialog_control_handle_for_item(dialog_ptr, item_num)
-                    {
-                        let ctrl_ptr = bus.read_long(ctrl_handle);
-                        // The queued application CDEF owns this control's drawing.
-                        // An opaque button fallback here erases content beneath
-                        // frame controls before their guest drawing runs.
-                        if self.control_uses_application_def_proc(bus, ctrl_ptr) {
-                            continue;
-                        }
-                        let (proc_id_ctrl, use_window_font) =
-                            crate::control_manager::standard_control_kind(
-                                self.control_manager.proc_id(ctrl_ptr),
-                            );
-                        let value = self
-                            .dialog_control_values
-                            .get(&(dialog_ptr, item_num))
-                            .copied()
-                            .unwrap_or_else(|| bus.read_word(ctrl_ptr + 18) as i16);
-                        let min = bus.read_word(ctrl_ptr + 20) as i16;
-                        let max = bus.read_word(ctrl_ptr + 22) as i16;
-                        let hilite = bus.read_byte(ctrl_ptr + 17);
-                        let title_bytes = Self::control_title_bytes(bus, ctrl_ptr);
-                        let title = decode_mac_roman(&title_bytes);
-                        let standard_title = if use_window_font { "" } else { &title };
-
-                        match proc_id_ctrl {
-                            0 => self.draw_button_with_enabled(
-                                bus,
-                                abs_top,
-                                abs_left,
-                                abs_bottom,
-                                abs_right,
-                                standard_title,
-                                auto_default_outline && item_num == default_item,
-                                enabled,
-                            ),
-                            1 => self.draw_checkbox_with_enabled_and_inactive(
-                                bus,
-                                dialog_ptr,
-                                abs_top,
-                                abs_left,
-                                abs_bottom,
-                                abs_right,
-                                standard_title,
-                                value != 0,
-                                enabled,
-                                hilite == 255,
-                            ),
-                            2 => self.draw_radio_with_enabled_and_inactive(
-                                bus,
-                                dialog_ptr,
-                                abs_top,
-                                abs_left,
-                                abs_bottom,
-                                abs_right,
-                                standard_title,
-                                value != 0,
-                                enabled,
-                                hilite == 255,
-                            ),
-                            16 => self.draw_scroll_bar(
-                                bus, abs_top, abs_left, abs_bottom, abs_right, value, min, max,
-                                hilite,
-                            ),
-                            proc_id if Self::is_popup_menu_proc_id(proc_id) => {
-                                let menu_id = self.popup_control_menu_id(bus, ctrl_ptr, min);
-                                let selected = value.max(1) as usize;
-                                let item_title = self.popup_menu_item_title(bus, menu_id, selected);
-                                let title_width = self.popup_control_title_width(ctrl_ptr, max);
-                                let (draw_top, draw_left, draw_bottom, draw_right) = self
-                                    .popup_control_box_rect(
-                                        bus,
-                                        abs_top,
-                                        abs_left,
-                                        abs_bottom,
-                                        abs_right,
-                                        menu_id,
-                                        title_width,
-                                        proc_id,
-                                    );
-                                self.draw_popup_control_label(
-                                    bus,
-                                    abs_top,
-                                    abs_left,
-                                    abs_bottom,
-                                    draw_left,
-                                    &title,
-                                    enabled && hilite != 255,
-                                );
-                                self.draw_popup_control_with_state(
-                                    bus,
-                                    draw_top,
-                                    draw_left,
-                                    draw_bottom,
-                                    draw_right,
-                                    &item_title.unwrap_or_default(),
-                                    enabled && hilite != 255,
-                                    hilite == 1,
-                                );
-                            }
-                            // For controls with custom/unhandled CDEFs (e.g. proc_id 16000),
-                            // render button fallback chrome with the control title so
-                            // dialog buttons remain functional and visible.
-                            _ => {
-                                self.draw_button_with_enabled(
-                                    bus,
-                                    abs_top,
-                                    abs_left,
-                                    abs_bottom,
-                                    abs_right,
-                                    &title,
-                                    auto_default_outline && item_num == default_item,
-                                    enabled,
-                                );
-                            }
-                        }
-                        if use_window_font {
-                            self.draw_window_font_control_title(
-                                bus,
-                                dialog_ptr,
-                                proc_id_ctrl,
-                                (abs_top, abs_left, abs_bottom, abs_right),
-                                &title_bytes,
-                                !enabled || hilite == 255,
-                            );
-                        }
-                    } else {
-                        self.draw_button_with_enabled(
-                            bus,
-                            abs_top,
-                            abs_left,
-                            abs_bottom,
-                            abs_right,
-                            "",
-                            auto_default_outline && item_num == default_item,
-                            enabled,
-                        );
-                    }
+                DIALOG_ITEM_RESOURCE_CONTROL => {
+                    self.draw_dialog_resource_control_item(
+                        bus,
+                        dialog_ptr,
+                        bounds,
+                        item_num,
+                        default_item,
+                        auto_default_outline,
+                        enabled,
+                        (abs_top, abs_left, abs_bottom, abs_right),
+                        false,
+                    );
                 }
                 _ => {}
             }
@@ -7978,163 +7937,17 @@ impl super::TrapDispatcher {
                     );
                 }
                 DIALOG_ITEM_RESOURCE_CONTROL => {
-                    if let Some(ctrl_handle) =
-                        self.dialog_control_handle_for_item(dialog_ptr, item_num)
-                    {
-                        let ctrl_ptr = bus.read_long(ctrl_handle);
-                        // The queued application CDEF owns this control's drawing.
-                        // An opaque button fallback here erases content beneath
-                        // frame controls before their guest drawing runs.
-                        if self.control_uses_application_def_proc(bus, ctrl_ptr) {
-                            continue;
-                        }
-                        let (proc_id_ctrl, use_window_font) =
-                            crate::control_manager::standard_control_kind(
-                                self.control_manager.proc_id(ctrl_ptr),
-                            );
-                        let value = self
-                            .dialog_control_values
-                            .get(&(dialog_ptr, item_num))
-                            .copied()
-                            .unwrap_or_else(|| bus.read_word(ctrl_ptr + 18) as i16);
-                        let min = bus.read_word(ctrl_ptr + 20) as i16;
-                        let max = bus.read_word(ctrl_ptr + 22) as i16;
-                        let hilite = bus.read_byte(ctrl_ptr + 17);
-                        let title_bytes = Self::control_title_bytes(bus, ctrl_ptr);
-                        let title = decode_mac_roman(&title_bytes);
-                        let standard_title = if use_window_font { "" } else { &title };
-                        match proc_id_ctrl {
-                            0 => self.draw_button_with_enabled(
-                                bus,
-                                abs_top,
-                                abs_left,
-                                abs_bottom,
-                                abs_right,
-                                standard_title,
-                                auto_default_outline && item_num == default_item,
-                                enabled,
-                            ),
-                            1 => {
-                                if !title.is_empty() {
-                                    self.fill_dialog_content_rect(
-                                        bus,
-                                        dialog_ptr,
-                                        bounds,
-                                        (abs_top, abs_left, abs_bottom, abs_right),
-                                    );
-                                }
-                                self.draw_checkbox_with_enabled_and_inactive(
-                                    bus,
-                                    dialog_ptr,
-                                    abs_top,
-                                    abs_left,
-                                    abs_bottom,
-                                    abs_right,
-                                    standard_title,
-                                    value != 0,
-                                    enabled,
-                                    hilite == 255,
-                                )
-                            }
-                            2 => {
-                                if !title.is_empty() {
-                                    self.fill_dialog_content_rect(
-                                        bus,
-                                        dialog_ptr,
-                                        bounds,
-                                        (abs_top, abs_left, abs_bottom, abs_right),
-                                    );
-                                }
-                                self.draw_radio_with_enabled_and_inactive(
-                                    bus,
-                                    dialog_ptr,
-                                    abs_top,
-                                    abs_left,
-                                    abs_bottom,
-                                    abs_right,
-                                    standard_title,
-                                    value != 0,
-                                    enabled,
-                                    hilite == 255,
-                                )
-                            }
-                            16 => self.draw_scroll_bar(
-                                bus, abs_top, abs_left, abs_bottom, abs_right, value, min, max,
-                                hilite,
-                            ),
-                            proc_id if Self::is_popup_menu_proc_id(proc_id) => {
-                                let menu_id = self.popup_control_menu_id(bus, ctrl_ptr, min);
-                                let selected = value.max(1) as usize;
-                                let item_title = self.popup_menu_item_title(bus, menu_id, selected);
-                                let title_width = self.popup_control_title_width(ctrl_ptr, max);
-                                let (draw_top, draw_left, draw_bottom, draw_right) = self
-                                    .popup_control_box_rect(
-                                        bus,
-                                        abs_top,
-                                        abs_left,
-                                        abs_bottom,
-                                        abs_right,
-                                        menu_id,
-                                        title_width,
-                                        proc_id,
-                                    );
-                                self.draw_popup_control_label(
-                                    bus,
-                                    abs_top,
-                                    abs_left,
-                                    abs_bottom,
-                                    draw_left,
-                                    &title,
-                                    enabled && hilite != 255,
-                                );
-                                self.draw_popup_control_with_state(
-                                    bus,
-                                    draw_top,
-                                    draw_left,
-                                    draw_bottom,
-                                    draw_right,
-                                    &item_title.unwrap_or_default(),
-                                    enabled && hilite != 255,
-                                    hilite == 1,
-                                );
-                            }
-                            // For controls with custom/unhandled CDEFs (e.g. proc_id 16000),
-                            // render button fallback chrome with the control title.
-                            _ => {
-                                self.draw_button_with_enabled(
-                                    bus,
-                                    abs_top,
-                                    abs_left,
-                                    abs_bottom,
-                                    abs_right,
-                                    &title,
-                                    auto_default_outline && item_num == default_item,
-                                    enabled,
-                                );
-                            }
-                        }
-                        if use_window_font {
-                            self.draw_window_font_control_title(
-                                bus,
-                                dialog_ptr,
-                                proc_id_ctrl,
-                                (abs_top, abs_left, abs_bottom, abs_right),
-                                &title_bytes,
-                                !enabled || hilite == 255,
-                            );
-                        }
-                    } else {
-                        self.draw_button_with_enabled(
-                            bus,
-                            abs_top,
-                            abs_left,
-                            abs_bottom,
-                            abs_right,
-                            "",
-                            auto_default_outline && item_num == default_item,
-                            enabled,
-                        );
-                    }
+                    self.draw_dialog_resource_control_item(
+                        bus,
+                        dialog_ptr,
+                        bounds,
+                        item_num,
+                        default_item,
+                        auto_default_outline,
+                        enabled,
+                        (abs_top, abs_left, abs_bottom, abs_right),
+                        true,
+                    );
                 }
                 8 => {
                     let style = self.dialog_item_text_style(bus, dialog_ptr, i);
@@ -8235,6 +8048,278 @@ impl super::TrapDispatcher {
         if let Some(tracking) = self.dialog_tracking.as_mut() {
             tracking.rendered_pixels = rendered;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dialog_resource_control_item(
+        &self,
+        bus: &mut MacMemoryBus,
+        dialog_ptr: u32,
+        bounds: (i16, i16, i16, i16),
+        item_num: i16,
+        default_item: i16,
+        auto_default_outline: bool,
+        enabled: bool,
+        rect: (i16, i16, i16, i16),
+        erase_labeled_toggle_bg: bool,
+    ) {
+        let (abs_top, abs_left, abs_bottom, abs_right) = rect;
+        if let Some(ctrl_handle) = self.dialog_control_handle_for_item(dialog_ptr, item_num) {
+            let ctrl_ptr = bus.read_long(ctrl_handle);
+            // The queued application CDEF owns this control's drawing.
+            // An opaque button fallback here erases content beneath
+            // frame controls before their guest drawing runs.
+            if self.control_uses_application_def_proc(bus, ctrl_ptr) {
+                return;
+            }
+            let (proc_id_ctrl, use_window_font) = crate::control_manager::standard_control_kind(
+                self.control_manager.proc_id(ctrl_ptr),
+            );
+            let value = self
+                .dialog_control_values
+                .get(&(dialog_ptr, item_num))
+                .copied()
+                .unwrap_or_else(|| bus.read_word(ctrl_ptr + 18) as i16);
+            let min = bus.read_word(ctrl_ptr + 20) as i16;
+            let max = bus.read_word(ctrl_ptr + 22) as i16;
+            let hilite = bus.read_byte(ctrl_ptr + 17);
+            let title_bytes = Self::control_title_bytes(bus, ctrl_ptr);
+            let title = decode_mac_roman(&title_bytes);
+            let standard_title = if use_window_font { "" } else { &title };
+
+            match proc_id_ctrl {
+                0 => self.draw_button_with_enabled(
+                    bus,
+                    abs_top,
+                    abs_left,
+                    abs_bottom,
+                    abs_right,
+                    standard_title,
+                    auto_default_outline && item_num == default_item,
+                    enabled,
+                ),
+                1 => {
+                    if erase_labeled_toggle_bg && !title.is_empty() {
+                        self.fill_dialog_content_rect(bus, dialog_ptr, bounds, rect);
+                    }
+                    self.draw_checkbox_with_enabled_and_inactive(
+                        bus,
+                        dialog_ptr,
+                        abs_top,
+                        abs_left,
+                        abs_bottom,
+                        abs_right,
+                        standard_title,
+                        value != 0,
+                        enabled,
+                        hilite == 255,
+                    )
+                }
+                2 => {
+                    if erase_labeled_toggle_bg && !title.is_empty() {
+                        self.fill_dialog_content_rect(bus, dialog_ptr, bounds, rect);
+                    }
+                    self.draw_radio_with_enabled_and_inactive(
+                        bus,
+                        dialog_ptr,
+                        abs_top,
+                        abs_left,
+                        abs_bottom,
+                        abs_right,
+                        standard_title,
+                        value != 0,
+                        enabled,
+                        hilite == 255,
+                    )
+                }
+                16 => self.draw_scroll_bar(
+                    bus, abs_top, abs_left, abs_bottom, abs_right, value, min, max, hilite,
+                ),
+                proc_id if Self::is_popup_menu_proc_id(proc_id) => {
+                    let menu_id = self.popup_control_menu_id(bus, ctrl_ptr, min);
+                    let selected = value.max(1) as usize;
+                    let item_title = self.popup_menu_item_title(bus, menu_id, selected);
+                    let title_width = self.popup_control_title_width(ctrl_ptr, max);
+                    let (draw_top, draw_left, draw_bottom, draw_right) = self
+                        .popup_control_box_rect(
+                            bus,
+                            abs_top,
+                            abs_left,
+                            abs_bottom,
+                            abs_right,
+                            menu_id,
+                            title_width,
+                            proc_id,
+                        );
+                    self.draw_popup_control_label(
+                        bus,
+                        abs_top,
+                        abs_left,
+                        abs_bottom,
+                        draw_left,
+                        &title,
+                        enabled && hilite != 255,
+                    );
+                    self.draw_popup_control_with_state(
+                        bus,
+                        draw_top,
+                        draw_left,
+                        draw_bottom,
+                        draw_right,
+                        &item_title.unwrap_or_default(),
+                        enabled && hilite != 255,
+                        hilite == 1,
+                    );
+                }
+                // For controls with custom/unhandled CDEFs (e.g. proc_id 16000),
+                // render button fallback chrome with the control title so
+                // dialog buttons remain functional and visible.
+                _ => {
+                    self.draw_button_with_enabled(
+                        bus,
+                        abs_top,
+                        abs_left,
+                        abs_bottom,
+                        abs_right,
+                        &title,
+                        auto_default_outline && item_num == default_item,
+                        enabled,
+                    );
+                }
+            }
+            if use_window_font {
+                self.draw_window_font_control_title(
+                    bus,
+                    dialog_ptr,
+                    proc_id_ctrl,
+                    rect,
+                    &title_bytes,
+                    !enabled || hilite == 255,
+                );
+            }
+        } else {
+            self.draw_button_with_enabled(
+                bus,
+                abs_top,
+                abs_left,
+                abs_bottom,
+                abs_right,
+                "",
+                auto_default_outline && item_num == default_item,
+                enabled,
+            );
+        }
+    }
+
+    fn flush_and_persist_modal_dialog_tracking(&mut self, bus: &mut MacMemoryBus) {
+        let (dlg_ptr, edit_item, edit_text, items) = {
+            let tracking = self.dialog_tracking.as_mut().unwrap();
+            Self::sync_tracking_active_edit_item(tracking);
+            (
+                tracking.dialog_ptr,
+                tracking.edit_item,
+                tracking.edit_text.clone(),
+                tracking.items.clone(),
+            )
+        };
+        self.flush_dialog_edit_item_texts(bus, dlg_ptr, &items, edit_item, &edit_text);
+        let saved = self.dialog_tracking.take().unwrap();
+        self.persist_visible_dialog_snapshot(bus, &saved);
+        self.dialog_saved_pixels
+            .insert(saved.dialog_ptr, saved.saved_pixels);
+    }
+
+    fn sync_dialog_item_visibility_rect_to_guest(
+        &mut self,
+        bus: &mut MacMemoryBus,
+        dialog_ptr: u32,
+        item_no: i16,
+        item_index: Option<usize>,
+        rect: (i16, i16, i16, i16),
+    ) {
+        if let Some(item_handle_addr) = Self::dialog_item_handle_addr(bus, dialog_ptr, item_no) {
+            bus.write_word(
+                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 2,
+                rect.1 as u16,
+            );
+            bus.write_word(
+                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 6,
+                rect.3 as u16,
+            );
+        }
+        if let Some(ctrl_handle) = self.dialog_control_handle_for_item(dialog_ptr, item_no) {
+            let ctrl_ptr = bus.read_long(ctrl_handle);
+            if ctrl_ptr != 0 {
+                bus.write_word(ctrl_ptr + 8, rect.0 as u16);
+                bus.write_word(ctrl_ptr + 10, rect.1 as u16);
+                bus.write_word(ctrl_ptr + 12, rect.2 as u16);
+                bus.write_word(ctrl_ptr + 14, rect.3 as u16);
+            }
+        }
+        if let Some(tracking) = self.dialog_tracking.as_mut() {
+            if tracking.dialog_ptr == dialog_ptr {
+                if let Some(idx) = item_index {
+                    if idx < tracking.items.len() {
+                        tracking.items[idx].rect = rect;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_move_or_size_dialog_item(
+        &mut self,
+        bus: &mut MacMemoryBus,
+        dialog_ptr: u32,
+        item_no: i16,
+        item_number: usize,
+        compute_rect: impl FnOnce((i16, i16, i16, i16)) -> (i16, i16, i16, i16),
+    ) -> i16 {
+        let item_exists = self
+            .dialog_items
+            .get(&dialog_ptr)
+            .and_then(|items| crate::dialog_manager::get_item_at_1_indexed(items, item_number))
+            .map(|item| item.rect);
+        let Some(current_rect) = item_exists else {
+            return crate::dialog_manager::DIALOG_PARAM_ERR;
+        };
+        let new_rect = compute_rect(current_rect);
+        if let Some(items) = self.dialog_items.get_mut(&dialog_ptr) {
+            if let Some(item) =
+                crate::dialog_manager::get_item_at_1_indexed_mut(items, item_number)
+            {
+                item.rect = new_rect;
+            }
+        }
+        if let Some(item_handle_addr) = Self::dialog_item_handle_addr(bus, dialog_ptr, item_no) {
+            bus.write_word(
+                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET,
+                new_rect.0 as u16,
+            );
+            bus.write_word(
+                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 2,
+                new_rect.1 as u16,
+            );
+            bus.write_word(
+                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 4,
+                new_rect.2 as u16,
+            );
+            bus.write_word(
+                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 6,
+                new_rect.3 as u16,
+            );
+        }
+        let handle = Self::dialog_item_handle(bus, dialog_ptr, item_no);
+        if handle != 0 {
+            let ctrl_ptr = bus.read_long(handle);
+            if ctrl_ptr != 0 {
+                bus.write_word(ctrl_ptr + 8, new_rect.0 as u16);
+                bus.write_word(ctrl_ptr + 10, new_rect.1 as u16);
+                bus.write_word(ctrl_ptr + 12, new_rect.2 as u16);
+                bus.write_word(ctrl_ptr + 14, new_rect.3 as u16);
+            }
+        }
+        crate::dialog_manager::DIALOG_NO_ERR
     }
 
     fn persist_visible_dialog_snapshot(
@@ -11637,7 +11722,8 @@ impl super::TrapDispatcher {
         }
         let pos = drag.release.unwrap_or_else(|| self.input_state.mouse_position());
         if pos != drag.last {
-            self.modal_edit_click = None;
+            // Roman TextEdit compares the next press with the original mouseDown,
+            // even if dragging moved the selection before mouseUp.
             let handle = bus.read_long(drag.dialog + crate::dialog_manager::DIALOG_TEXT_HANDLE_OFFSET);
             let te = Self::te_record_ptr(bus, handle);
             if te == 0 {
@@ -12315,7 +12401,7 @@ impl super::TrapDispatcher {
                     let items_handle = if let Some((_, ditl_handle_ptr)) =
                         self.find_or_load_resource_any(bus, *b"DITL", items_id)
                     {
-                        let handle = bus.alloc(4);
+                        let handle = bus.alloc_master_pointer();
                         bus.write_long(handle, ditl_handle_ptr);
                         Self::duplicate_handle_data(bus, handle)
                     } else {
@@ -13130,7 +13216,7 @@ impl super::TrapDispatcher {
                             for (j, &b) in s.iter().enumerate() {
                                 bus.write_byte(data_ptr + 1 + j as u32, b);
                             }
-                            let handle = bus.alloc(4);
+                            let handle = bus.alloc_master_pointer();
                             if handle != 0 {
                                 bus.write_long(handle, data_ptr);
                                 bus.write_long(addr::DA_STRINGS + i as u32 * 4, handle);
@@ -13261,7 +13347,7 @@ impl super::TrapDispatcher {
                                 crate::dialog_manager::dialog_item_control_proc_id(base_type)
                                     .unwrap_or(0);
                             self.control_manager.set_proc_id(ctrl_rec, proc_id);
-                            let handle = bus.alloc(4);
+                            let handle = bus.alloc_master_pointer();
                             bus.write_long(handle, ctrl_rec);
                             self.control_manager.associate_handle(handle, ctrl_rec);
                             bus.write_long(params.handle_ptr(), handle);
@@ -13982,7 +14068,9 @@ impl super::TrapDispatcher {
                             e.where_v = self.input_state.mouse_position().0;
                             e.where_h = self.input_state.mouse_position().1;
                         }
-                        if matches!(e.what, 3 | 5) || (e.what == 1 && e.modifiers & 0x0200 != 0) {
+                        // Roman TextEdit compares mouseDown offsets and times even
+                        // when a key edits the text or moves the caret in between.
+                        if e.what == 1 && e.modifiers & 0x0200 != 0 {
                             self.modal_edit_click = None;
                         }
                         match e.what {
@@ -14165,15 +14253,11 @@ impl super::TrapDispatcher {
                                                 saved.edit_text = saved.items[(hit - 1) as usize].text.clone();
                                                 let point = global_to_dialog_local_point(bounds, e.where_v, e.where_h);
                                                 let selection = if extend {
-                                                    EditSelection::Extend
-                                                } else if e.modifiers & 0x0200 == 0
-                                                    && self.modal_edit_click_is_double(bus, ModalEditClick {
-                                                        dialog: dialog_ptr, item: hit, point, when: e.when,
-                                                    })
-                                                {
-                                                    EditSelection::Word
+                                                    EditSelection::Extend(e.when)
+                                                } else if e.modifiers & 0x0200 == 0 {
+                                                    EditSelection::Click(e.when)
                                                 } else {
-                                                    EditSelection::Caret
+                                                    EditSelection::Caret(e.when)
                                                 };
                                                 let drag_anchor = self.activate_dialog_edit_item(
                                                     bus, cpu, dialog_ptr, &mut saved.items, hit, Some((point, selection)),
@@ -14188,13 +14272,12 @@ impl super::TrapDispatcher {
                                                 self.dialog_saved_pixels
                                                     .insert(saved_dialog_ptr, saved.saved_pixels);
                                                 self.consume_or_retain_dialog_mouse_up(&e);
-                                                if let Some(anchor) = drag_anchor.filter(|_| self.pending_modal_dialog_mouse_up) {
-                                                    let field = &saved.items[(hit - 1) as usize];
+                                                if let Some((anchor, word_end)) = drag_anchor.filter(|_| self.pending_modal_dialog_mouse_up) {
                                                     self.modal_edit_drag = Some(super::dispatch::ModalEditDrag {
                                                         dialog: dialog_ptr,
                                                         item: hit,
                                                         anchor,
-                                                        word_end: (selection == EditSelection::Word).then_some(field.sel_end),
+                                                        word_end,
                                                         last: (e.where_v, e.where_h),
                                                         release: None,
                                                     });
@@ -14234,24 +14317,7 @@ impl super::TrapDispatcher {
                                                     .dialog_popup_candidate_items
                                                     .contains(&(dialog_ptr, hit)) =>
                                             {
-                                                let (dlg_ptr, edit_item, edit_text, items) = {
-                                                    let tracking =
-                                                        self.dialog_tracking.as_mut().unwrap();
-                                                    Self::sync_tracking_active_edit_item(tracking);
-                                                    (
-                                                        tracking.dialog_ptr,
-                                                        tracking.edit_item,
-                                                        tracking.edit_text.clone(),
-                                                        tracking.items.clone(),
-                                                    )
-                                                };
-                                                self.flush_dialog_edit_item_texts(
-                                                    bus, dlg_ptr, &items, edit_item, &edit_text,
-                                                );
-                                                let saved = self.dialog_tracking.take().unwrap();
-                                                self.persist_visible_dialog_snapshot(bus, &saved);
-                                                self.dialog_saved_pixels
-                                                    .insert(saved.dialog_ptr, saved.saved_pixels);
+                                                self.flush_and_persist_modal_dialog_tracking(bus);
                                                 self.consume_or_retain_dialog_mouse_up(&e);
                                                 if item_hit_ptr != 0 {
                                                     bus.write_word(item_hit_ptr, hit as u16);
@@ -14279,24 +14345,7 @@ impl super::TrapDispatcher {
                                                 },
                                             ) && self.input_state.mouse_button_pressed() =>
                                             {
-                                                let (dlg_ptr, edit_item, edit_text, items) = {
-                                                    let tracking =
-                                                        self.dialog_tracking.as_mut().unwrap();
-                                                    Self::sync_tracking_active_edit_item(tracking);
-                                                    (
-                                                        tracking.dialog_ptr,
-                                                        tracking.edit_item,
-                                                        tracking.edit_text.clone(),
-                                                        tracking.items.clone(),
-                                                    )
-                                                };
-                                                self.flush_dialog_edit_item_texts(
-                                                    bus, dlg_ptr, &items, edit_item, &edit_text,
-                                                );
-                                                let saved = self.dialog_tracking.take().unwrap();
-                                                self.persist_visible_dialog_snapshot(bus, &saved);
-                                                self.dialog_saved_pixels
-                                                    .insert(saved.dialog_ptr, saved.saved_pixels);
+                                                self.flush_and_persist_modal_dialog_tracking(bus);
                                                 if item_hit_ptr != 0 {
                                                     bus.write_word(item_hit_ptr, hit as u16);
                                                 }
@@ -14305,24 +14354,7 @@ impl super::TrapDispatcher {
                                             // Any other enabled item: return item number immediately.
                                             // Inside Macintosh Volume I, I-428
                                             _ => {
-                                                let (dlg_ptr, edit_item, edit_text, items) = {
-                                                    let tracking =
-                                                        self.dialog_tracking.as_mut().unwrap();
-                                                    Self::sync_tracking_active_edit_item(tracking);
-                                                    (
-                                                        tracking.dialog_ptr,
-                                                        tracking.edit_item,
-                                                        tracking.edit_text.clone(),
-                                                        tracking.items.clone(),
-                                                    )
-                                                };
-                                                self.flush_dialog_edit_item_texts(
-                                                    bus, dlg_ptr, &items, edit_item, &edit_text,
-                                                );
-                                                let saved = self.dialog_tracking.take().unwrap();
-                                                self.persist_visible_dialog_snapshot(bus, &saved);
-                                                self.dialog_saved_pixels
-                                                    .insert(saved.dialog_ptr, saved.saved_pixels);
+                                                self.flush_and_persist_modal_dialog_tracking(bus);
                                                 self.consume_or_retain_dialog_mouse_up(&e);
                                                 if item_hit_ptr != 0 {
                                                     bus.write_word(item_hit_ptr, hit as u16);
@@ -14420,8 +14452,12 @@ impl super::TrapDispatcher {
                                             {
                                                 let idx = next - 1;
                                                 tracking.edit_item = next as i16;
-                                                tracking.edit_text =
-                                                    tracking.items[idx].text.clone();
+                                                // Tab selects the entire field. A later Shift-click
+                                                // binds the shared TERecord from these item offsets.
+                                                let item = &mut tracking.items[idx];
+                                                item.sel_start = 0;
+                                                item.sel_end = item.text.chars().count().min(i16::MAX as usize) as i16;
+                                                tracking.edit_text = item.text.clone();
                                                 tracking.edit_text_modified = false;
                                                 bus.write_word(
                                                     dialog_ptr
@@ -14442,14 +14478,18 @@ impl super::TrapDispatcher {
                                         if matches!(char_code, 0x08 | 0x1C | 0x1D)
                                             || (matches!(char_code, 0x1E | 0x1F)
                                                 && self.modal_edit_is_single_line())
-                                            || (printable && e.modifiers & 0x0100 == 0)
+                                            || printable
                                         {
                                         let mut text_trace = None;
                                         let mut modified_key_to_set = None;
                                         if let Some(tracking) = self.dialog_tracking.as_mut() {
                                             let text_before = tracking.edit_text.clone();
-                                            if tracking.edit_item > 0 {
-                                                Self::apply_modal_edit_key(tracking, char_code);
+                                            if tracking.edit_item > 0
+                                                && Self::apply_modal_edit_key(
+                                                    bus, tracking, char_code,
+                                                    printable && e.modifiers & 0x0100 != 0,
+                                                )
+                                            {
                                                 modified_key_to_set =
                                                     Some((tracking.dialog_ptr, tracking.edit_item));
 
@@ -17892,38 +17932,13 @@ impl super::TrapDispatcher {
                         self.invalidate_window_rect(bus, params.dialog_ptr(), rect);
                     }
                     if let Some(rect) = updated_control_rect {
-                        if let Some(item_handle_addr) =
-                            Self::dialog_item_handle_addr(bus, params.dialog_ptr(), params.item_no())
-                        {
-                            bus.write_word(
-                                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 2,
-                                rect.1 as u16,
-                            );
-                            bus.write_word(
-                                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 6,
-                                rect.3 as u16,
-                            );
-                        }
-                        if let Some(ctrl_handle) =
-                            self.dialog_control_handle_for_item(params.dialog_ptr(), params.item_no())
-                        {
-                            let ctrl_ptr = bus.read_long(ctrl_handle);
-                            if ctrl_ptr != 0 {
-                                bus.write_word(ctrl_ptr + 8, rect.0 as u16);
-                                bus.write_word(ctrl_ptr + 10, rect.1 as u16);
-                                bus.write_word(ctrl_ptr + 12, rect.2 as u16);
-                                bus.write_word(ctrl_ptr + 14, rect.3 as u16);
-                            }
-                        }
-                        if let Some(tracking) = self.dialog_tracking.as_mut() {
-                            if tracking.dialog_ptr == params.dialog_ptr() {
-                                if let Some(idx) = params.item_index() {
-                                    if idx < tracking.items.len() {
-                                        tracking.items[idx].rect = rect;
-                                    }
-                                }
-                            }
-                        }
+                        self.sync_dialog_item_visibility_rect_to_guest(
+                            bus,
+                            params.dialog_ptr(),
+                            params.item_no(),
+                            params.item_index(),
+                            rect,
+                        );
                     }
                 }
                 Ok(())
@@ -17966,38 +17981,13 @@ impl super::TrapDispatcher {
                         self.invalidate_window_rect(bus, params.dialog_ptr(), rect);
                     }
                     if let Some(rect) = updated_control_rect {
-                        if let Some(item_handle_addr) =
-                            Self::dialog_item_handle_addr(bus, params.dialog_ptr(), params.item_no())
-                        {
-                            bus.write_word(
-                                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 2,
-                                rect.1 as u16,
-                            );
-                            bus.write_word(
-                                item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 6,
-                                rect.3 as u16,
-                            );
-                        }
-                        if let Some(ctrl_handle) =
-                            self.dialog_control_handle_for_item(params.dialog_ptr(), params.item_no())
-                        {
-                            let ctrl_ptr = bus.read_long(ctrl_handle);
-                            if ctrl_ptr != 0 {
-                                bus.write_word(ctrl_ptr + 8, rect.0 as u16);
-                                bus.write_word(ctrl_ptr + 10, rect.1 as u16);
-                                bus.write_word(ctrl_ptr + 12, rect.2 as u16);
-                                bus.write_word(ctrl_ptr + 14, rect.3 as u16);
-                            }
-                        }
-                        if let Some(tracking) = self.dialog_tracking.as_mut() {
-                            if tracking.dialog_ptr == params.dialog_ptr() {
-                                if let Some(idx) = params.item_index() {
-                                    if idx < tracking.items.len() {
-                                        tracking.items[idx].rect = rect;
-                                    }
-                                }
-                            }
-                        }
+                        self.sync_dialog_item_visibility_rect_to_guest(
+                            bus,
+                            params.dialog_ptr(),
+                            params.item_no(),
+                            params.item_index(),
+                            rect,
+                        );
                     }
                 }
                 Ok(())
@@ -18690,72 +18680,19 @@ impl super::TrapDispatcher {
                             in_vert,
                         );
                         let os_err = match result {
-                            Ok(params) => {
-                                let item_exists = self
-                                    .dialog_items
-                                    .get(&params.dialog_ptr())
-                                    .and_then(|items| {
-                                        crate::dialog_manager::get_item_at_1_indexed(
-                                            items,
-                                            params.item_number(),
-                                        )
-                                    })
-                                    .map(|item| item.rect);
-                                if let Some(current_rect) = item_exists {
-                                    let new_rect = evaluate_move_dialog_item_rect(
+                            Ok(params) => self.apply_move_or_size_dialog_item(
+                                bus,
+                                params.dialog_ptr(),
+                                params.item_no(),
+                                params.item_number(),
+                                |current_rect| {
+                                    evaluate_move_dialog_item_rect(
                                         current_rect,
                                         params.in_horiz(),
                                         params.in_vert(),
-                                    );
-                                    if let Some(items) = self.dialog_items.get_mut(&params.dialog_ptr()) {
-                                        if let Some(item) = crate::dialog_manager::get_item_at_1_indexed_mut(
-                                            items,
-                                            params.item_number(),
-                                        ) {
-                                            item.rect = new_rect;
-                                        }
-                                    }
-                                    if let Some(item_handle_addr) = Self::dialog_item_handle_addr(
-                                        bus,
-                                        params.dialog_ptr(),
-                                        params.item_no(),
-                                    ) {
-                                        bus.write_word(
-                                            item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET,
-                                            new_rect.0 as u16,
-                                        );
-                                        bus.write_word(
-                                            item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 2,
-                                            new_rect.1 as u16,
-                                        );
-                                        bus.write_word(
-                                            item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 4,
-                                            new_rect.2 as u16,
-                                        );
-                                        bus.write_word(
-                                            item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 6,
-                                            new_rect.3 as u16,
-                                        );
-                                    }
-                                    let handle = Self::dialog_item_handle(
-                                        bus,
-                                        params.dialog_ptr(),
-                                        params.item_no(),
-                                    );
-                                    if handle != 0 {
-                                        let ctrl_ptr = bus.read_long(handle);
-                                        if ctrl_ptr != 0 {
-                                            bus.write_word(ctrl_ptr + 8, new_rect.0 as u16);
-                                            bus.write_word(ctrl_ptr + 10, new_rect.1 as u16);
-                                            bus.write_word(ctrl_ptr + 12, new_rect.2 as u16);
-                                            bus.write_word(ctrl_ptr + 14, new_rect.3 as u16);
-                                        }
-                                    }
-                                    crate::dialog_manager::DIALOG_NO_ERR
-                                } else {
-                                    crate::dialog_manager::DIALOG_PARAM_ERR
-                                }
-                            }
+                                    )
+                                },
+                            ),
                             Err(err) => err,
                         };
                         bus.write_word(sp + param_bytes, os_err as u16);
@@ -18780,72 +18717,19 @@ impl super::TrapDispatcher {
                             in_height,
                         );
                         let os_err = match result {
-                            Ok(params) => {
-                                let item_exists = self
-                                    .dialog_items
-                                    .get(&params.dialog_ptr())
-                                    .and_then(|items| {
-                                        crate::dialog_manager::get_item_at_1_indexed(
-                                            items,
-                                            params.item_number(),
-                                        )
-                                    })
-                                    .map(|item| item.rect);
-                                if let Some(current_rect) = item_exists {
-                                    let new_rect = evaluate_size_dialog_item_rect(
+                            Ok(params) => self.apply_move_or_size_dialog_item(
+                                bus,
+                                params.dialog_ptr(),
+                                params.item_no(),
+                                params.item_number(),
+                                |current_rect| {
+                                    evaluate_size_dialog_item_rect(
                                         current_rect,
                                         params.in_width(),
                                         params.in_height(),
-                                    );
-                                    if let Some(items) = self.dialog_items.get_mut(&params.dialog_ptr()) {
-                                        if let Some(item) = crate::dialog_manager::get_item_at_1_indexed_mut(
-                                            items,
-                                            params.item_number(),
-                                        ) {
-                                            item.rect = new_rect;
-                                        }
-                                    }
-                                    if let Some(item_handle_addr) = Self::dialog_item_handle_addr(
-                                        bus,
-                                        params.dialog_ptr(),
-                                        params.item_no(),
-                                    ) {
-                                        bus.write_word(
-                                            item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET,
-                                            new_rect.0 as u16,
-                                        );
-                                        bus.write_word(
-                                            item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 2,
-                                            new_rect.1 as u16,
-                                        );
-                                        bus.write_word(
-                                            item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 4,
-                                            new_rect.2 as u16,
-                                        );
-                                        bus.write_word(
-                                            item_handle_addr + crate::dialog_manager::DITL_ITEM_RECT_OFFSET + 6,
-                                            new_rect.3 as u16,
-                                        );
-                                    }
-                                    let handle = Self::dialog_item_handle(
-                                        bus,
-                                        params.dialog_ptr(),
-                                        params.item_no(),
-                                    );
-                                    if handle != 0 {
-                                        let ctrl_ptr = bus.read_long(handle);
-                                        if ctrl_ptr != 0 {
-                                            bus.write_word(ctrl_ptr + 8, new_rect.0 as u16);
-                                            bus.write_word(ctrl_ptr + 10, new_rect.1 as u16);
-                                            bus.write_word(ctrl_ptr + 12, new_rect.2 as u16);
-                                            bus.write_word(ctrl_ptr + 14, new_rect.3 as u16);
-                                        }
-                                    }
-                                    crate::dialog_manager::DIALOG_NO_ERR
-                                } else {
-                                    crate::dialog_manager::DIALOG_PARAM_ERR
-                                }
-                            }
+                                    )
+                                },
+                            ),
                             Err(err) => err,
                         };
                         bus.write_word(sp + param_bytes, os_err as u16);
@@ -18900,7 +18784,7 @@ impl super::TrapDispatcher {
                                 Ok(params) => {
                                     let ditl_info = self.find_or_load_resource_any(bus, *b"DITL", params.ditl_id());
                                     if let Some((_refnum, ditl_ptr)) = ditl_info {
-                                        let ditl_handle = bus.alloc(4);
+                                        let ditl_handle = bus.alloc_master_pointer();
                                         bus.write_long(ditl_handle, ditl_ptr);
                                         self.append_ditl_to_dialog(
                                             bus,

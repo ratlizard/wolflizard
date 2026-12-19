@@ -5262,6 +5262,7 @@
 
     #[derive(Debug, PartialEq, Eq)]
     struct ModalDialogEditTextMouseSnapshot {
+        repeat_press_is_double: bool,
         item_hit: u16,
         stack_after: u32,
         tracking_finished: bool,
@@ -6262,7 +6263,19 @@
         active: i16,
         modifiers: u16,
         drag: Option<(i16, i16, i16)>,
-        repeat_after: Option<u32>,
+        second_click: Option<(u32, i16)>,
+    ) -> ModalDialogEditTextMouseSnapshot {
+        modal_edit_mouse_sequence(theme_id, click_h, active, modifiers, drag, second_click, false)
+    }
+
+    fn modal_edit_mouse_sequence(
+        theme_id: UiThemeId,
+        click_h: i16,
+        active: i16,
+        modifiers: u16,
+        drag: Option<(i16, i16, i16)>,
+        second_click: Option<(u32, i16)>,
+        tab_first: bool,
     ) -> ModalDialogEditTextMouseSnapshot {
         let (mut disp, mut cpu, mut bus) = setup();
         disp.set_ui_theme_id(theme_id);
@@ -6306,7 +6319,7 @@
         bus.write_long(item1_text_handle, item1_text_ptr);
         bus.write_bytes(item1_text_ptr, b"First");
         bus.write_long(item2_text_handle, item2_text_ptr);
-        let second = if repeat_after.is_some() { "ab cde" } else { "Second" };
+        let second = if second_click.is_some() { "ab cde" } else { "Second" };
         bus.write_bytes(item2_text_ptr, second.as_bytes());
         disp.te_set_text_contents(&mut bus, text_h, b"First");
         let te_ptr = bus.read_long(text_h);
@@ -6369,8 +6382,26 @@
             active_button: None,
             active_user_item: None,
         });
+        if tab_first {
+            cpu.write_reg(Register::A7, TEST_SP);
+            disp.event_queue.push_back(crate::trap::dispatch::QueuedEvent {
+                what: 3,
+                message: 0x3009,
+                when: 90,
+                where_v: 150,
+                where_h: click_h,
+                modifiers: 0,
+            });
+            disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
+                .unwrap()
+                .unwrap();
+            assert_eq!(disp.dialog_tracking.as_ref().unwrap().edit_item, 2);
+        }
         bus.write_long(crate::memory::globals::addr::DOUBLE_TIME, 20);
-        for when in [Some(100), repeat_after].into_iter().flatten() {
+        for (when, click_h, modifiers) in [
+            Some((100, click_h, modifiers)),
+            second_click.map(|(when, h)| (when, h, 0)),
+        ].into_iter().flatten() {
             if disp.dialog_tracking.is_none() {
                 let mut tracking = dialog_tracking_state_for_test(dialog_ptr);
                 tracking.bounds = (100, 200, 200, 360);
@@ -6394,7 +6425,7 @@
                     where_h: click_h,
                     modifiers,
                 });
-            if drag.is_none() || repeat_after.is_some_and(|second_press| when != second_press) {
+            if drag.is_none() || second_click.is_some_and(|(second_press, _)| when != second_press) {
                 disp.push_mouse_up(150, click_h);
             }
 
@@ -6423,6 +6454,13 @@
             assert!(disp.modal_edit_drag.is_none());
             disp.dialog_items.insert(dialog_ptr, disp.dialog_tracking.take().unwrap().items);
         }
+        // Probe another press between a and b, still within DoubleTime.
+        let repeat_press_is_double = disp.modal_edit_click_is_double(&bus, super::ModalEditClick {
+            dialog: dialog_ptr,
+            item: 2,
+            caret: 1,
+            when: 115,
+        });
         let item = &disp.dialog_items[&dialog_ptr][1];
 
         assert!(disp
@@ -6430,6 +6468,7 @@
             .contains(&(dialog_ptr, 2)));
 
         ModalDialogEditTextMouseSnapshot {
+            repeat_press_is_double,
             item_hit: bus.read_word(item_hit_ptr),
             stack_after: cpu.read_reg(Register::A7),
             tracking_finished: disp.dialog_tracking.is_none(),
@@ -8815,11 +8854,56 @@
     }
 
     #[test]
+    fn modal_key_events_preserve_the_first_press_until_double_time_expires() {
+        // Left arrow (keyDown) and repeated x (autoKey).
+        for (what, message) in [(3, 0x7B1C), (5, 0x0778)] {
+            let (mut disp, mut cpu, mut bus) = setup();
+            let dialog = bus.alloc(170);
+            disp.front_window = dialog;
+            let mut tracking = dialog_tracking_state_for_test(dialog);
+            tracking.bounds = (40, 40, 120, 240);
+            tracking.filter_proc = 0x1234;
+            let item_hit = bus.alloc(2);
+            tracking.item_hit_ptr = item_hit;
+            tracking.edit_item = 1;
+            tracking.edit_text = "ab".into();
+            tracking.edit_text_modified = true;
+            tracking.items.push(DialogItem {
+                item_type: 16,
+                rect: (20, 20, 40, 120),
+                text: tracking.edit_text.clone(),
+                resource_id: 0,
+                proc_ptr: 0,
+                sel_start: 1,
+                sel_end: 1,
+            });
+            tracking.last_filter_event = Some(crate::trap::dispatch::QueuedEvent {
+                what,
+                message,
+                when: 105,
+                where_v: 70,
+                where_h: 68,
+                modifiers: 0,
+            });
+            disp.dialog_tracking = Some(tracking);
+            bus.write_long(crate::memory::globals::addr::DOUBLE_TIME, 20);
+            let press = |when| super::ModalEditClick { dialog, item: 1, caret: 1, when };
+            assert!(!disp.modal_edit_click_is_double(&bus, press(100)));
+            cpu.write_reg(Register::A7, TEST_SP);
+            disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus).unwrap().unwrap();
+            // Only keyDown returns the enabled edit item to the caller.
+            assert_eq!(bus.read_word(item_hit), u16::from(what == 3));
+            assert!(disp.modal_edit_click_is_double(&bus, press(115)));
+            assert!(!disp.modal_edit_click_is_double(&bus, press(136)));
+        }
+    }
+
+    #[test]
     fn modal_double_click_selects_word_within_guest_double_time() {
         // Click between a and b in "ab cde", leaving the next word untouched.
         for (interval, expected) in [(7, (0, 2)), (20, (0, 2)), (21, (1, 1))] {
             let result = modal_dialog_edit_text_mouse_results_for_theme(
-                UiThemeId::ClassicSystem7, 228, 1, 0, None, Some(100 + interval),
+                UiThemeId::ClassicSystem7, 228, 1, 0, None, Some((100 + interval, 228)),
             );
             assert_eq!(result.item_selection, expected);
             assert_eq!(result.te_selection, (expected.0 as u16, expected.1 as u16));
@@ -8829,15 +8913,126 @@
     }
 
     #[test]
+    fn modal_plain_click_after_shift_click_matches_the_press_offset_and_time() {
+        // Mac OS 8.1 selects the word when Shift is released between presses.
+        for (when, x, expected) in [(107, 228, (0, 2)), (121, 228, (1, 1)), (107, 233, (2, 2))] {
+            let result = modal_dialog_edit_text_mouse_results_for_theme(
+                UiThemeId::ClassicSystem7, 228, 2, 0x0200, None, Some((when, x)),
+            );
+            assert_eq!(result.item_selection, expected);
+            assert_eq!(result.te_selection, (expected.0 as u16, expected.1 as u16));
+            assert!(result.queued_mouse_up_consumed);
+        }
+    }
+
+    #[test]
+    fn modal_double_click_matches_insertion_offsets_across_pointer_motion() {
+        // In "ab cde", distant clicks beyond the last glyph share the end
+        // caret. Nearby clicks on opposite sides of a midpoint do not.
+        for (first, second, expected) in [(290, 310, (3, 6)), (230, 233, (2, 2))] {
+            let result = modal_dialog_edit_text_mouse_results_for_theme(
+                UiThemeId::ClassicSystem7, first, 1, 0, None, Some((107, second)),
+            );
+            assert_eq!(result.item_selection, expected, "{first} -> {second}");
+            assert_eq!(result.te_selection, (expected.0 as u16, expected.1 as u16));
+        }
+    }
+
+    #[test]
+    fn modal_rapid_clicks_measure_double_time_from_the_previous_click() {
+        let (mut disp, _, mut bus) = setup();
+        bus.write_long(crate::memory::globals::addr::DOUBLE_TIME, 20);
+        // The third click is outside the first click's window, but exactly
+        // DoubleTime after the second. A longer pause starts a new sequence.
+        for (when, expected) in [(100, false), (112, true), (132, true), (153, false), (160, true)] {
+            let click = super::ModalEditClick {
+                dialog: 0x300100,
+                item: 2,
+                caret: 2,
+                when,
+            };
+            assert_eq!(disp.modal_edit_click_is_double(&bus, click), expected, "tick {when}");
+        }
+    }
+
+    #[test]
     fn modal_double_click_hits_the_character_under_the_pointer() {
         // Right half of b, then the space before c in "ab cde".
         for (h, expected) in [(233, (0, 2)), (238, (2, 3)), (239, (2, 3))] {
             let result = modal_dialog_edit_text_mouse_results_for_theme(
-                UiThemeId::ClassicSystem7, h, 1, 0, None, Some(107),
+                UiThemeId::ClassicSystem7, h, 1, 0, None, Some((107, h)),
             );
             assert_eq!(result.item_selection, expected, "h={h}");
             assert_eq!(result.te_selection, (expected.0 as u16, expected.1 as u16));
             assert!(result.queued_mouse_up_consumed);
+        }
+    }
+
+    #[test]
+    fn modal_word_selection_keeps_numeric_prefixes_and_suffixes_with_digits() {
+        let (mut disp, _, mut bus) = setup();
+        for (text, words) in [
+            (b"$12%".as_slice(), &[4][..]),
+            (b"a$12", &[1, 4]),
+            // MacRoman £, ¥ and ¤ prefix amounts. Cents follow digits.
+            (b"\xA312", &[3]),
+            (b"\xB412", &[3]),
+            (b"a\xDB12\xDB", &[1, 4, 5]),
+            (b"12\xA2", &[3]),
+            (b"12\xA2ab", &[3, 5]),
+            (b"12\xA3", &[2, 3]),
+            (b"12\xB4", &[2, 3]),
+            (b"\xA212", &[1, 3]),
+            // MacRoman per mille (‰) ends a number just like percent.
+            (b"12\xE4", &[3]),
+            (b"12\xE434", &[3, 5]),
+            (b"12\xE4ab", &[3, 5]),
+            (b"ab\xE4", &[2, 3]),
+            (b"\xE412", &[1, 3]),
+            (b"12%ab", &[3, 5]),
+            (b"12%34", &[3, 5]),
+            (b"12$34", &[2, 5]),
+            (b"ab$$cd", &[2, 3, 4, 6]),
+            (b"ab%%cd", &[2, 3, 4, 6]),
+            (b"12%%", &[3, 4]),
+            (b"ab12%", &[5]),
+            (b"$12ab", &[5]),
+            (b"$.12", &[1, 4]),
+            (b"$ab%", &[1, 3, 4]),
+            (b"12$", &[2, 3]),
+        ] {
+            let handle = make_te_with_text(&mut disp, &mut bus, text);
+            let mut start = 0;
+            for &end in words {
+                for pos in start..end {
+                    assert_eq!(
+                        disp.modal_word_bounds(&bus, handle, pos),
+                        (start as u16, end as u16),
+                        "{text:?} at {pos}"
+                    );
+                }
+                start = end;
+            }
+        }
+    }
+
+    #[test]
+    fn modal_word_selection_includes_a_leading_decimal_point() {
+        let (mut disp, _, mut bus) = setup();
+        for text in [b".123".as_slice(), b"ab .123", b"ab.123", b"..123", b"-.123"] {
+            let handle = make_te_with_text(&mut disp, &mut bus, text);
+            let dot = text.len() - 4;
+            for pos in dot..text.len() {
+                assert_eq!(
+                    disp.modal_word_bounds(&bus, handle, pos),
+                    (dot as u16, text.len() as u16),
+                    "{text:?} at {pos}"
+                );
+            }
+        }
+        for text in [b",123", b"-123", b".abc", b"..12"] {
+            let handle = make_te_with_text(&mut disp, &mut bus, text);
+            assert_eq!(disp.modal_word_bounds(&bus, handle, 0), (0, 1));
         }
     }
 
@@ -8866,7 +9061,7 @@
     #[test]
     fn modal_word_selection_stops_at_separators_even_between_digits() {
         let (mut disp, _, mut bus) = setup();
-        for &sep in br##"!"#$%&()*+/:;<=>?@[\]^_`{|}~"## {
+        for &sep in br##"!"#&()*+/:;<=>?@[\]^_`{|}~"## {
             let mut text = *b"ab//cd 12/34";
             for index in [2, 3, 9] {
                 text[index] = sep;
@@ -8902,6 +9097,69 @@
         }
         let handle = make_te_with_text(&mut disp, &mut bus, b"caf\x8E-bar");
         assert_eq!(disp.modal_word_bounds(&bus, handle, 0), (0, 8));
+    }
+
+    #[test]
+    fn modal_word_selection_stops_at_macroman_symbols_and_inverted_marks() {
+        let (mut disp, _, mut bus) = setup();
+        // Mac OS 8.1 keeps ß, ø, nonbreaking space and the ﬁ/ﬂ ligatures inside words.
+        for byte in [0xA7, 0xBF, 0xCA, 0xDE, 0xDF] {
+            let word = make_te_with_text(&mut disp, &mut bus, &[b'a', b'b', byte, b'c', b'd']);
+            assert_eq!(disp.modal_word_bounds(&bus, word, 0), (0, 5));
+            assert_eq!(disp.modal_word_bounds(&bus, word, 2), (0, 5));
+        }
+
+        for mark in [
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA6, 0xA8, 0xA9, 0xAA, 0xAD, 0xB0, 0xB1, 0xB2, 0xB3,
+            0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xC0, 0xC1, 0xC2, 0xC3,
+            0xC4, 0xC5, 0xC6, 0xC9, 0xD6, 0xD7, 0xDA, 0xDB, 0xDC, 0xDD, 0xE0, 0xE1, 0xE2, 0xE3,
+            0xE4, 0xF0,
+        ] {
+            let handle = make_te_with_text(&mut disp, &mut bus, &[b'a', b'b', mark, b'c', b'd']);
+            assert_eq!(disp.modal_word_bounds(&bus, handle, 0), (0, 2));
+            assert_eq!(disp.modal_word_bounds(&bus, handle, 2), (2, 3));
+            assert_eq!(disp.modal_word_bounds(&bus, handle, 4), (3, 5));
+        }
+    }
+
+    #[test]
+    fn modal_word_selection_distinguishes_standalone_accents_from_accented_letters() {
+        let (mut disp, _, mut bus) = setup();
+        // Mac OS 8.1 separates standalone ´ and ¨ but keeps é and ü in the word.
+        for byte in [0xAB, 0xAC, 0x8E, 0x9F] {
+            let handle = make_te_with_text(&mut disp, &mut bus, &[b'a', b'b', byte, b'c', b'd']);
+            for (pos, bounds) in [(0, (0, 2)), (2, (2, 3)), (4, (3, 5))] {
+                let expected = if matches!(byte, 0xAB | 0xAC) { bounds } else { (0, 5) };
+                assert_eq!(disp.modal_word_bounds(&bus, handle, pos), expected, "{byte:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn modal_word_selection_stops_at_macroman_guillemets() {
+        let (mut disp, _, mut bus) = setup();
+        let handle = make_te_with_text(&mut disp, &mut bus, b"ab\xC7cd\xC8ef");
+        for (pos, expected) in [(0, (0, 2)), (2, (2, 3)), (3, (3, 5)), (5, (5, 6)), (7, (6, 8))] {
+            assert_eq!(disp.modal_word_bounds(&bus, handle, pos), expected);
+        }
+    }
+
+    #[test]
+    fn modal_word_selection_treats_only_internal_right_quotes_as_apostrophes() {
+        let (mut disp, _, mut bus) = setup();
+        for quote in 0xD2..=0xD4 {
+            let handle = make_te_with_text(&mut disp, &mut bus, &[b'a', b'b', quote, b'c', b'd']);
+            for (pos, expected) in [(0, (0, 2)), (2, (2, 3)), (4, (3, 5))] {
+                assert_eq!(disp.modal_word_bounds(&bus, handle, pos), expected, "{quote:#x}");
+            }
+        }
+        for text in [b"ab\xD5cd", b"12\xD534"] {
+            let handle = make_te_with_text(&mut disp, &mut bus, text);
+            assert_eq!(disp.modal_word_bounds(&bus, handle, 2), (0, 5));
+        }
+        let handle = make_te_with_text(&mut disp, &mut bus, b"\xD5ab\xD5");
+        assert_eq!(disp.modal_word_bounds(&bus, handle, 0), (0, 1));
+        assert_eq!(disp.modal_word_bounds(&bus, handle, 1), (1, 3));
     }
 
     #[test]
@@ -8941,6 +9199,21 @@
     }
 
     #[test]
+    fn modal_word_selection_past_the_text_uses_the_last_character() {
+        let (mut disp, _, mut bus) = setup();
+        for (text, expected) in [
+            (&b"ab!"[..], (2, 3)),
+            (b"ab.", (2, 3)),
+            (b"ab  ", (2, 4)),
+            (b"ab cd", (3, 5)),
+            (b"", (0, 0)),
+        ] {
+            let handle = make_te_with_text(&mut disp, &mut bus, text);
+            assert_eq!(disp.modal_word_bounds(&bus, handle, text.len()), expected, "{text:?}");
+        }
+    }
+
+    #[test]
     fn modal_word_selection_groups_spaces_without_crossing_line_breaks() {
         let (mut disp, _, mut bus) = setup();
         let handle = make_te_with_text(&mut disp, &mut bus, b"ab   \r cd");
@@ -8964,7 +9237,7 @@
             (250, 220, 241, (3, 6)),
         ] {
             let result = modal_dialog_edit_text_mouse_results_for_theme(
-                UiThemeId::ClassicSystem7, press, 1, 0, Some((held, release, 0)), Some(107),
+                UiThemeId::ClassicSystem7, press, 1, 0, Some((held, release, 0)), Some((107, press)),
             );
             assert_eq!(result.item_selection, expected, "{press} -> {release}");
             assert_eq!(result.te_selection, (expected.0 as u16, expected.1 as u16));
@@ -8979,20 +9252,33 @@
         );
         assert_eq!(result.item_selection, (0, 1));
         assert_eq!(result.te_selection, (0, 1));
+        assert!(result.repeat_press_is_double);
         assert!(result.queued_mouse_up_consumed);
     }
 
     #[test]
     fn modal_shift_drag_keeps_the_opposite_endpoint_across_the_anchor() {
-        // Starting from 2..4, press on either side, hold at the end and release at zero.
-        for (press, anchor) in [(228, 4), (310, 2)] {
+        // Starting from 2..4, press on the left edge or either side, hold at the end and release at zero.
+        for (press, anchor) in [(228, 4), (233, 4), (310, 2)] {
             let result = modal_dialog_edit_text_mouse_results_for_theme(
                 UiThemeId::ClassicSystem7, press, 2, 0x0200, Some((310, 220, anchor)), None,
             );
+            // The next press at 228 matches the original press, not the release.
+            assert_eq!(result.repeat_press_is_double, press == 228);
             assert_eq!(result.item_selection, (0, anchor));
             assert_eq!(result.te_selection, (0, anchor as u16));
             assert!(result.queued_mouse_up_consumed);
         }
+    }
+
+    #[test]
+    fn modal_shift_click_after_tab_extends_the_new_full_selection() {
+        // Tab selects all of "Second", replacing the previous 2..4 selection.
+        let result = modal_edit_mouse_sequence(
+            UiThemeId::ClassicSystem7, 310, 1, 0x0200, None, None, true,
+        );
+        assert_eq!(result.item_selection, (0, 6));
+        assert_eq!(result.te_selection, (0, 6));
     }
 
     #[test]
@@ -9001,6 +9287,8 @@
         // check that neither a plain click nor switching fields extends it.
         for (x, active, modifiers, expected) in [
             (228, 2, 0x0200, (1, 4)),
+            // Shift-clicking the first selected insertion offset preserves the range.
+            (233, 2, 0x0200, (2, 4)),
             (310, 2, 0x0200, (2, 6)),
             (228, 2, 0, (1, 1)),
             (228, 1, 0x0200, (1, 1)),
@@ -16023,6 +16311,78 @@
     }
 
     #[test]
+    fn set_ditem_retyped_last_user_item_keeps_picture_handle() {
+        // Inside Macintosh Volume I, I-421: SetDItem may give an item a new
+        // type. A data-less userItem at the end of the list that becomes a
+        // picture item must still report the handle it was given.
+        let (mut disp, mut cpu, mut bus) = setup();
+        let dialog_ptr = bus.alloc(170);
+        let items_handle = bus.alloc(4);
+        let ditl_ptr = bus.alloc(16);
+        let picture_ptr = bus.alloc(10);
+        let picture_handle = bus.alloc(4);
+        let set_box_ptr = bus.alloc(8);
+        let get_box_ptr = bus.alloc(8);
+        let get_item_ptr = bus.alloc(4);
+        let get_type_ptr = bus.alloc(2);
+
+        bus.write_long(picture_handle, picture_ptr);
+        bus.write_long(items_handle, ditl_ptr);
+        bus.write_long(dialog_ptr + 156, items_handle);
+        bus.write_word(ditl_ptr, 0); // one item
+        bus.write_long(ditl_ptr + 2, 0);
+        bus.write_word(ditl_ptr + 6, 10);
+        bus.write_word(ditl_ptr + 8, 20);
+        bus.write_word(ditl_ptr + 10, 30);
+        bus.write_word(ditl_ptr + 12, 40);
+        bus.write_byte(ditl_ptr + 14, 0x80); // disabled userItem
+        bus.write_byte(ditl_ptr + 15, 0);
+
+        disp.dialog_items.insert(
+            dialog_ptr,
+            vec![DialogItem {
+                item_type: 0x80,
+                rect: (10, 20, 30, 40),
+                text: String::new(),
+                resource_id: 0,
+                proc_ptr: 0,
+                sel_start: 0,
+                sel_end: 0,
+            }],
+        );
+
+        bus.write_word(set_box_ptr, 10);
+        bus.write_word(set_box_ptr + 2, 20);
+        bus.write_word(set_box_ptr + 4, 30);
+        bus.write_word(set_box_ptr + 6, 40);
+        bus.write_long(TEST_SP, set_box_ptr);
+        bus.write_long(TEST_SP + 4, picture_handle);
+        bus.write_word(TEST_SP + 8, 64); // picItem
+        bus.write_word(TEST_SP + 10, 1);
+        bus.write_long(TEST_SP + 12, dialog_ptr);
+        disp.dispatch_dialog(true, 0x18E, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            TrapDispatcher::dialog_item_handle_addr(&bus, dialog_ptr, 1),
+            Some(ditl_ptr + 2)
+        );
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, get_box_ptr);
+        bus.write_long(TEST_SP + 4, get_item_ptr);
+        bus.write_long(TEST_SP + 8, get_type_ptr);
+        bus.write_word(TEST_SP + 12, 1);
+        bus.write_long(TEST_SP + 14, dialog_ptr);
+        disp.dispatch_dialog(true, 0x18D, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(bus.read_word(get_type_ptr), 64);
+        assert_eq!(bus.read_long(get_item_ptr), picture_handle);
+    }
+
+    #[test]
     fn set_dialog_item_text_resizes_existing_text_handle() {
         let (mut disp, mut cpu, mut bus) = setup();
         let dialog_ptr = 0x200000u32;
@@ -17490,6 +17850,74 @@
         }
 
         enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
+        // Mac OS 8.1 replaces the selection even when the TE scrap is empty.
+        let tracking = disp.dialog_tracking.as_mut().unwrap();
+        tracking.items[0].sel_start = 0;
+        tracking.items[0].sel_end = 1;
+        bus.write_word(addr::TE_SCRP_LENGTH, 0);
+        key_down(&mut disp, &mut cpu, &mut bus, item_hit_addr, 0x09, b'v', 0x0100);
+        let item = &disp.dialog_items[&dialog_ptr][0];
+        assert_eq!(item.text, "d");
+        assert_eq!((item.sel_start, item.sel_end), (0, 0));
+
+        enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
+        // Copy a partial MacRoman selection without returning an item hit.
+        let tracking = disp.dialog_tracking.as_mut().unwrap();
+        tracking.edit_text = "Café!".into();
+        tracking.items[0].sel_start = 1;
+        tracking.items[0].sel_end = 4;
+        disp.event_queue.push_back(crate::trap::dispatch::QueuedEvent {
+            what: 3,
+            message: 0x0863, // Command-C
+            when: 0,
+            where_v: 0,
+            where_h: 0,
+            modifiers: 0x0100,
+        });
+        disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        let tracking = disp.dialog_tracking.as_ref().unwrap();
+        assert_eq!(tracking.edit_text, "Café!");
+        assert_eq!((tracking.items[0].sel_start, tracking.items[0].sel_end), (1, 4));
+        use crate::memory::globals::addr;
+        let scrap = bus.read_long(addr::TE_SCRP_HANDLE);
+        assert_eq!(bus.read_word(addr::TE_SCRP_LENGTH), 3);
+        assert_eq!(bus.read_bytes(bus.read_long(scrap), 3), b"af\x8E");
+
+        key_down(&mut disp, &mut cpu, &mut bus, item_hit_addr, 0x07, b'x', 0x0100);
+        let item = &disp.dialog_items[&dialog_ptr][0];
+        assert_eq!(item.text, "C!");
+        assert_eq!((item.sel_start, item.sel_end), (1, 1));
+        enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
+        key_down(&mut disp, &mut cpu, &mut bus, item_hit_addr, 0x09, b'v', 0x0100);
+        let item = &disp.dialog_items[&dialog_ptr][0];
+        assert_eq!(item.text, "Café!");
+        assert_eq!((item.sel_start, item.sel_end), (4, 4));
+
+        enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
+        // With just a caret, both shortcuts clear the previous TE scrap
+        // without changing the field or returning an edit-item hit.
+        for message in [0x0863, 0x0778] {
+            TrapDispatcher::te_set_scrap_bytes(&mut bus, b"old");
+            disp.event_queue.push_back(crate::trap::dispatch::QueuedEvent {
+                what: 3,
+                message,
+                when: 0,
+                where_v: 0,
+                where_h: 0,
+                modifiers: 0x0100,
+            });
+            disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bus.read_word(addr::TE_SCRP_LENGTH), 0);
+            assert_eq!(bus.read_word(item_hit_addr), 0);
+            let tracking = disp.dialog_tracking.as_ref().unwrap();
+            assert_eq!(tracking.edit_text, "Café!");
+            assert_eq!((tracking.items[0].sel_start, tracking.items[0].sel_end), (4, 4));
+        }
+
         assert!(disp.modal_edit_is_single_line());
         for text in ["a\rb", "wide ".repeat(32).as_str()] {
             disp.dialog_tracking.as_mut().unwrap().edit_text = text.to_owned();

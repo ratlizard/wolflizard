@@ -2307,8 +2307,7 @@ fn set_dialog_item_text_updates_the_layout_of_the_dialog_text_record() {
     assert!(loaded.memory.read_u16_be(te_ptr + PPC_TE_N_LINES_OFFSET).unwrap() > 1);
 }
 
-#[test]
-fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
+fn modal_edit_fixture() -> (PpcLoadedApp, u32, u32, [u32; 2]) {
     let pef = synthetic_pef_with_import(b"GetNewDialog");
     let mut loaded = load_pef_application(&pef).unwrap();
     let mut dlog = vec![0; 22];
@@ -2369,6 +2368,71 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
     loaded
         .current_gworld
         .with_mut(|current_gworld| *current_gworld = dialog);
+    (loaded, dialog, item_hit_ptr, item_text_handles)
+}
+
+#[test]
+fn modal_dialog_scrolls_single_line_text_with_the_caret() {
+    let (mut loaded, dialog, hit, _) = modal_edit_fixture();
+    let handle = loaded.memory.read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET).unwrap();
+    let mut press = |message| {
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = 0;
+        loaded.cpu.gpr[4] = hit;
+        loaded.set_event_queue([PpcQueuedEvent {
+            what: 3, message, when: 0, where_v: 0, where_h: 0, modifiers: 0,
+        }]);
+        let probe = loaded.run_with_hle_imports(64);
+        assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
+        let ptr = loaded.memory.read_u32_be(handle).unwrap();
+        assert_eq!(loaded.memory.read_u16_be(ptr + PPC_TE_N_LINES_OFFSET), Some(1));
+        assert_eq!(ppc_read_rect(&mut loaded.memory, ptr + PPC_TE_VIEW_RECT_OFFSET), Some((12, 20, 32, 220)));
+        ppc_read_rect(&mut loaded.memory, ptr + PPC_TE_DEST_RECT_OFFSET).unwrap().1
+    };
+    for _ in 0..24 {
+        press(0x0d77); // w
+    }
+    let tail = press(0x067a); // z
+    assert!(tail < 20);
+    assert_eq!(press(0x7b1c), tail); // Left within view
+    assert_eq!(press(0x7e1e), 20); // Up to start
+    assert_eq!(press(0x7d1f), tail); // Down to end
+    assert!(press(0x3308) > tail); // Backspace
+
+    // A trailing Control-J scrolls by its full advance in the system font
+    // (Charcoal for a PowerPC guest here) and remains clickable all the way
+    // to the right edge of the glyph.
+    let origin = press(0x7d1f);
+    let (control_j, _) = crate::quickdraw::text::get_glyph(0, 12, '\n').unwrap();
+    assert_eq!(press(0x260a), origin - i16::from(control_j.advance));
+    let ptr = loaded.memory.read_u32_be(handle).unwrap();
+    let len = loaded.memory.read_u16_be(ptr + PPC_TE_LENGTH_OFFSET).unwrap();
+    let handles = test_handle_records!(loaded);
+    let end = ppc_te_get_point(&mut loaded.memory, &handles, handle, len);
+    assert_eq!(end as i16, 219);
+    assert_eq!(
+        ppc_te_hit_test(&mut loaded.memory, &handles, handle, 18, 218, PpcCaretMode::Dialog),
+        Some((usize::from(len), usize::from(len - 1)))
+    );
+}
+
+#[test]
+fn modal_home_uses_the_chicago_missing_character_box() {
+    let (glyph, data) =
+        crate::quickdraw::text::get_glyph(PPC_QD_TEXT_FONT_DEFAULT, 12, '\x01').unwrap();
+    assert_eq!((glyph.width, glyph.height, glyph.advance), (4, 9, 6));
+    for y in 0..9 {
+        for x in 0..4 {
+            let ink = data[glyph.data_offset + y * 4 + x] != 0;
+            assert_eq!(ink, x == 0 || x == 3 || y == 0 || y == 8);
+        }
+    }
+}
+
+#[test]
+fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
+    let (mut loaded, dialog, item_hit_ptr, item_text_handles) = modal_edit_fixture();
     // Macintosh Toolbox Essentials (1992), p. 6-88: Tab selects the whole
     // text of the next editText item, wrapping after the last one.
     // Right collapses the selection to its end. Left and Right then
@@ -2391,6 +2455,12 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
         (0x0863, 0x0100, 1, 2, 4),
         // An ignored Command-S leaves the left edge active for Shift-Right.
         (0x0173, 0x0100, 1, 2, 4),
+        // Command-arrows preserve the range and its active left edge.
+        (left, 0x0100, 1, 2, 4),
+        (right, 0x0100, 1, 2, 4),
+        (0x7e1e, 0x0100, 1, 2, 4),
+        (0x7d1f, 0x0100, 1, 2, 4),
+        (right, 0x0100 | shift, 1, 2, 4),
         (right, shift, 1, 3, 4),
         (right, shift, 1, 4, 4),
         (right, shift, 1, 4, 5),
@@ -2419,7 +2489,56 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
         // neighbors of the insertion point intact.
         (0x3308, 0x0100, 0, 1, 1),
         (0x757f, 0x0100, 0, 1, 1),
-    ] {
+        // Control-J inserts the Chicago forward-delete symbol, not a line break.
+        (0x260a, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        // Control-B/F/G/N/O insert symbols. Control-P is ignored.
+        (0x2310, 0x1000, 0, 1, 1),
+        (0x0b02, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x0306, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x0507, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x2d0e, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x1f0f, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        // Mac OS 8.1 inserts the same bytes for Control-letter chords
+        // and the corresponding special keys. Command suppresses them.
+        (0x0001, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x7301, 0x0100, 0, 1, 1),
+        (0x7301, 0, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x0204, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x7704, 0x0100, 0, 1, 1),
+        (0x7704, 0, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x0e05, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x7205, 0x0100, 0, 1, 1),
+        (0x7205, 0, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x280b, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x250c, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x740b, 0x0100, 0, 1, 1),
+        (0x790c, 0x0100, 0, 1, 1),
+        (0x740b, 0, 0, 2, 2),
+        (0x790c, 0, 0, 3, 3),
+        (0x3308, 0, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+    ]
+    .into_iter()
+    // Control-Q through Control-Z insert one byte each. Delete it to
+    // restore the same caret and neighbors for the next chord.
+    .chain([0x0c11, 0x0f12, 0x0113, 0x1114, 0x2015, 0x0916, 0x0d17, 0x0718, 0x1019, 0x061a]
+        .into_iter()
+        .flat_map(|key| [(key, 0x1000, 0, 2, 2), (0x3308, 0, 0, 1, 1)]))
+    {
         loaded.cpu.pc = loaded.entry_pc;
         loaded.cpu.lr = PPC_HALT_PC;
         loaded.cpu.gpr[3] = 0; // no filter proc
@@ -2452,8 +2571,53 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
             loaded.memory.read_u32_be(te_ptr + PPC_TE_HTEXT_OFFSET),
             Some(item_text_handles[expected_field])
         );
-        if matches!(message, 0x0863 | 0x0758 | 0x0976 | 0x0843 | 0x0778 | 0x3308 | 0x757f) {
+        if modifiers == 0x1000 && matches!(message as u8, 0x0a | 0x11..=0x1a) {
+            assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_N_LINES_OFFSET), Some(1));
+            let mut expected = b"iailot".to_vec();
+            expected.insert(1, message as u8);
+            assert_eq!(
+                ppc_te_text_bytes(&mut loaded.memory, &test_handle_records!(loaded), te_handle),
+                Some(expected)
+            );
+        } else if matches!(
+            message,
+            0x0863
+                | 0x0758
+                | 0x0976
+                | 0x0843
+                | 0x0778
+                | 0x3308
+                | 0x757f
+                | 0x7301
+                | 0x0b02
+                | 0x0306
+                | 0x0507
+                | 0x2d0e
+                | 0x1f0f
+                | 0x2310
+                | 0x0001
+                | 0x0204
+                | 0x7704
+                | 0x0e05
+                | 0x7205
+                | 0x280b
+                | 0x250c
+                | 0x740b
+                | 0x790c
+        ) {
             let expected = match message {
+                0x0b02 => &b"i\x02ailot"[..],
+                0x0306 => &b"i\x06ailot"[..],
+                0x0507 => &b"i\x07ailot"[..],
+                0x2d0e => &b"i\x0eailot"[..],
+                0x1f0f => &b"i\x0failot"[..],
+                0x0001 | 0x7301 if modifiers & 0x0100 == 0 => &b"i\x01ailot"[..],
+                0x0204 | 0x7704 if modifiers & 0x0100 == 0 => &b"i\x04ailot"[..],
+                0x0e05 | 0x7205 if modifiers & 0x0100 == 0 => &b"i\x05ailot"[..],
+                0x280b | 0x740b if modifiers & 0x0100 == 0 => &b"i\x0bailot"[..],
+                0x250c => &b"i\x0cailot"[..],
+                0x790c if modifiers == 0 => &b"i\x0b\x0cailot"[..],
+                0x3308 if start == 2 => &b"i\x0bailot"[..],
                 0x0863 => {
                     assert_eq!(ppc_te_scrap_bytes(&mut loaded.memory), b"ia");
                     &b"Alias"[..]
@@ -2843,6 +3007,21 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
             what: 3, message: u32::from(byte), ..pointer(3, 86)
         });
     }
+    // Roman dialog edits keep the leading caret through the midpoint of P.
+    // Cross it by one pixel, then retract to the midpoint on release.
+    let text_left = field.1 + 1; // Left-aligned TextEdit inset.
+    let middle = text_left + ppc_text_byte_advance_for_font(b'P', 3, 9) / 2;
+    for (when, button, what, h, expected) in [
+        (10, true, 1, middle, (0, 0)),
+        (12, true, 0, middle + 1, (0, 1)),
+        (14, false, 2, middle, (0, 0)),
+    ] {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: button, mouse_v: 62, mouse_h: h, ..PpcInputSnapshot::default()
+        });
+        modal(&mut loaded, PpcQueuedEvent { when, ..pointer(what, h) });
+        assert_eq!(selection(&mut loaded), expected, "h={h}");
+    }
     // Returning to the drag origin is a fresh click, even within DoubleTime.
     for (when, button, what, h, expected) in [
         (40, true, 1, 81, (0, 0)),
@@ -2891,6 +3070,18 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         assert_eq!(edge_probe(&mut loaded) != white, expected.1 == 11);
     }
 
+    // At the right edge of Pilot, a single click places the caret after
+    // the word. A double-click still selects it until the next pixel.
+    let edge = text_left + b"Pilot".iter()
+        .map(|&byte| ppc_text_byte_advance_for_font(byte, 3, 9))
+        .sum::<i16>();
+    for (when, h, expected) in [(200, edge, (0, 5)), (300, edge + 1, (5, 6))] {
+        modal(&mut loaded, PpcQueuedEvent { when, ..pointer(1, h) });
+        assert_eq!(selection(&mut loaded), (5, 5));
+        modal(&mut loaded, PpcQueuedEvent { when: when + 5, ..pointer(1, h) });
+        assert_eq!(selection(&mut loaded), expected);
+    }
+
     // Find the trailing half of the space using single clicks. The caret
     // belongs before the second Pilot, but a double-click hits the space.
     for h in 81..160 {
@@ -2934,7 +3125,7 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         assert_eq!(selection(&mut loaded), (start, 12));
     }
     // A second Shift-click inside the range retracts the moving edge.
-    for (when, h, start) in [(6230, 90, 2), (6240, 81, 0)] {
+    for (when, h, start) in [(6230, 90, 1), (6235, 91, 2), (6240, 81, 0)] {
         modal(&mut loaded, PpcQueuedEvent {
             when, modifiers: 0x0200, ..pointer(1, h)
         });

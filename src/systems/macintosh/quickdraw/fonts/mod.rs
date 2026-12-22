@@ -41,9 +41,9 @@ pub struct Glyph {
     pub data_offset: usize,
 }
 
-/// Fallback for the two control bytes drawn by the Chicago 12 strike in #1753.
-/// Generate a dotted arrow and a hollow box from their measured ink bounds.
-pub(super) fn system_control_glyph(
+/// Fallback for control bytes drawn by the Chicago 12 strike in #1753.
+/// Generate control symbols from their measured ink bounds.
+pub(crate) fn system_control_glyph(
     family: i16,
     size: i16,
     ch: char,
@@ -54,9 +54,50 @@ pub(super) fn system_control_glyph(
     const ARROW: Glyph = Glyph {
         width: 5, height: 10, origin_x: 1, origin_y: -9, advance: 9, data_offset: 0,
     };
+    // Help and the page keys share the same Chicago 12 metrics on Mac OS 8.1.
+    const WIDE_ARROW: Glyph = Glyph {
+        width: 12, height: 9, origin_x: 1, origin_y: -9, advance: 14, data_offset: 0,
+    };
+    static HELP: LazyLock<[u8; 108]> = LazyLock::new(|| {
+        std::array::from_fn(|pixel| {
+            let (x, y) = (pixel % 12, pixel / 12);
+            let inset = x.min(11 - x);
+            let head = y <= 5 && (5..=6).contains(&(inset + y));
+            let shoulder = y == 5 && inset <= 3;
+            let stem = y >= 6 && inset == 3;
+            let base = y == 8 && inset >= 3;
+            if head || shoulder || stem || base { 255 } else { 0 }
+        })
+    });
+    static PAGE_UP: LazyLock<[u8; 108]> = LazyLock::new(|| {
+        std::array::from_fn(|pixel| {
+            let (x, y) = (pixel % 12, pixel / 12);
+            let head = x <= 2 && (5 - x..=6 + x).contains(&y);
+            let shaft = (5..=6).contains(&y) && x + y <= 16;
+            let stem = x >= 10 && (1..=5).contains(&y);
+            let cap = y <= 1 && (7..=10).contains(&x);
+            if head || shaft || stem || cap { 255 } else { 0 }
+        })
+    });
+    static PAGE_DOWN: LazyLock<[u8; 108]> = LazyLock::new(|| {
+        std::array::from_fn(|pixel| PAGE_UP[pixel / 12 * 12 + (11 - pixel % 12)])
+    });
     const MISSING: Glyph = Glyph {
         width: 4, height: 9, origin_x: 0, origin_y: -9, advance: 6, data_offset: 0,
     };
+    // In Chicago 12, Home is inset by one pixel and End has a wider
+    // advance for the chevron under its horizontal bar.
+    const HOME: Glyph = Glyph { origin_x: 1, ..MISSING };
+    const END: Glyph = Glyph {
+        width: 11, height: 7, origin_x: 1, origin_y: -9, advance: 13, data_offset: 0,
+    };
+    static END_INK: LazyLock<[u8; 77]> = LazyLock::new(|| {
+        std::array::from_fn(|pixel| {
+            let (x, y) = (pixel % 11, pixel / 11);
+            let distance = x.abs_diff(5);
+            if y < 2 || (distance + 2..=distance + 3).contains(&y) { 255 } else { 0 }
+        })
+    });
     static ARROW_INK: std::sync::LazyLock<[u8; 50]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|pixel| {
             let (x, y) = (pixel % 5, pixel / 5);
@@ -70,9 +111,84 @@ pub(super) fn system_control_glyph(
             if x == 0 || x == 3 || y == 0 || y == 8 { 255 } else { 0 }
         })
     });
+    // Chicago 12 control symbols measured in a Mac OS 8.1 edit field.
+    // Each row uses the low width bits, most significant pixel first.
+    fn rows<const N: usize>(width: usize, bits: impl AsRef<[u16]>) -> [u8; N] {
+        std::array::from_fn(|i| {
+            let bit = width - 1 - i % width;
+            if bits.as_ref()[i / width] & (1 << bit) != 0 { 255 } else { 0 }
+        })
+    }
+    const TEN_WIDE: Glyph = Glyph { width: 10, advance: 12, ..WIDE_ARROW };
+    const NINE_WIDE: Glyph = Glyph { width: 9, advance: 11, ..WIDE_ARROW };
+    static TAB_INK: LazyLock<[u8; 90]> = LazyLock::new(|| {
+        rows(10, [0, 3, 3, 0x13, 0x3fb, 0x3ff, 0x13, 3, 3])
+    });
+    static CIRCULAR_INK: LazyLock<[u8; 81]> = LazyLock::new(|| {
+        rows(9, [0x1ec, 0x1c2, 0x1e1, 0x171, 0x021, 0x101, 0x101, 0x082, 0x07c])
+    });
+    static OPTION_INK: LazyLock<[u8; 108]> = LazyLock::new(|| {
+        rows(12, [0xf1f, 0xf9f, 0xc0, 0xc0, 0x60, 0x60, 0x30, 0x3f, 0x1f])
+    });
+    // Chicago 12 control slots observed in the Mac OS 8.1 player-name field.
+    static COMMAND: LazyLock<[u8; 81]> = LazyLock::new(|| {
+        rows(9, [0xc6, 0x129, 0x129, 0xfe, 0x28, 0xfe, 0x129, 0x129, 0xc6])
+    });
+    static CHECK: LazyLock<[u8; 81]> = LazyLock::new(|| {
+        rows(9, [0, 1, 3, 6, 0xc, 0x198, 0x1f0, 0xe0, 0x40])
+    });
+    const DIAMOND: Glyph = Glyph { width: 7, advance: 9, ..WIDE_ARROW };
+    static DIAMOND_INK: LazyLock<[u8; 63]> = LazyLock::new(|| {
+        rows(7, [0, 0, 8, 0x1c, 0x3e, 0x7f, 0x3e, 0x1c, 8])
+    });
+    const APPLE: Glyph = Glyph {
+        width: 8, height: 10, advance: 11, origin_y: -10, ..WIDE_ARROW
+    };
+    static APPLE_INK: LazyLock<[u8; 80]> = LazyLock::new(|| {
+        rows(8, [4, 8, 0x7e, 0xff, 0xfe, 0xfe, 0xfe, 0xff, 0x7f, 0x3e])
+    });
+    const DELETE: Glyph = Glyph { width: 14, advance: 16, ..WIDE_ARROW };
+    static DELETE_INK: LazyLock<[u8; 126]> = LazyLock::new(|| {
+        rows(14, [0x3ff, 0x601, 0xc89, 0x1851, 0x3021, 0x1851, 0xc89, 0x601, 0x3ff])
+    });
+    // Chicago draws Control-J as the horizontal reflection of Control-W.
+    static FORWARD_DELETE_INK: LazyLock<[u8; 126]> = LazyLock::new(|| {
+        std::array::from_fn(|i| DELETE_INK[i / 14 * 14 + (13 - i % 14)])
+    });
+    static LEFT: LazyLock<[u8; 90]> = LazyLock::new(|| {
+        rows(10, [0, 0, 0x80, 0x180, 0x3eb, 0x3eb, 0x180, 0x80, 0])
+    });
+    static RIGHT: LazyLock<[u8; 90]> = LazyLock::new(|| {
+        rows(10, [0, 0, 4, 6, 0x35f, 0x35f, 6, 4, 0])
+    });
+    const UP: Glyph = Glyph {
+        width: 6, height: 11, advance: 9, origin_x: 2, origin_y: -10, data_offset: 0,
+    };
+    static UP_INK: LazyLock<[u8; 66]> = LazyLock::new(|| {
+        rows(6, [12, 30, 63, 12, 12, 0, 12, 12, 0, 12, 12])
+    });
     match ch {
+        '\x11' => Some((&NINE_WIDE, &COMMAND[..])),
+        '\x12' => Some((&NINE_WIDE, &CHECK[..])),
+        '\x13' => Some((&DIAMOND, &DIAMOND_INK[..])),
+        '\x14' => Some((&APPLE, &APPLE_INK[..])),
+        '\x15' | '\x16' => Some((&HOME, &MISSING_INK[..])),
+        '\n' => Some((&DELETE, &FORWARD_DELETE_INK[..])),
+        '\x17' => Some((&DELETE, &DELETE_INK[..])),
+        '\x18' => Some((&TEN_WIDE, &LEFT[..])),
+        '\x19' => Some((&UP, &UP_INK[..])),
+        '\x1a' => Some((&TEN_WIDE, &RIGHT[..])),
+        '\u{2}' => Some((&TEN_WIDE, &TAB_INK[..])),
+        '\u{6}' => Some((&NINE_WIDE, &CIRCULAR_INK[..])),
+        '\u{7}' => Some((&WIDE_ARROW, &OPTION_INK[..])),
+        '\u{e}' | '\u{f}' => Some((&HOME, &MISSING_INK[..])),
+        '\u{5}' => Some((&WIDE_ARROW, &HELP[..])),
+        '\u{b}' => Some((&WIDE_ARROW, &PAGE_UP[..])),
+        '\u{c}' => Some((&WIDE_ARROW, &PAGE_DOWN[..])),
         '\u{10}' => Some((&ARROW, &ARROW_INK[..])),
-        '\u{4}' => Some((&MISSING, &MISSING_INK[..])),
+        '\u{1}' => Some((&HOME, &MISSING_INK[..])),
+        '\u{4}' => Some((&END, &END_INK[..])),
+        '\u{7f}' => Some((&MISSING, &MISSING_INK[..])),
         _ => None,
     }
 }
@@ -399,6 +515,144 @@ pub fn get_macroman_glyph(
             .expect("resource font cache poisoned")
             .contains_key(&(font_id, size))
     {
+        // Mac OS 8.1 Chicago 12 gives each guillemet an eight-pixel cell.
+        if font_id == FONT_CHICAGO && size == 12 && matches!(mac_code, 0xC7 | 0xC8) {
+            const GUILLEMET: Glyph = Glyph {
+                width: 6,
+                height: 6,
+                origin_x: 1,
+                origin_y: -6,
+                advance: 8,
+                data_offset: 0,
+            };
+            const OPEN: [u8; 36] = [
+                0, 0, 255, 0, 0, 255,
+                0, 255, 255, 0, 255, 255,
+                255, 255, 0, 255, 255, 0,
+                255, 255, 0, 255, 255, 0,
+                0, 255, 255, 0, 255, 255,
+                0, 0, 255, 0, 0, 255,
+            ];
+            const CLOSE: [u8; 36] = [
+                255, 0, 0, 255, 0, 0,
+                255, 255, 0, 255, 255, 0,
+                0, 255, 255, 0, 255, 255,
+                0, 255, 255, 0, 255, 255,
+                255, 255, 0, 255, 255, 0,
+                255, 0, 0, 255, 0, 0,
+            ];
+            return Some((&GUILLEMET, if mac_code == 0xC7 { &OPEN } else { &CLOSE }));
+        }
+        // Chicago 12 on Mac OS 8.1 gives curly single quotes a four-pixel cell.
+        if font_id == FONT_CHICAGO && size == 12 && matches!(mac_code, 0xD4 | 0xD5) {
+            const QUOTE: Glyph = Glyph {
+                width: 2,
+                height: 4,
+                origin_x: 1,
+                origin_y: -9,
+                advance: 4,
+                data_offset: 0,
+            };
+            const OPEN: [u8; 8] = [0, 255, 255, 0, 255, 255, 255, 255];
+            const CLOSE: [u8; 8] = [255, 255, 255, 255, 0, 255, 255, 0];
+            return Some((&QUOTE, if mac_code == 0xD4 { &OPEN } else { &CLOSE }));
+        }
+        // Mac OS 8.1 Chicago 12 gives each double quote a seven-pixel cell.
+        if font_id == FONT_CHICAGO && size == 12 && matches!(mac_code, 0xD2 | 0xD3) {
+            const QUOTE: Glyph = Glyph {
+                width: 5,
+                height: 4,
+                origin_x: 1,
+                origin_y: -9,
+                advance: 7,
+                data_offset: 0,
+            };
+            const OPEN: [u8; 20] = [
+                0, 255, 0, 0, 255,
+                255, 0, 0, 255, 0,
+                255, 255, 0, 255, 255,
+                255, 255, 0, 255, 255,
+            ];
+            const CLOSE: [u8; 20] = [
+                255, 255, 0, 255, 255,
+                255, 255, 0, 255, 255,
+                0, 255, 0, 0, 255,
+                255, 0, 0, 255, 0,
+            ];
+            return Some((&QUOTE, if mac_code == 0xD2 { &OPEN } else { &CLOSE }));
+        }
+        // Mac OS 8.1 Chicago 12 leaves a pixel on each side of both dashes.
+        if font_id == FONT_CHICAGO && size == 12 && matches!(mac_code, 0xD0 | 0xD1) {
+            const EN_DASH: Glyph = Glyph {
+                width: 4,
+                height: 2,
+                origin_x: 1,
+                origin_y: -5,
+                advance: 6,
+                data_offset: 0,
+            };
+            const EM_DASH: Glyph = Glyph {
+                width: 8,
+                advance: 10,
+                ..EN_DASH
+            };
+            return Some(if mac_code == 0xD0 {
+                (&EN_DASH, &[255; 8])
+            } else {
+                (&EM_DASH, &[255; 16])
+            });
+        }
+        // Mac OS 8.1 Chicago 12 uses three two-pixel dots in a ten-pixel cell.
+        if font_id == FONT_CHICAGO && size == 12 && mac_code == 0xC9 {
+            const ELLIPSIS: Glyph = Glyph {
+                width: 8,
+                height: 2,
+                origin_x: 1,
+                origin_y: -2,
+                advance: 10,
+                data_offset: 0,
+            };
+            const INK: [u8; 16] = [
+                255, 255, 0, 255, 255, 0, 255, 255,
+                255, 255, 0, 255, 255, 0, 255, 255,
+            ];
+            return Some((&ELLIPSIS, &INK));
+        }
+        // Chicago 12 on Mac OS 8.1 centres a five-pixel bullet in a
+        // seven-pixel cell. The bundled outline yields a smaller square.
+        if font_id == FONT_CHICAGO && size == 12 && mac_code == 0xA5 {
+            const BULLET: Glyph = Glyph {
+                width: 5,
+                height: 5,
+                origin_x: 1,
+                origin_y: -7,
+                advance: 7,
+                data_offset: 0,
+            };
+            const INK: [u8; 25] = {
+                let mut pixels = [255; 25];
+                pixels[0] = 0;
+                pixels[4] = 0;
+                pixels[20] = 0;
+                pixels[24] = 0;
+                pixels
+            };
+            return Some((&BULLET, &INK));
+        }
+        // Shift-Option-K ($F0) and Control-T share Chicago's Apple symbol.
+        // The bundled outline returns a missing-glyph box for U+F8FF.
+        if mac_code == 0xF0 {
+            if let Some(symbol) = system_control_glyph(font_id, size, '\x14') {
+                return Some(symbol);
+            }
+        }
+        // The outline face answers a control code its font lacks with the
+        // missing-character box, so Chicago 12's measured symbols come first.
+        if matches!(mac_code, 0x00..=0x1F | 0x7F) {
+            if let Some(symbol) = system_control_glyph(font_id, size, char::from(mac_code)) {
+                return Some(symbol);
+            }
+        }
         if let Some((_, face)) = outline::face(font_id, size) {
             return face
                 .glyphs
@@ -689,8 +943,240 @@ mod tests {
         assert_eq!((system.width, system.height, system.origin_x, system.advance), (5, 10, 1, 9));
         let stem: Vec<_> = data.chunks_exact(5).take(7).map(|row| row[2]).collect();
         assert_eq!(stem, [255, 255, 0, 255, 255, 0, 255]);
-        let (missing, _) = crate::quickdraw::text::get_glyph(0, 12, '\u{4}').unwrap();
-        assert_eq!((missing.width, missing.height, missing.origin_x, missing.advance), (4, 9, 0, 6));
+    }
+
+    #[test]
+    fn chicago_control_letters_preserve_symbol_spacing_and_ink() {
+        // Mac OS 8.1 Backgammon field, Control-B/F/G/N/O after "abc".
+        let mut advance = 0;
+        for (ch, width, middle) in [
+            ('\x02', 10, 0x3fb), ('\x06', 9, 0x021), ('\x07', 12, 0x060),
+            ('\x0e', 4, 0x9), ('\x0f', 4, 0x9),
+        ] {
+            let (glyph, ink) = crate::quickdraw::text::get_glyph(0, 12, ch).unwrap();
+            assert_eq!((glyph.width, glyph.height, glyph.origin_x, glyph.origin_y), (width, 9, 1, -9));
+            assert_eq!(glyph.advance, width + 2);
+            let row = ink.chunks_exact(width as usize).nth(4).unwrap();
+            assert_eq!(row.iter().fold(0u16, |bits, &p| (bits << 1) | u16::from(p != 0)), middle);
+            advance += glyph.advance;
+        }
+        assert_eq!(advance, 49);
+    }
+
+    #[test]
+    fn chicago_modal_control_symbols_match_mac_os_81() {
+        // Backgammon player name after "abc". Rows are relative to the baseline.
+        for (ch, advance, y, expected) in [
+            ('\n', 16, -5, 0x2103),
+            ('\x11', 11, -9, 0xc6), ('\x12', 11, -4, 0x198),
+            ('\x13', 9, -4, 0x7f), ('\x14', 11, -10, 4),
+            ('\x15', 6, -5, 9), ('\x16', 6, -5, 9),
+            ('\x17', 16, -5, 0x3021), ('\x18', 12, -5, 0x3eb),
+            ('\x19', 9, 0, 12), ('\x1a', 12, -5, 0x35f),
+        ] {
+            let (glyph, ink) = crate::quickdraw::text::get_glyph(0, 12, ch).unwrap();
+            assert_eq!(glyph.advance, advance, "{ch:?}");
+            let row = ink[glyph.data_offset..].chunks_exact(glyph.width as usize)
+                .nth((y - glyph.origin_y) as usize).unwrap();
+            let bits = row.iter().fold(0u16, |bits, &p| (bits << 1) | u16::from(p != 0));
+            assert_eq!(bits, expected, "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn menu_symbols_are_drawn_in_fonts_without_their_slots() {
+        use crate::quickdraw::text::get_glyph;
+
+        let same = |a: (&Glyph, &[u8]), b: (&Glyph, &[u8])| {
+            (a.0.width, a.0.height, a.0.advance) == (b.0.width, b.0.height, b.0.advance)
+        };
+        let check = |font_id, size| {
+            let missing = get_glyph(font_id, size, '\x1b').unwrap();
+            for ch in ['\u{2318}', '\u{2713}', '\x11', '\x12'] {
+                let symbol = get_glyph(font_id, size, ch).unwrap();
+                assert!(!same(symbol, missing), "{font_id} at {size}: {ch:?}");
+            }
+        };
+        check(FONT_CHICAGO, 12);
+        check(FONT_GENEVA, 9);
+        set_system_font_charcoal(true);
+        check(FONT_CHICAGO, 12);
+        let (command, _) = get_glyph(FONT_CHICAGO, 12, '\u{2318}').unwrap();
+        let (outline, _) = outline::unicode_glyph(FONT_CHICAGO, 12, '\u{2318}').unwrap();
+        set_system_font_charcoal(false);
+        assert!(std::ptr::eq(command, outline));
+    }
+
+    #[test]
+    fn chicago_home_and_end_match_modal_field_spacing() {
+        let (home, _) = crate::quickdraw::text::get_glyph(0, 12, '\u{1}').unwrap();
+        assert_eq!((home.width, home.height, home.origin_x, home.advance), (4, 9, 1, 6));
+        let (end, ink) = crate::quickdraw::text::get_glyph(0, 12, '\u{4}').unwrap();
+        assert_eq!((end.width, end.height, end.origin_x, end.origin_y, end.advance), (11, 7, 1, -9, 13));
+        let rows: Vec<_> = ink.chunks_exact(11)
+            .map(|row| row.iter().fold(0u16, |bits, &p| (bits << 1) | u16::from(p != 0)))
+            .collect();
+        assert_eq!(rows, [0x7ff, 0x7ff, 0x020, 0x070, 0x0d8, 0x18c, 0x306]);
+    }
+
+    #[test]
+    fn chicago_guillemets_match_mac_os_81_ink_and_spacing() {
+        use crate::quickdraw::text::{get_glyph, get_unicode_glyph};
+
+        for (code, ch, rows) in [
+            ('\u{c7}', '«', ["..#..#", ".##.##", "##.##.", "##.##.", ".##.##", "..#..#"]),
+            ('\u{c8}', '»', ["#..#..", "##.##.", ".##.##", ".##.##", "##.##.", "#..#.."]),
+        ] {
+            for (glyph, ink) in [
+                get_glyph(0, 12, code).unwrap(),
+                get_unicode_glyph(0, 12, ch).unwrap(),
+            ] {
+                assert_eq!((glyph.width, glyph.height), (6, 6));
+                assert_eq!((glyph.origin_x, glyph.origin_y), (1, -6));
+                assert_eq!(glyph.advance, 8);
+                assert_eq!(ink.len(), 36);
+                for (actual, row) in ink.chunks_exact(6).zip(rows) {
+                    let expected = row.bytes().map(|b| if b == b'#' { 255 } else { 0 });
+                    assert!(actual.iter().copied().eq(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_single_quotes_match_mac_os_81_ink_and_spacing() {
+        use crate::quickdraw::text::{get_glyph, get_unicode_glyph};
+
+        for (code, ch, rows) in [
+            ('\u{d4}', '‘', [".#", "#.", "##", "##"]),
+            ('\u{d5}', '’', ["##", "##", ".#", "#."]),
+        ] {
+            for (glyph, ink) in [
+                get_glyph(0, 12, code).unwrap(),
+                get_unicode_glyph(0, 12, ch).unwrap(),
+            ] {
+                assert_eq!((glyph.width, glyph.height), (2, 4));
+                assert_eq!((glyph.origin_x, glyph.origin_y), (1, -9));
+                assert_eq!(glyph.advance, 4);
+                assert_eq!(ink.len(), 8);
+                for (actual, row) in ink.chunks_exact(2).zip(rows) {
+                    let expected = row.bytes().map(|b| if b == b'#' { 255 } else { 0 });
+                    assert!(actual.iter().copied().eq(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_double_quotes_match_mac_os_81_ink_and_spacing() {
+        use crate::quickdraw::text::{get_glyph, get_unicode_glyph};
+
+        for (code, ch, rows) in [
+            ('\u{d2}', '“', [".#..#", "#..#.", "##.##", "##.##"]),
+            ('\u{d3}', '”', ["##.##", "##.##", ".#..#", "#..#."]),
+        ] {
+            for (glyph, ink) in [
+                get_glyph(0, 12, code).unwrap(),
+                get_unicode_glyph(0, 12, ch).unwrap(),
+            ] {
+                assert_eq!((glyph.width, glyph.height), (5, 4));
+                assert_eq!((glyph.origin_x, glyph.origin_y), (1, -9));
+                assert_eq!(glyph.advance, 7);
+                assert_eq!(ink.len(), 20);
+                for (actual, row) in ink.chunks_exact(5).zip(rows) {
+                    let expected = row.bytes().map(|b| if b == b'#' { 255 } else { 0 });
+                    assert!(actual.iter().copied().eq(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_dashes_match_mac_os_81_ink_and_spacing() {
+        use crate::quickdraw::text::{get_glyph, get_unicode_glyph};
+
+        for (code, ch, width) in [('\u{d0}', '–', 4), ('\u{d1}', '—', 8)] {
+            for (glyph, ink) in [
+                get_glyph(0, 12, code).unwrap(),
+                get_unicode_glyph(0, 12, ch).unwrap(),
+            ] {
+                assert_eq!((glyph.width, glyph.height), (width, 2));
+                assert_eq!((glyph.origin_x, glyph.origin_y), (1, -5));
+                assert_eq!(glyph.advance, width + 2);
+                assert_eq!(ink, vec![255; usize::from(width) * 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_ellipsis_matches_mac_os_81_ink_and_spacing() {
+        use crate::quickdraw::text::{get_glyph, get_unicode_glyph};
+
+        for (glyph, ink) in [
+            get_glyph(0, 12, '\u{c9}').unwrap(),
+            get_unicode_glyph(0, 12, '…').unwrap(),
+        ] {
+            assert_eq!((glyph.width, glyph.height, glyph.advance), (8, 2, 10));
+            assert_eq!((glyph.origin_x, glyph.origin_y), (1, -2));
+            assert_eq!(ink.len(), 16);
+            for row in ink.chunks_exact(8) {
+                assert_eq!(row, [255, 255, 0, 255, 255, 0, 255, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_bullet_matches_mac_os_81_ink_and_spacing() {
+        use crate::quickdraw::text::{get_glyph, get_unicode_glyph};
+
+        for (glyph, ink) in [
+            get_glyph(0, 12, '\u{a5}').unwrap(),
+            get_unicode_glyph(0, 12, '•').unwrap(),
+        ] {
+            assert_eq!((glyph.width, glyph.height, glyph.advance), (5, 5, 7));
+            assert_eq!((glyph.origin_x, glyph.origin_y), (1, -7));
+            let rows: Vec<_> = ink
+                .chunks(5)
+                .map(|row| row.iter().fold(0u8, |bits, &p| (bits << 1) | u8::from(p != 0)))
+                .collect();
+            assert_eq!(rows, [14, 31, 31, 31, 14]);
+        }
+    }
+
+    #[test]
+    fn chicago_mac_roman_apple_matches_the_system_symbol() {
+        use crate::quickdraw::text::{get_glyph, get_unicode_glyph};
+
+        let (_, symbol) = get_glyph(0, 12, '\x14').unwrap();
+        for (glyph, ink) in [
+            get_glyph(0, 12, '\u{f0}').unwrap(),
+            get_unicode_glyph(0, 12, '\u{f8ff}').unwrap(),
+        ] {
+            assert_eq!((glyph.width, glyph.height, glyph.advance), (8, 10, 11));
+            assert_eq!((glyph.origin_x, glyph.origin_y), (1, -10));
+            assert_eq!(ink, symbol);
+        }
+    }
+
+    #[test]
+    fn chicago_help_key_draws_a_hollow_up_arrow() {
+        let (glyph, ink) = crate::quickdraw::text::get_glyph(0, 12, '\u{5}').unwrap();
+        assert_eq!((glyph.width, glyph.height, glyph.advance), (12, 9, 14));
+        let rows: Vec<_> = ink.chunks_exact(12)
+            .map(|row| row.iter().fold(0u16, |bits, &p| (bits << 1) | u16::from(p != 0)))
+            .collect();
+        assert_eq!(rows, [0x060, 0x0f0, 0x198, 0x30c, 0x606, 0xf0f, 0x108, 0x108, 0x1f8]);
+    }
+
+    #[test]
+    fn chicago_page_keys_have_mirrored_arrows_and_equal_advance() {
+        let (up, left) = crate::quickdraw::text::get_glyph(0, 12, '\u{b}').unwrap();
+        let (down, right) = crate::quickdraw::text::get_glyph(0, 12, '\u{c}').unwrap();
+        assert_eq!((up.advance, down.advance), (14, 14));
+        assert_eq!((left[60], left[0], left[34]), (255, 0, 255));
+        for (a, b) in left.chunks_exact(12).zip(right.chunks_exact(12)) {
+            assert!(a.iter().eq(b.iter().rev()));
+        }
     }
 
     #[test]

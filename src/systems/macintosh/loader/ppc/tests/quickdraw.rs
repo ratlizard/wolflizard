@@ -28,7 +28,7 @@ fn function_key_glyph_draws_ink_before_the_next_character() {
             .filter(|&point| ppc_quickdraw_read_pixel(&mut app.memory, front, point) == Some(255))
             .collect::<std::collections::BTreeSet<_>>()
     };
-    for (byte, bearing, width, height, advance) in [(0x10, 1, 5, 10, 9), (4, 0, 4, 9, 6)] {
+    for (byte, bearing, width, height, advance) in [(0x10, 1, 5, 10, 9), (0x04, 1, 11, 7, 13)] {
         let ink = draw(&[byte], 4);
         let left = ink.iter().map(|p| p.0).min().unwrap();
         let right = ink.iter().map(|p| p.0).max().unwrap();
@@ -6306,6 +6306,35 @@ fn drawing_imports_charge_guest_time_below_one_tick_per_redraw() {
 
 #[test]
 fn hle_import_runner_handles_text_width() {
+    let pef = synthetic_pef_with_import(b"TextWidth");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    // Home, End, Help, Page Up and Page Down. The system font of a PowerPC
+    // guest is Charcoal here, so these are not Chicago's widths.
+    let codes = [0x01u8, 0x04, 0x05, 0x0b, 0x0c];
+    let text = PPC_DATA_BASE + 0x1000;
+    loaded.memory.add_region(text, codes.to_vec());
+    loaded.quickdraw_text_size = 12;
+    loaded.cpu.gpr[3] = text;
+    loaded.cpu.gpr[4] = 0;
+    loaded.cpu.gpr[5] = 5;
+
+    let probe = loaded.run_with_hle_imports(64);
+
+    assert_eq!(probe.handled_import_count, 1);
+    assert_eq!(probe.unsupported_import_index, None);
+    let expected: u32 = codes
+        .iter()
+        .map(|byte| {
+            let (glyph, _) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, 12, char::from(*byte)).unwrap();
+            assert!(glyph.advance > 0);
+            u32::from(glyph.advance)
+        })
+        .sum();
+    assert_eq!(loaded.cpu.gpr[3], expected);
+}
+
+#[test]
+fn hle_import_runner_text_width_sums_glyph_advances() {
     let pef = synthetic_pef_with_import(b"TextWidth");
     let mut loaded = load_pef_application(&pef).unwrap();
     for (offset, byte) in b"Cythera".iter().enumerate() {

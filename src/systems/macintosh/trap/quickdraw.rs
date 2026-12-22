@@ -15944,10 +15944,6 @@ impl super::TrapDispatcher {
         }
     }
 
-    fn inverse_table_byte_count(res: u16) -> usize {
-        1usize << (usize::from(res) * 3)
-    }
-
     fn build_inverse_table_bytes(clut: &[[u16; 3]; 256], res: u16) -> Vec<u8> {
         if res == 4 && Self::uses_standard_mac_4bpp_gworld_clut(clut) {
             return Self::standard_mac_4bpp_gworld_itable().to_vec();
@@ -15956,36 +15952,9 @@ impl super::TrapDispatcher {
             return Self::standard_mac_8bpp_itable().to_vec();
         }
 
-        let entries = Self::inverse_table_byte_count(res);
-        let mut table = vec![0u8; entries];
-        let res_bits = u32::from(res);
-        let mask = (1u32 << res_bits) - 1;
-        let shift = 16u32 - res_bits;
-        let centre = 1u32 << (15u32 - res_bits);
-
-        for cell in 0u32..entries as u32 {
-            let qb = cell & mask;
-            let qg = (cell >> res_bits) & mask;
-            let qr = (cell >> (res_bits * 2)) & mask;
-            let cr = ((qr << shift) | centre) as i64;
-            let cg = ((qg << shift) | centre) as i64;
-            let cb = ((qb << shift) | centre) as i64;
-            let mut best_idx = 0u8;
-            let mut best_dist = i64::MAX;
-            for (idx, entry) in clut.iter().enumerate() {
-                let dr = cr - i64::from(entry[0]);
-                let dg = cg - i64::from(entry[1]);
-                let db = cb - i64::from(entry[2]);
-                let dist = dr * dr + dg * dg + db * db;
-                if dist < best_dist {
-                    best_dist = dist;
-                    best_idx = idx as u8;
-                }
-            }
-            table[cell as usize] = best_idx;
-        }
-
-        table
+        let indexed: [(u8, [u16; 3]); 256] =
+            std::array::from_fn(|idx| (idx as u8, clut[idx]));
+        crate::quickdraw::color::build_exact_inverse_table_bytes(&indexed, res)
     }
 
     fn cached_inverse_table_bytes(&mut self, clut: &[[u16; 3]; 256], res: u16) -> Vec<u8> {
@@ -22429,6 +22398,34 @@ impl super::TrapDispatcher {
         false
     }
 
+    /// The color Window Manager port's pixMap when its pixels start at
+    /// `base` and are deeper than one bit. The port is the dispatcher's own,
+    /// such as a PowerPC process's main screen GWorld, whose pixMap lives in
+    /// fixed storage neither allocator tracks.
+    fn color_window_manager_pixmap_at(
+        &self,
+        bus: &MacMemoryBus,
+        base: u32,
+    ) -> Option<CachedCopyBitmapInfo> {
+        // A PixMap record is 50 bytes. Inside Macintosh: Imaging With
+        // QuickDraw (1994), p. 4-46.
+        const PIXMAP_RECORD_SIZE: u32 = 50;
+        let color_port = self.window_manager_cport;
+        if base == 0 || color_port == 0 || !Self::guest_range_in_ram(bus, color_port, 6) {
+            return None;
+        }
+        let pm_handle = bus.read_long(color_port + 2);
+        if pm_handle == 0 || !Self::guest_range_in_ram(bus, pm_handle, 4) {
+            return None;
+        }
+        let pm_ptr = bus.read_long(pm_handle);
+        if pm_ptr == 0 || !Self::guest_range_in_ram(bus, pm_ptr, PIXMAP_RECORD_SIZE) {
+            return None;
+        }
+        let info = Self::copy_bitmap_from_pixmap_fields(bus, pm_ptr);
+        (info.base == base && info.pixel_size > 1).then_some(info)
+    }
+
     pub(super) fn resolve_copy_bitmap(&self, bus: &MacMemoryBus, bits_ptr: u32) -> CopyBitmapInfo {
         if bits_ptr == 0 || !Self::guest_range_in_ram(bus, bits_ptr, 14) {
             return Self::inert_copy_bitmap_info();
@@ -22543,6 +22540,11 @@ impl super::TrapDispatcher {
                 Self::gdevice_ctab_handle(bus, self.main_gdevice_handle),
                 self.screen_mode.1,
             )
+        } else if let Some(info) = self.color_window_manager_pixmap_at(bus, base) {
+            // The basic Window Manager port draws in the color port's
+            // pixMap, such as a PowerPC process's main screen GWorld while
+            // the host screen mirrors it.
+            (info.pixel_size, info.ctab_handle, info.row_bytes)
         } else {
             (1, 0, raw_row_bytes)
         };

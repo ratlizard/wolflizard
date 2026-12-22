@@ -797,6 +797,28 @@ pub(super) fn ppc_te_primary_font_and_size(memory: &mut PpcSectionMem, te_ptr: u
     )
 }
 
+fn is_break(byte: u8, literal_lf: bool) -> bool {
+    byte == b'\r' || (byte == b'\n' && !literal_lf)
+}
+
+// Chicago displays Control-J as a forward-delete symbol in a single-line
+// dialog field. Ordinary TextEdit records still interpret LF as a break.
+fn ppc_te_literal_lf(memory: &mut PpcSectionMem, te_handle: u32, te_ptr: u32, text: &[u8]) -> bool {
+    if !text.contains(&b'\n') || text.contains(&b'\r') {
+        return false;
+    }
+    let port = memory.read_u32_be(te_ptr + PPC_TE_IN_PORT_OFFSET).unwrap_or(0);
+    let field = port.wrapping_add(crate::dialog_manager::DIALOG_TEXT_HANDLE_OFFSET);
+    if port == 0 || memory.read_u32_be(field) != Some(te_handle)
+        || memory.read_u16_be(te_ptr + PPC_TE_TX_SIZE_OFFSET) == Some(0xffff)
+    {
+        return false;
+    }
+    let (_, _, height, _) = ppc_te_metrics(memory, te_ptr);
+    ppc_read_rect(memory, te_ptr + PPC_TE_VIEW_RECT_OFFSET)
+        .is_some_and(|(top, _, bottom, _)| bottom.saturating_sub(top) < height.saturating_mul(2))
+}
+
 pub(super) fn ppc_te_recalculate_layout(
     mut allocator: Option<&mut PpcProcessAllocatorView<'_>>,
     memory: &mut PpcSectionMem,
@@ -822,14 +844,22 @@ pub(super) fn ppc_te_recalculate_layout(
         Vec::new()
     };
     let (font, size) = ppc_te_primary_font_and_size(memory, te_ptr);
-    let lines = crate::quickdraw::text::wrap_classic_text(&text, max_width, |index, byte| {
-        if styled {
-            let style = ppc_te_style_at_offset(&style_runs, index);
-            ppc_text_width_bytes(style.font, style.size, style.face, &[byte])
-        } else {
-            ppc_text_byte_advance_for_font(byte, font, size)
-        }
-    });
+    let lines = if ppc_te_literal_lf(memory, te_handle, te_ptr, &text) {
+        vec![crate::quickdraw::text::WrappedTextLine {
+            start: 0,
+            visible_end: text.len(),
+            next: text.len(),
+        }]
+    } else {
+        crate::quickdraw::text::wrap_classic_text(&text, max_width, |index, byte| {
+            if styled {
+                let style = ppc_te_style_at_offset(&style_runs, index);
+                ppc_text_width_bytes(style.font, style.size, style.face, &[byte])
+            } else {
+                ppc_text_byte_advance_for_font(byte, font, size)
+            }
+        })
+    };
     let starts = lines
         .iter()
         .map(|line| line.start.min(u16::MAX as usize) as u16)
@@ -1594,7 +1624,14 @@ pub(super) fn ppc_te_point_to_offset(
     v: i16,
     h: i16,
 ) -> Option<usize> {
-    ppc_te_hit_test(memory, handles, te_handle, v, h).map(|(caret, _)| caret)
+    ppc_te_hit_test(memory, handles, te_handle, v, h, PpcCaretMode::TextEdit)
+        .map(|(caret, _)| caret)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PpcCaretMode {
+    TextEdit,
+    Dialog,
 }
 
 // The caret snaps to the nearest edge, but a double-click anywhere
@@ -1605,6 +1642,7 @@ pub(super) fn ppc_te_hit_test(
     te_handle: u32,
     v: i16,
     h: i16,
+    mode: PpcCaretMode,
 ) -> Option<(usize, usize)> {
     let te_ptr = ppc_te_record_ptr(memory, te_handle)?;
     let text = ppc_te_text_bytes(memory, handles, te_handle)?;
@@ -1643,9 +1681,10 @@ pub(super) fn ppc_te_hit_test(
     }
     let (start, end) =
         ppc_te_line_range(memory, te_ptr, line, text.len()).unwrap_or((text.len(), text.len()));
+    let literal_lf = ppc_te_literal_lf(memory, te_handle, te_ptr, &text);
     let visible_end = (start..end)
         .rev()
-        .find(|index| !matches!(text[*index], b'\r' | b'\n'))
+        .find(|index| !is_break(text[*index], literal_lf))
         .map_or(start, |index| index + 1);
     let width = if styled {
         ppc_te_measure_text_width_styled(&style_runs, &text, start, visible_end)
@@ -1664,9 +1703,20 @@ pub(super) fn ppc_te_hit_test(
             ppc_text_byte_advance_for_font(byte, font, size)
         };
         let next = advance.saturating_add(char_width);
+        // At a shared edge the Roman dialog caret follows the character,
+        // but a double-click still targets that character.
+        if matches!(mode, PpcCaretMode::Dialog) && target_x == next && char_width > 0 {
+            return Some((start + index + 1, start + index));
+        }
         if target_x < next {
             let glyph = start + index;
-            let trailing = target_x >= advance.saturating_add(char_width / 2);
+            let midpoint = advance.saturating_add(char_width / 2);
+            // Roman dialog fields retain the leading caret through the
+            // midpoint on both mouse-down and drag tracking.
+            let trailing = match mode {
+                PpcCaretMode::TextEdit => target_x >= midpoint,
+                PpcCaretMode::Dialog => target_x > midpoint,
+            };
             return Some((glyph + usize::from(trailing), glyph));
         }
         advance = next;
@@ -1679,29 +1729,101 @@ pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
     let mut word_start = offset.min(text.len().saturating_sub(1));
     let mut word_end = word_start;
     let is_space = |b: u8| matches!(b, b' ' | 0xCA); // MacRoman nonbreaking space
-    if text.get(word_start).copied().is_some_and(is_space) {
-        while word_start > 0 && is_space(text[word_start - 1]) {
-            word_start -= 1;
-        }
-        while text.get(word_end).copied().is_some_and(is_space) {
-            word_end += 1;
-        }
-        return (word_start, word_end);
-    }
     // Roman TextEdit joins hyphenated letters, but splits numeric ranges
     // and repeated hyphens. Keep accented MacRoman letters eligible.
-    // Currency, trademark and math symbols split words just like punctuation.
+    // Spacing acute and diaeresis (0xAB, 0xAC) also split words.
     let macroman_separator = |b: u8| {
         matches!(
             b,
-            0xA0..=0xA6 | 0xA8..=0xAA | 0xAD | 0xB0..=0xBD | 0xC0..=0xC9
+            0xA0..=0xA6 | 0xA8..=0xAD | 0xB0..=0xBD | 0xC0..=0xC9
                 | 0xD0..=0xD7 | 0xDA..=0xDD | 0xE0..=0xE4 | 0xF0
         )
     };
     let letter = |b: u8| {
         b.is_ascii_alphabetic() || (!b.is_ascii() && !is_space(b) && !macroman_separator(b))
     };
-    let is_separator = |i: usize| match text[i] {
+    // MacRoman £, ¥ and the currency sign (0xDB) prefix amounts like $.
+    let prefix = |i: usize| {
+        matches!(text.get(i), Some(b'.' | b'$' | 0xA3 | 0xB4 | 0xDB))
+            && text.get(i + 1).is_some_and(u8::is_ascii_digit)
+    };
+    let numeric_sign = |b: u8| matches!(b, b'%' | 0xA2 | 0xE4);
+    let spaced_mark = |b: u8| {
+        numeric_sign(b)
+            || matches!(b, 0xD5 | 0xDA)
+            || br#",/-':;!?&*@=#()+"_[]{}<>^|\"#.contains(&b)
+    };
+    let suffix = |i: usize| {
+        i > 0 && text.get(i).copied().is_some_and(numeric_sign) && text[i - 1].is_ascii_digit()
+    };
+    // A nonbreaking space can bind punctuation to the word on its left.
+    // The gap classifier checks the character before the run of spaces.
+    let trailing_mark = |i: usize| {
+        i > 0
+            && text[i - 1] == 0xCA
+            && match text.get(i) {
+                Some(&b) if spaced_mark(b) => true,
+                Some(b'.' | b'$') => text.get(i + 1).copied().is_some_and(letter),
+                _ => false,
+            }
+    };
+    // Roman TextEdit keeps an embedded nonbreaking space inside a word.
+    // Use the same boundary for clicks on the gap and scans from either side.
+    let word_char = |b: u8| letter(b) || b.is_ascii_digit();
+    // Classify consecutive nonbreaking spaces by their outer neighbors.
+    // Cache the run so scanning a long gap in either direction stays linear.
+    let mut last_gap = (0, 0, false);
+    let mut space_break = |i: usize| match text.get(i) {
+        Some(b' ') => true,
+        Some(0xCA) => {
+            let (start, end, breaks) = last_gap;
+            if (start..end).contains(&i) {
+                return breaks;
+            }
+            let mut start = i;
+            let mut end = i + 1;
+            while start > 0 && text[start - 1] == 0xCA {
+                start -= 1;
+            }
+            while text.get(end) == Some(&0xCA) {
+                end += 1;
+            }
+            let binds_mark = start > 0
+                && trailing_mark(end)
+                && if spaced_mark(text[end]) {
+                    word_char(text[start - 1])
+                } else {
+                    letter(text[start - 1])
+                };
+            let breaks = start == 0
+                || !(word_char(text[start - 1]) || suffix(start - 1))
+                || !(text.get(end).copied().is_some_and(word_char)
+                    || prefix(end)
+                    || binds_mark);
+            last_gap = (start, end, breaks);
+            breaks
+        }
+        _ => false,
+    };
+    if space_break(word_start) {
+        while word_start > 0 && space_break(word_start - 1) {
+            word_start -= 1;
+        }
+        while space_break(word_end) {
+            word_end += 1;
+        }
+        return (word_start, word_end);
+    }
+    if trailing_mark(word_start) && !space_break(word_start - 1) {
+        word_start -= 1;
+    }
+    let mut is_separator = |i: usize| match text[i] {
+        // A direct hit on a control glyph selects that byte, just as
+        // scans from adjacent words stop at it.
+        0x00..=0x1F => true,
+        // A numeric prefix following an embedded nonbreaking space
+        // belongs to the same word even when scanning from the left.
+        _ if i > 0 && text[i - 1] == 0xCA && prefix(i) => space_break(i - 1),
         // Periods and both forms of apostrophe join like neighbors only.
         b'.' | b'\'' | 0xD5 => {
             if i == 0 || i + 1 == text.len() {
@@ -1710,26 +1832,24 @@ pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
             let (prev, next) = (text[i - 1], text[i + 1]);
             !((letter(prev) && letter(next)) || (prev.is_ascii_digit() && next.is_ascii_digit()))
         }
-        b if is_space(b) || macroman_separator(b) => true,
-        b'-' => !(i > 0 && letter(text[i - 1]) && text.get(i + 1).copied().is_some_and(letter)),
-        b',' => {
+        // Like a comma, the MacRoman fraction slash joins adjacent digits.
+        // ASCII '/' remains ordinary punctuation.
+        b',' | 0xDA => {
             !(i > 0
                 && text[i - 1].is_ascii_digit()
                 && text.get(i + 1).is_some_and(u8::is_ascii_digit))
         }
+        0xCA => space_break(i),
+        // A numeric suffix normally ends the word, but an embedded
+        // nonbreaking space connects it to the following word.
+        _ if suffix(i) && text.get(i + 1) == Some(&0xCA) => space_break(i + 1),
+        b if macroman_separator(b) => true,
+        b'-' => !(i > 0 && letter(text[i - 1]) && text.get(i + 1).copied().is_some_and(letter)),
         b => b.is_ascii_punctuation(),
     };
     // Roman TextEdit attaches these marks on one side only. Start a
     // click on the mark at its digit, then include the mark after scanning
     // so it still separates adjacent words ("a$12", "12%34").
-    // MacRoman £, ¥ and the currency sign (0xDB) prefix amounts like $.
-    let prefix = |i: usize| {
-        matches!(text.get(i), Some(b'.' | b'$' | 0xA3 | 0xB4 | 0xDB))
-            && text.get(i + 1).is_some_and(u8::is_ascii_digit)
-    };
-    let suffix = |i: usize| {
-        i > 0 && matches!(text.get(i), Some(b'%' | 0xA2 | 0xE4)) && text[i - 1].is_ascii_digit()
-    };
     if prefix(word_start) {
         word_start += 1;
     } else if suffix(word_start) {
@@ -1747,7 +1867,7 @@ pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
     while word_end < text.len() && text[word_end] > b' ' && !is_separator(word_end) {
         word_end += 1;
     }
-    if suffix(word_end) {
+    if suffix(word_end) || trailing_mark(word_end) {
         word_end += 1;
     }
     (word_start, word_end)
@@ -1759,6 +1879,7 @@ pub(super) fn ppc_te_click(
     handles: &[PpcHandleRecord],
     te_handle: u32,
     (v, h): (i16, i16),
+    mode: PpcCaretMode,
     extend: bool,
     tick_count: u32,
     direction: Option<&mut Option<(u32, u16, u16)>>,
@@ -1766,7 +1887,7 @@ pub(super) fn ppc_te_click(
     let previous = direction.as_deref().copied().flatten();
     let te_ptr = ppc_te_record_ptr(memory, te_handle)?;
     let text = ppc_te_text_bytes(memory, handles, te_handle)?;
-    let (offset, glyph) = ppc_te_hit_test(memory, handles, te_handle, v, h)?;
+    let (offset, glyph) = ppc_te_hit_test(memory, handles, te_handle, v, h, mode)?;
 
     let previous_time = memory
         .read_u32_be(te_ptr + PPC_TE_CLICK_TIME_OFFSET)
@@ -2035,9 +2156,10 @@ pub(super) fn ppc_te_get_point(
             .map(|range| range.1)
             .unwrap_or(text.len())
     };
+    let literal_lf = ppc_te_literal_lf(memory, te_handle, te_ptr, &text);
     let visible_end = (start..line_end)
         .rev()
-        .find(|index| !matches!(text[*index], b'\r' | b'\n'))
+        .find(|index| !is_break(text[*index], literal_lf))
         .map_or(start, |index| index + 1);
     let line_width = if styled {
         ppc_te_measure_text_width_styled(&style_runs, &text, start, visible_end)
@@ -2531,9 +2653,11 @@ pub(super) fn ppc_te_draw(
         top,
         fallback_line_height,
     );
+    let literal_lf = ppc_te_literal_lf(memory, te_handle, te_ptr, &text);
+    let trailing = |byte| byte == b' ' || is_break(byte, literal_lf);
     for (line, &(start, end)) in lines.iter().enumerate() {
         let mut visible_end = end;
-        while visible_end > start && matches!(text[visible_end - 1], b' ' | b'\r' | b'\n') {
+        while visible_end > start && trailing(text[visible_end - 1]) {
             visible_end -= 1;
         }
         let width = if styled {
@@ -2657,7 +2781,7 @@ pub(super) fn ppc_te_draw(
             let (start, end) = lines[line];
             'caret: {
                 let mut visible_end = end;
-                while visible_end > start && matches!(text[visible_end - 1], b' ' | b'\r' | b'\n') {
+                while visible_end > start && trailing(text[visible_end - 1]) {
                     visible_end -= 1;
                 }
                 let (line_height, _) = if styled {
@@ -2682,7 +2806,7 @@ pub(super) fn ppc_te_draw(
                 // character before it, including trailing spaces; only a
                 // line's closing break is not measured.
                 let mut break_start = end;
-                while break_start > start && matches!(text[break_start - 1], b'\r' | b'\n') {
+                while break_start > start && is_break(text[break_start - 1], literal_lf) {
                     break_start -= 1;
                 }
                 let caret_offset = sel_start.min(break_start).max(start);

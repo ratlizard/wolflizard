@@ -2261,6 +2261,31 @@ fn te_cal_text_takes_the_text_length_from_a_replaced_text_handle() {
 }
 
 #[test]
+fn ppc_te_word_bounds_select_an_embedded_control_symbol() {
+    // Mac OS 8.1 Find File selects just the Home or Control-Q glyph.
+    for symbol in [0x01, 0x11] {
+        let text = [b'a', symbol, b'b'];
+        assert_eq!(ppc_te_word_bounds(&text, 1), (1, 2));
+        assert_eq!(ppc_te_word_bounds(&text, 0), (0, 1));
+        assert_eq!(ppc_te_word_bounds(&text, 2), (2, 3));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_distinguish_spacing_accents_from_accented_letters() {
+    for accent in [0xAB, 0xAC] {
+        let text = [b'a', accent, b'b'];
+        for offset in 0..text.len() {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (offset, offset + 1));
+        }
+    }
+    // Precomposed é and ë still belong to the surrounding word.
+    for letter in [0x8E, 0x91] {
+        assert_eq!(ppc_te_word_bounds(&[b'a', letter, b'b'], 1), (0, 3));
+    }
+}
+
+#[test]
 fn ppc_te_word_bounds_handles_separators_and_numeric_commas() {
     assert_eq!(ppc_te_word_bounds(b"caf\x8E-bar", 3), (0, 8));
     for (text, ranges) in [
@@ -2313,6 +2338,19 @@ fn ppc_te_word_bounds_handles_separators_and_numeric_commas() {
                     "{text} at {offset}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_join_digits_across_macroman_fraction_slash() {
+    // Roman TextEdit distinguishes the fraction slash from ASCII '/'.
+    for offset in 0..5 {
+        assert_eq!(ppc_te_word_bounds(b"12\xDA34", offset), (0, 5));
+    }
+    for text in [b"1/2", b"a\xDA2", b"1\xDAb"] {
+        for offset in 0..3 {
+            assert_eq!(ppc_te_word_bounds(text, offset), (offset, offset + 1));
         }
     }
 }
@@ -2394,4 +2432,193 @@ fn ppc_te_word_bounds_group_macroman_nonbreaking_spaces_with_spaces() {
     }
     assert_eq!(ppc_te_word_bounds(text, 6), (5, 7));
     assert_eq!(ppc_te_word_bounds(b"a-\xCA", 0), (0, 1));
+}
+
+#[test]
+fn ppc_te_word_bounds_join_words_across_embedded_nonbreaking_spaces() {
+    for text in [b"a\xCAc", b"1\xCA2", b"\x8E\xCAc"] {
+        for offset in 0..text.len() {
+            assert_eq!(ppc_te_word_bounds(text, offset), (0, 3));
+        }
+    }
+    assert_eq!(ppc_te_word_bounds(b"a c", 1), (1, 2));
+    assert_eq!(ppc_te_word_bounds(b"a\xCA", 1), (1, 2));
+    assert_eq!(ppc_te_word_bounds(b"\xCAc", 0), (0, 1));
+}
+
+#[test]
+fn ppc_te_word_bounds_include_ascii_punctuation_after_a_nonbreaking_space() {
+    for mark in *br#":;!?&*@=#()+"_[]{}<>^|\"# {
+        for (left, right) in [(b'a', b'b'), (b'1', b'2')] {
+            let text = [left, 0xCA, mark, right];
+            for offset in 0..3 {
+                assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+            }
+            assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+            assert_eq!(ppc_te_word_bounds(&[left, b' ', mark, right], 0), (0, 1));
+            assert_eq!(ppc_te_word_bounds(&[left, mark, right], 1), (1, 2));
+        }
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_include_a_comma_after_a_nonbreaking_space() {
+    for first in [b'a', b'1'] {
+        let text = [first, 0xCA, b',', b'b'];
+        for offset in 0..3 {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+        }
+        assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+        assert_eq!(ppc_te_word_bounds(&[first, b' ', b',', b'b'], 0), (0, 1));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_include_an_ascii_slash_after_a_nonbreaking_space() {
+    for (left, right) in [(b'a', b'b'), (b'1', b'2')] {
+        let text = [left, 0xCA, b'/', right];
+        for offset in 0..3 {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+        }
+        assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+        assert_eq!(ppc_te_word_bounds(&[left, b' ', b'/', right], 0), (0, 1));
+        assert_eq!(ppc_te_word_bounds(&[left, b'/', right], 1), (1, 2));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_include_a_fraction_slash_after_a_nonbreaking_space() {
+    for first in [b'a', b'1'] {
+        let text = [first, 0xCA, 0xDA, b'b'];
+        for offset in 0..3 {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+        }
+        assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+        assert_eq!(ppc_te_word_bounds(&[first, b' ', 0xDA, b'b'], 0), (0, 1));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_attach_apostrophes_after_nonbreaking_spaces() {
+    for quote in [b'\'', 0xD5] {
+        for (left, right) in [(b'a', b'1'), (b'1', b'b'), (b'1', b'2'), (b'a', b'b')] {
+            let text = [left, 0xCA, quote, right];
+            for offset in 0..3 {
+                assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+            }
+            assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+        }
+        assert_eq!(ppc_te_word_bounds(&[b'a', 0xCA, quote], 2), (0, 3));
+        assert_eq!(ppc_te_word_bounds(&[b'a', b' ', quote, b'b'], 0), (0, 1));
+        assert_eq!(ppc_te_word_bounds(&[b'a', quote, b'b'], 1), (0, 3));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_include_a_hyphen_after_a_nonbreaking_space() {
+    for text in [b"a\xCA-1", b"1\xCA-b", b"1\xCA-2"] {
+        for offset in 0..3 {
+            assert_eq!(ppc_te_word_bounds(text, offset), (0, 3));
+        }
+        assert_eq!(ppc_te_word_bounds(text, 3), (3, 4));
+    }
+    assert_eq!(ppc_te_word_bounds(b"1\xCA-", 0), (0, 3));
+    assert_eq!(ppc_te_word_bounds(b"a -1", 0), (0, 1));
+    assert_eq!(ppc_te_word_bounds(b"1-2", 0), (0, 1));
+}
+
+#[test]
+fn ppc_te_word_bounds_include_a_connector_after_a_nonbreaking_space() {
+    for mark in [b'-', b'.'] {
+        let text = [b'a', 0xCA, mark, b'b'];
+        for offset in 0..3 {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+        }
+        assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+        assert_eq!(ppc_te_word_bounds(&[b'a', b' ', mark, b'b'], 0), (0, 1));
+    }
+    assert_eq!(ppc_te_word_bounds(b"a\xCA.2", 0), (0, 4));
+}
+
+#[test]
+fn ppc_te_word_bounds_join_runs_of_embedded_nonbreaking_spaces() {
+    for text in [b"a\xCA\xCAb".as_slice(), b"1\xCA\xCA\xCA2", b"1%\xCA\xCA$2"] {
+        for offset in 0..text.len() {
+            assert_eq!(ppc_te_word_bounds(text, offset), (0, text.len()));
+        }
+    }
+    for offset in 1..3 {
+        assert_eq!(ppc_te_word_bounds(b"a  b", offset), (1, 3));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_include_a_percent_after_a_nonbreaking_space() {
+    for text in [b"1\xCA%b".as_slice(), b"1\xCA%", b"12\xCA\xCA%3"] {
+        let end = text.iter().position(|&b| b == b'%').unwrap() + 1;
+        for offset in 0..end {
+            assert_eq!(ppc_te_word_bounds(text, offset), (0, end));
+        }
+        if end < text.len() {
+            assert_eq!(ppc_te_word_bounds(text, end), (end, text.len()));
+        }
+    }
+    assert_eq!(ppc_te_word_bounds(b"1 %b", 0), (0, 1));
+    assert_eq!(ppc_te_word_bounds(b"1 %b", 2), (2, 3));
+}
+
+#[test]
+fn ppc_te_word_bounds_include_spaced_numeric_signs() {
+    for sign in [b'%', 0xA2, 0xE4] {
+        let text = [b'1', 0xCA, sign, b'b'];
+        for offset in 0..3 {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+        }
+        assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+        assert_eq!(ppc_te_word_bounds(&[b'1', b' ', sign], 0), (0, 1));
+        assert_eq!(ppc_te_word_bounds(&[b'a', 0xCA, sign, b'b'], 0), (0, 3));
+        assert_eq!(ppc_te_word_bounds(&[b'a', sign, b'b'], 0), (0, 1));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_join_numeric_suffixes_across_nonbreaking_spaces() {
+    for suffix in [b'%', 0xA2, 0xE4] {
+        let amount = [b'1', suffix, 0xCA, b'2'];
+        for offset in 0..amount.len() {
+            assert_eq!(ppc_te_word_bounds(&amount, offset), (0, 4));
+        }
+        let spaced = [b'1', suffix, b' ', b'2'];
+        assert_eq!(ppc_te_word_bounds(&spaced, 0), (0, 2));
+        assert_eq!(ppc_te_word_bounds(&spaced, 2), (2, 3));
+        assert_eq!(ppc_te_word_bounds(&[b'1', suffix, 0xCA], 1), (0, 2));
+        assert_eq!(ppc_te_word_bounds(&[b'a', suffix, 0xCA, b'2'], 0), (0, 1));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_join_numeric_prefixes_across_nonbreaking_spaces() {
+    for prefix in [b'$', b'.', 0xA3, 0xB4, 0xDB] {
+        let amount = [b'1', 0xCA, prefix, b'2'];
+        for offset in 0..amount.len() {
+            assert_eq!(ppc_te_word_bounds(&amount, offset), (0, 4));
+        }
+        let spaced = [b'1', b' ', prefix, b'2'];
+        assert_eq!(ppc_te_word_bounds(&spaced, 0), (0, 1));
+        assert_eq!(ppc_te_word_bounds(&spaced, 2), (2, 4));
+        assert_eq!(ppc_te_word_bounds(&[0xCA, prefix, b'2'], 2), (1, 3));
+        assert_eq!(ppc_te_word_bounds(&[b'1', 0xCA, prefix, b'a'], 0), (0, 1));
+    }
+}
+
+#[test]
+fn ppc_te_word_bounds_attach_a_spaced_dollar_unless_it_prefixes_an_amount() {
+    for offset in 0..3 {
+        assert_eq!(ppc_te_word_bounds(b"a\xCA$b", offset), (0, 3));
+    }
+    assert_eq!(ppc_te_word_bounds(b"a\xCA$b", 3), (3, 4));
+    for offset in 0..4 {
+        assert_eq!(ppc_te_word_bounds(b"a\xCA$2", offset), (0, 4));
+    }
+    assert_eq!(ppc_te_word_bounds(b"a $b", 2), (2, 3));
 }

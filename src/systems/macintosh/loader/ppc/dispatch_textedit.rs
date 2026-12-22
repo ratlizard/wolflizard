@@ -651,6 +651,7 @@ pub(super) fn dispatch_textedit_import(
                     handles,
                     te_handle,
                     (v, h),
+                    PpcCaretMode::TextEdit,
                     cpu.gpr[4] != 0,
                     tick_count,
                     None,

@@ -938,6 +938,11 @@ pub struct MacMemoryBus {
     /// Store-order watch over the legacy sound buffers; see
     /// [`MacMemoryBus::watch_legacy_sound`].
     legacy_sound_watch: Option<Box<LegacySoundWatch>>,
+    /// Whether the last 68K batch had tracked stores; see
+    /// [`MacMemoryBus::direct_window_allowed`].
+    last_batch_tracked: bool,
+    /// Returns from tracked stores to the direct window so far.
+    direct_window_returns: u8,
     /// Original byte values for a short, explicitly requested execution
     /// probe. While present, fast-memory and bulk-write paths are disabled so
     /// every guest and HLE write passes through `write_byte`. Comparing the
@@ -1915,6 +1920,8 @@ impl MacMemoryBus {
             readonly_code_span: None,
             store_attention_span: None,
             legacy_sound_watch: None,
+            last_batch_tracked: false,
+            direct_window_returns: 0,
             write_probe_original: None,
             write_probe_stores: 0,
             access_watch: None,
@@ -2017,6 +2024,8 @@ impl MacMemoryBus {
             readonly_code_span: None,
             store_attention_span: None,
             legacy_sound_watch: None,
+            last_batch_tracked: false,
+            direct_window_returns: 0,
             write_probe_original: None,
             write_probe_stores: 0,
             access_watch: None,
@@ -4150,6 +4159,35 @@ impl MacMemoryBus {
         self.store_filter.as_deref().and_then(|f| f.get(index).copied())
     }
 
+    /// Whether the next 68K batch may write RAM directly. The m68k crate
+    /// compiles a trace for direct or for tracked stores and discards it when
+    /// a batch comes with the other kind, so a guest that goes back and forth
+    /// spends its time in the compiler. The idle proofs do that: each arms a
+    /// write probe for a moment, which needs tracked stores. In Mission
+    /// T.H.I.N.K.'s opening movie 1,150 traces were compiled 34,000 times in
+    /// 400 million instructions, for 15 of 22 seconds. After a few returns the
+    /// stores stay tracked, which is correct for every guest.
+    ///
+    /// The crate never requests tracked memory for a CPU before the 68020, so
+    /// there the count stays 0 and the window stays direct.
+    #[inline]
+    pub(crate) fn direct_window_allowed(&mut self) -> bool {
+        const DIRECT_WINDOW_RETURNS: u8 = 8;
+        if self.direct_window_returns >= DIRECT_WINDOW_RETURNS {
+            return false;
+        }
+        if std::mem::take(&mut self.last_batch_tracked) {
+            self.direct_window_returns += 1;
+        }
+        true
+    }
+
+    /// The next batch runs with tracked stores.
+    #[inline]
+    pub(crate) fn note_tracked_batch(&mut self) {
+        self.last_batch_tracked = true;
+    }
+
     /// Raw window over guest RAM for the m68k fastmem path, or `None`
     /// while any per-access diagnostic (framebuffer-write tracer, memory
     /// read/write tracer, watchpoint) needs to observe individual bus
@@ -5397,6 +5435,38 @@ mod tests {
 
         assert!(bus.finish_write_probe_unchanged());
         assert!(bus.fast_mem_window().is_some());
+    }
+
+    #[test]
+    fn repeated_write_probes_leave_batches_on_tracked_stores() {
+        use m68k::AddressBus;
+
+        let mut bus = MacMemoryBus::new(1024);
+        for _ in 0..100 {
+            assert!(AddressBus::fast_mem(&mut bus).is_some(), "no probe yet");
+        }
+        let mut direct = 0;
+        for _ in 0..100 {
+            bus.begin_write_probe();
+            assert!(AddressBus::fast_mem(&mut bus).is_none());
+            assert!(AddressBus::tracked_mem(&mut bus).is_some());
+            assert!(bus.finish_write_probe_unchanged());
+            if AddressBus::fast_mem(&mut bus).is_some() {
+                direct += 1;
+            } else {
+                assert!(AddressBus::tracked_mem(&mut bus).is_some());
+            }
+        }
+        assert_eq!(direct, 8);
+
+        // A CPU without tracked traces never calls tracked_mem.
+        let mut bus = MacMemoryBus::new(1024);
+        for _ in 0..100 {
+            bus.begin_write_probe();
+            assert!(AddressBus::fast_mem(&mut bus).is_none());
+            assert!(bus.finish_write_probe_unchanged());
+            assert!(AddressBus::fast_mem(&mut bus).is_some());
+        }
     }
 
     #[test]

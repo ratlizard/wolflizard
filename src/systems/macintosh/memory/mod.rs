@@ -131,11 +131,14 @@ impl m68k::AddressBus for MacMemoryBus {
     #[inline]
     fn fast_mem(&mut self) -> Option<m68k::FastMem> {
         let (ptr, len) = self.fast_mem_window()?;
-        Some(m68k::FastMem { ptr, base: 0, len })
+        // `None` here makes the batch loop call `tracked_mem` next.
+        self.direct_window_allowed()
+            .then_some(m68k::FastMem { ptr, base: 0, len })
     }
 
     fn tracked_mem(&mut self) -> Option<m68k::TrackedMem> {
         let (ptr, len) = self.tracked_mem_window()?;
+        self.note_tracked_batch();
         Some(m68k::TrackedMem { ptr, base: 0, len })
     }
 

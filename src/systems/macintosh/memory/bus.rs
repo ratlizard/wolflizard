@@ -938,6 +938,11 @@ pub struct MacMemoryBus {
     /// Store-order watch over the legacy sound buffers; see
     /// [`MacMemoryBus::watch_legacy_sound`].
     legacy_sound_watch: Option<Box<LegacySoundWatch>>,
+    /// Whether the last 68K batch had tracked stores; see
+    /// [`MacMemoryBus::direct_window_allowed`].
+    last_batch_tracked: bool,
+    /// Returns from tracked stores to the direct window so far.
+    direct_window_returns: u8,
     /// Original byte values for a short, explicitly requested execution
     /// probe. While present, fast-memory and bulk-write paths are disabled so
     /// every guest and HLE write passes through `write_byte`. Comparing the
@@ -1915,6 +1920,8 @@ impl MacMemoryBus {
             readonly_code_span: None,
             store_attention_span: None,
             legacy_sound_watch: None,
+            last_batch_tracked: false,
+            direct_window_returns: 0,
             write_probe_original: None,
             write_probe_stores: 0,
             access_watch: None,
@@ -2017,6 +2024,8 @@ impl MacMemoryBus {
             readonly_code_span: None,
             store_attention_span: None,
             legacy_sound_watch: None,
+            last_batch_tracked: false,
+            direct_window_returns: 0,
             write_probe_original: None,
             write_probe_stores: 0,
             access_watch: None,
@@ -3331,7 +3340,9 @@ impl MacMemoryBus {
         let Some(mut p) = self.presentation.as_mut() else {
             return false;
         };
-        if p.write_offscreen_span(address, data.len()) {
+        if p.write_offscreen_span(address, data.len())
+            || p.write_offscreen_glyph_span(address, data)
+        {
             drop(p);
             self.ram.write_bytes_in_bounds(address as usize, data);
         } else if p.can_sync_plain_screen_row(address, data.len()) {
@@ -3345,6 +3356,95 @@ impl MacMemoryBus {
         } else {
             return false;
         }
+        self.refresh_store_filter();
+        true
+    }
+
+    /// How an 8bpp bitmap glyph writes a covered pixel byte: either a constant
+    /// palette index (`srcCopy`/`srcOr`/`notSrcCopy`/`srcBic`), an indexed
+    /// invert (`srcXor`), or unchanged (`notSrcOr`/`notSrcXor`/`notSrcBic`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_outline_glyph_span_and_write_8bpp(
+        &mut self,
+        address: u32,
+        (x0, y): (i16, i16),
+        foreground: u8,
+        stored: &[u8],
+        written_threshold: u8,
+        constant_write: Option<u8>,
+        invert_write: bool,
+    ) -> bool {
+        let count = stored.len();
+        if count == 0
+            || written_threshold == 0
+            || self.foreign_address_space.is_some()
+            || self.legacy_sound_watch.is_some()
+            || !self.presented_bytes_gates_open()
+            || self.observes_individual_reads()
+        {
+            return false;
+        }
+        let Some(translated) = self.range_translates_contiguously(address, count) else {
+            return false;
+        };
+        if translated != address {
+            return false;
+        }
+        let end = u64::from(translated) + count as u64;
+        if end > u64::from(self.ram_size)
+            || self.readonly_code_overlaps(translated, count as u32)
+        {
+            return false;
+        }
+        let mut p = match self.presentation.as_mut() {
+            Some(p) if p.can_paint_and_write_offscreen_glyph_span(translated, count) => p,
+            _ => return false,
+        };
+        let mut bg_stack = [0u8; 64];
+        let mut bg_heap;
+        let backgrounds: &mut [u8] = if count <= bg_stack.len() {
+            &mut bg_stack[..count]
+        } else {
+            bg_heap = vec![0u8; count];
+            &mut bg_heap
+        };
+        let Some(ram_slice) = self.ram.slice_at_mut(translated as usize, count) else {
+            return false;
+        };
+        backgrounds.copy_from_slice(ram_slice);
+        let mut written_count = 0usize;
+        if let Some(pixel) = constant_write {
+            for i in 0..count {
+                if stored[i] >= written_threshold {
+                    ram_slice[i] = pixel;
+                    written_count += 1;
+                }
+            }
+        } else if invert_write {
+            for i in 0..count {
+                if stored[i] >= written_threshold {
+                    ram_slice[i] = !backgrounds[i];
+                    written_count += 1;
+                }
+            }
+        } else {
+            for &s in stored {
+                if s >= written_threshold {
+                    written_count += 1;
+                }
+            }
+        }
+        p.glyph_span_and_write_offscreen_8bpp(
+            translated,
+            (x0, y),
+            foreground,
+            backgrounds,
+            stored,
+            ram_slice,
+            written_threshold,
+            written_count,
+        );
+        drop(p);
         self.refresh_store_filter();
         true
     }
@@ -4057,6 +4157,44 @@ impl MacMemoryBus {
     #[cfg(test)]
     pub(crate) fn store_filter_byte(&self, index: usize) -> Option<u8> {
         self.store_filter.as_deref().and_then(|f| f.get(index).copied())
+    }
+
+    /// Whether the next 68K batch may write RAM directly. The m68k crate
+    /// compiles a trace for direct or for tracked stores and discards it when
+    /// a batch comes with the other kind, so a guest that goes back and forth
+    /// spends its time in the compiler. The idle proofs do that: each arms a
+    /// write probe for a moment, which needs tracked stores. In Mission
+    /// T.H.I.N.K.'s opening movie 1,150 traces were compiled 34,000 times in
+    /// 400 million instructions, for 15 of 22 seconds. After a few returns the
+    /// stores stay tracked, which is correct for every guest.
+    ///
+    /// The crate never requests tracked memory for a CPU before the 68020, so
+    /// there the count stays 0 and the window stays direct.
+    #[inline]
+    pub(crate) fn direct_window_allowed(&mut self) -> bool {
+        if self.direct_window_returns >= Self::DIRECT_WINDOW_RETURNS {
+            return false;
+        }
+        if std::mem::take(&mut self.last_batch_tracked) {
+            self.direct_window_returns += 1;
+        }
+        true
+    }
+
+    const DIRECT_WINDOW_RETURNS: u8 = 8;
+
+    /// Start on tracked stores, for a test that compares a run with idle
+    /// proofs to one without. Compiled traces leave the CPU's per-instruction
+    /// scratch (`dar_save`) different in the two store modes.
+    #[cfg(test)]
+    pub(crate) fn settle_on_tracked_stores(&mut self) {
+        self.direct_window_returns = Self::DIRECT_WINDOW_RETURNS;
+    }
+
+    /// The next batch runs with tracked stores.
+    #[inline]
+    pub(crate) fn note_tracked_batch(&mut self) {
+        self.last_batch_tracked = true;
     }
 
     /// Raw window over guest RAM for the m68k fastmem path, or `None`
@@ -5306,6 +5444,38 @@ mod tests {
 
         assert!(bus.finish_write_probe_unchanged());
         assert!(bus.fast_mem_window().is_some());
+    }
+
+    #[test]
+    fn repeated_write_probes_leave_batches_on_tracked_stores() {
+        use m68k::AddressBus;
+
+        let mut bus = MacMemoryBus::new(1024);
+        for _ in 0..100 {
+            assert!(AddressBus::fast_mem(&mut bus).is_some(), "no probe yet");
+        }
+        let mut direct = 0;
+        for _ in 0..100 {
+            bus.begin_write_probe();
+            assert!(AddressBus::fast_mem(&mut bus).is_none());
+            assert!(AddressBus::tracked_mem(&mut bus).is_some());
+            assert!(bus.finish_write_probe_unchanged());
+            if AddressBus::fast_mem(&mut bus).is_some() {
+                direct += 1;
+            } else {
+                assert!(AddressBus::tracked_mem(&mut bus).is_some());
+            }
+        }
+        assert_eq!(direct, 8);
+
+        // A CPU without tracked traces never calls tracked_mem.
+        let mut bus = MacMemoryBus::new(1024);
+        for _ in 0..100 {
+            bus.begin_write_probe();
+            assert!(AddressBus::fast_mem(&mut bus).is_none());
+            assert!(bus.finish_write_probe_unchanged());
+            assert!(AddressBus::fast_mem(&mut bus).is_some());
+        }
     }
 
     #[test]

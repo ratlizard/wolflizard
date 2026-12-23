@@ -2002,6 +2002,7 @@ fn ppc_dispatch_dialog_compatibility(
                                 event.where_v.saturating_sub(bounds.0),
                                 event.where_h.saturating_sub(bounds.1),
                             ),
+                            PpcCaretMode::Dialog,
                             event.modifiers & 0x0200 != 0,
                             event.when,
                             None,
@@ -4239,6 +4240,55 @@ fn ppc_initialize_dialog_items(
     }
     *last_resource_error = PPC_NO_ERR;
     true
+}
+
+// Keep viewRect fixed for clipping. Moving destRect also moves the origin
+// used by TextEdit hit testing, selection highlighting and caret drawing.
+// Return whether the existing line breaks need to be recomputed.
+fn ppc_scroll_dialog_line(
+    memory: &mut PpcSectionMem,
+    handles: &[PpcHandleRecord],
+    te_handle: u32,
+    te_ptr: u32,
+    focus: u16,
+) -> bool {
+    let Some((top, left, bottom, right)) = ppc_read_rect(memory, te_ptr + PPC_TE_VIEW_RECT_OFFSET) else {
+        return false;
+    };
+    let (font, size, height, _) = ppc_te_metrics(memory, te_ptr);
+    let width = right.saturating_sub(left);
+    if width < 3 || bottom.saturating_sub(top) >= height.saturating_mul(2)
+        || memory.read_u16_be(te_ptr + PPC_TE_TX_SIZE_OFFSET) == Some(0xffff)
+        || memory.read_u16_be(te_ptr + PPC_TE_JUST_OFFSET) != Some(0)
+    {
+        return false;
+    }
+    let Some(text) = ppc_te_text_bytes(memory, handles, te_handle) else {
+        return false;
+    };
+    let dest = te_ptr + PPC_TE_DEST_RECT_OFFSET;
+    let Some((_, origin, _, old_right)) = ppc_read_rect(memory, dest) else {
+        return false;
+    };
+    if text.contains(&b'\r') {
+        // Pasting a hard break ends horizontal scrolling.
+        return old_right == i16::MAX
+            && ppc_write_rect(memory, dest, top, left, bottom, right).is_some();
+    }
+    // Allow one pixel each for the left inset and the insertion bar.
+    let available = width - 2;
+    let total = ppc_text_bytes_advance_for_font(&text, font, size);
+    let limit = (total - available).max(0);
+    let caret = ppc_text_bytes_advance_for_font(&text[..usize::from(focus).min(text.len())], font, size);
+    let previous = left.saturating_sub(origin).min(limit);
+    let scroll = previous.clamp((caret - available).max(0), caret);
+    let x = left.saturating_sub(scroll);
+    let new_right = if limit > 0 { i16::MAX } else { right };
+    if (origin, old_right) == (x, new_right) {
+        return false;
+    }
+    let _ = ppc_write_rect(memory, dest, top, x, bottom, new_right);
+    memory.read_u16_be(te_ptr + PPC_TE_N_LINES_OFFSET).is_some_and(|n| n > 1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6761,6 +6811,7 @@ fn ppc_modal_dialog(
                             memory, handles, handle,
                             tracking.mouse_v.saturating_sub(bounds.0),
                             tracking.mouse_h.saturating_sub(bounds.1),
+                            PpcCaretMode::Dialog,
                         )?;
                         let ptr = ppc_te_record_ptr(memory, handle)?;
                         // Extend a double-click by whole words, keeping the
@@ -6983,6 +7034,7 @@ fn ppc_modal_dialog(
                                 event.where_v.saturating_sub(bounds.0),
                                 event.where_h.saturating_sub(bounds.1),
                             ),
+                            PpcCaretMode::Dialog,
                             event.modifiers & 0x0200 != 0,
                             event.when,
                             Some(&mut startup.modal_shift_selection),
@@ -7190,7 +7242,12 @@ fn ppc_modal_dialog(
                     );
                 }
                 None
-            } else if matches!(character, 0x08 | 0x1c..=0xff) {
+            } else if matches!(
+                character,
+                0x01..=0x02 | 0x04..=0x08 | 0x0a..=0x0c | 0x0e..=0x0f | 0x11..=0x1a | 0x1c..=0xff
+            ) {
+                // Mac OS 8.1 inserts these control symbols literally, including
+                // those produced by Control-letter chords.
                 let te_handle = memory
                     .read_u32_be(dialog + DIALOG_TEXT_HANDLE_OFFSET)
                     .unwrap_or(0);
@@ -7203,8 +7260,9 @@ fn ppc_modal_dialog(
                         let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET, length);
                         handled_edit_event = true;
                     }
-                } else if matches!(character, 0x1e | 0x1f)
-                    || (shift && matches!(character, 0x1c | 0x1d))
+                } else if !command
+                    && (matches!(character, 0x1e | 0x1f)
+                        || (shift && matches!(character, 0x1c | 0x1d)))
                 {
                     // TEKey only gets a character byte. Handle Shift here, while
                     // the event modifiers and direction of selection are available.
@@ -7261,9 +7319,9 @@ fn ppc_modal_dialog(
                         // Copy leaves the selection and its moving edge intact.
                         handled_edit_event = cut && *last_mem_error == PPC_NO_ERR;
                     }
-                } else if !command || matches!(character, 0x1c | 0x1d) {
-                    // TEKey only sees the byte. Keep horizontal navigation, but
-                    // don't turn unhandled shortcuts into typing or deletion.
+                } else if !command {
+                    // TEKey only sees the byte. An unhandled Command shortcut
+                    // must not move the caret or change the text.
                     let mut allocator = PpcProcessAllocatorView {
                         memory_manager: process_memory_manager,
                     };
@@ -7285,6 +7343,28 @@ fn ppc_modal_dialog(
                     // going through TESetText. A subsequent click starts fresh.
                     if let Some(te_ptr) = ppc_te_record_ptr(memory, te_handle) {
                         let _ = memory.write_u32_be(te_ptr + PPC_TE_CLICK_TIME_OFFSET, 0);
+                        let focus = startup.modal_shift_selection
+                            .filter(|(handle, _, _)| *handle == te_handle)
+                            .map(|(_, _, focus)| focus)
+                            .or_else(|| memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET))
+                            .unwrap_or(0);
+                        let index = memory.read_u16_be(dialog + DIALOG_EDIT_FIELD_OFFSET).unwrap_or(0);
+                        let reflow = ppc_with_dialog_edit_style(
+                            window_list, memory, handles, vfs_resources, dialog, usize::from(index),
+                            te_handle, fore_color, |memory, _| {
+                                ppc_scroll_dialog_line(memory, handles, te_handle, te_ptr, focus)
+                            },
+                        );
+                        // The first overflowing edit may already have wrapped.
+                        if reflow {
+                            let mut allocator = PpcProcessAllocatorView {
+                                memory_manager: process_memory_manager,
+                            };
+                            *last_mem_error = ppc_te_recalculate_layout(
+                                Some(&mut allocator), memory, heap_cursor, heap_limit,
+                                last_mem_error, handles, te_handle,
+                            );
+                        }
                     }
                     let _ = ppc_draw_dialog(
                         window_list,

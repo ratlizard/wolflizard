@@ -333,6 +333,7 @@ impl GuiDriver {
         output.screen_mode = runner.dispatcher().screen_mode;
         output.cursor = runner.dispatcher().cursor().cloned();
         output.warp = self.pending_warp;
+        output.menu_bar_gone = super::guest_menu_bar_gone(runner);
         #[cfg(target_os = "macos")]
         {
             output.dialog_bounds = runner

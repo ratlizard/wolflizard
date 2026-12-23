@@ -413,6 +413,9 @@ is the same as setting `SYSTEMLESS_SCREEN_WIDTH` and `SYSTEMLESS_SCREEN_HEIGHT`.
 On systems where macOS selects direct scan-out for the fullscreen surface this
 measurably reduced pointer-to-screen latency in testing (see issue #1050); the
 benefit depends on the machine and compositor state and is not guaranteed.
+`--fullscreen-with-game` starts in a window and goes full screen once, when the
+game hides its menu bar for half a second. It is the same as setting
+`SYSTEMLESS_FULLSCREEN_WITH_GAME=1`.
 
 ### Additional volumes and executable selection
 

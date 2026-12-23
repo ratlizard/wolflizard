@@ -3235,6 +3235,7 @@ struct VirtualIdleArm {
 fn virtual_idle_arm(virtual_idle: bool) -> VirtualIdleArm {
     let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
     runner.virtual_idle_enabled = virtual_idle;
+    runner.bus.settle_on_tracked_stores();
     let base = 0x0001_0000u32;
     let rect = 0x0003_0000u32;
     let watched = 0x0003_0010u32;
@@ -4367,6 +4368,7 @@ fn virtual_device_loop_preserves_cursor_and_guest_state_across_slices() {
     fn arm(enabled: bool) -> FixtureRunner {
         let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
         runner.virtual_idle_enabled = enabled;
+        runner.bus.settle_on_tracked_stores();
         let code = 0x0002_0000u32;
         let rect = 0x0030_0000u32;
         let mut words = vec![
@@ -4460,6 +4462,7 @@ fn virtual_pass_with_unbounded_trap_respects_browser_slice_boundaries() {
     fn arm(enabled: bool) -> FixtureRunner {
         let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
         runner.virtual_idle_enabled = enabled;
+        runner.bus.settle_on_tracked_stores();
         let code = 0x0002_0000u32;
         let port_out = 0x0030_0000u32;
         let mut words = vec![
@@ -4547,6 +4550,7 @@ fn sound_status_poll_cursor_preserves_slices_and_observes_new_work() {
     fn arm(virtual_idle: bool) -> FixtureRunner {
         let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
         runner.virtual_idle_enabled = virtual_idle;
+        runner.bus.settle_on_tracked_stores();
         let code = 0x0002_0000u32;
         let channel = 0x0030_0000u32;
         let status = 0x0030_1000u32;

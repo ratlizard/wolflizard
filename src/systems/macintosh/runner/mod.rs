@@ -2739,7 +2739,7 @@ impl FixtureRunner {
     /// apart from it.
     pub(crate) fn record_launch_media_files(&mut self) {
         self.launch_media_files = Some(
-            self.vfs_file_summaries()
+            self.vfs_file_stats_where(|_| true)
                 .into_iter()
                 .map(|file| file.path)
                 .collect(),
@@ -2748,7 +2748,7 @@ impl FixtureRunner {
 
     pub(crate) fn arm_installer_handoff(&mut self) {
         self.installer_handoff_baseline = Some(
-            self.vfs_file_summaries()
+            self.vfs_file_stats_where(|_| true)
                 .into_iter()
                 .map(|file| file.path)
                 .collect(),
@@ -5248,7 +5248,8 @@ impl FixtureRunner {
         let app_globals_start = app.a5_base.saturating_sub(app.code0_header.below_a5);
         self.bus.write_long(addr::CUR_STACK_BASE, app_globals_start);
         self.bus.write_long(addr::CURRENT_A5, app.a5_base);
-        self.bus.write_word(addr::ROM85, 0x0000);
+        // Preserve the bus ROM85 value. A nonpositive word makes classic startup
+        // code mask addresses to 24 bits instead of calling StripAddress.
         self.bus.write_long(addr::ROM_BASE, crate::machine_profile::CLASSIC_ROM_BASE);
         // Lo3Bytes is a constant, including when MMU32Bit is true. Legacy
         // code uses it directly to remove flag bits from tagged pointers.
@@ -5653,9 +5654,13 @@ impl FixtureRunner {
         // A booted Finder provides the standard Desktop Folder on its
         // volume. Startup extensions can query it with FindFolder using
         // kDontCreateFolder. IM:VI (1991), pp. 9-42 to 9-44.
-        if let Some(system_file) = self.vfs_file_summaries_where(|path| {
-            path.to_ascii_lowercase().ends_with("/system folder/system")
-        }).into_iter().next() {
+        if let Some(system_file) = self
+            .vfs_file_stats_where(|path| {
+                path.to_ascii_lowercase().ends_with("/system folder/system")
+            })
+            .into_iter()
+            .next()
+        {
             let volume_root = system_file.path.rsplit_once("/System Folder/")
                 .map(|(root, _)| root)
                 .unwrap_or("");
@@ -5670,10 +5675,14 @@ impl FixtureRunner {
         // application. Startup INITs and application code can then find its
         // resources through GetResource. Inside Macintosh Volume I (1985),
         // pp. I-125–I-126.
-        if let Some(system_file) = self.vfs_file_summaries_where(|path| {
-            let path = path.to_ascii_lowercase();
-            path.ends_with("/system folder/system")
-        }).into_iter().next() {
+        if let Some(system_file) = self
+            .vfs_file_stats_where(|path| {
+                let path = path.to_ascii_lowercase();
+                path.ends_with("/system folder/system")
+            })
+            .into_iter()
+            .next()
+        {
             if self.dispatcher.vfs_rsrc.contains_key(&system_file.path) {
                 let refnum = self.dispatcher.open_resource_file_from_vfs_key(
                     &mut self.bus,
@@ -5686,7 +5695,7 @@ impl FixtureRunner {
                 }
             }
         }
-        let mut files = self.vfs_file_summaries_where(|path| {
+        let mut files = self.vfs_file_stats_where(|path| {
             let path = path.to_ascii_lowercase();
             path.contains("/system folder/control panels/")
                 || path.contains("/system folder/extensions/")
@@ -5802,11 +5811,18 @@ impl FixtureRunner {
         name: &str,
         hit: Option<(u16, i16, i16)>,
     ) -> bool {
-        let Some(file) = self.vfs_file_summaries_where(|path| {
-            path.to_ascii_lowercase()
-                .contains("/system folder/control panels/")
-                && path.rsplit('/').next().is_some_and(|part| part.eq_ignore_ascii_case(name))
-        }).into_iter().find(|file| file.file_type == u32::from_be_bytes(*b"cdev")) else {
+        let Some(file) = self
+            .vfs_file_stats_where(|path| {
+                path.to_ascii_lowercase()
+                    .contains("/system folder/control panels/")
+                    && path
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|part| part.eq_ignore_ascii_case(name))
+            })
+            .into_iter()
+            .find(|file| file.file_type == u32::from_be_bytes(*b"cdev"))
+        else {
             return false;
         };
         let Some(fork) = self.dispatcher.vfs_rsrc.get(&file.path).and_then(|bytes| ResourceFork::parse(bytes)) else {
@@ -6182,12 +6198,16 @@ impl FixtureRunner {
             let height = (bottom - top).max(1) as u16;
             self.dispatcher.screen_mode = (scrn_base, rb, width, height, pixel_size);
         }
-        // A PowerPC process's Window Manager port is its main screen GWorld,
-        // which GetWMgrPort and GetCWMgrPort answer for PowerPC code. Classic
-        // code the process runs through Mixed Mode, such as an application
-        // window definition, draws in the same port (Macintosh Toolbox
-        // Essentials (1992), pp. 4-113--4-114).
-        self.dispatcher.window_manager_port = crate::loader::ppc::PPC_MAIN_GWORLD;
+        // A PowerPC process's color Window Manager port is its main screen
+        // GWorld, which GetWMgrPort and GetCWMgrPort answer for PowerPC code.
+        // Classic code the process runs through Mixed Mode, such as an
+        // application window definition, draws in the same port through
+        // GetCWMgrPort (Macintosh Toolbox Essentials (1992), pp.
+        // 4-113--4-114). Classic GetWMgrPort returns a basic GrafPort, whose
+        // portBits.bounds callers read as the screen's bounds, so it gets its
+        // own port (Inside Macintosh Volume I (1985), p. I-282), which draws
+        // in the GWorld's pixMap through the GWorld's visRgn and clipRgn.
+        self.dispatcher.window_manager_port = 0;
         self.dispatcher.window_manager_cport = crate::loader::ppc::PPC_MAIN_GWORLD;
 
         self.halted = false;
@@ -12695,6 +12715,8 @@ impl FixtureRunner {
         self.bus.write_word(addr::SCREEN_BITS + 8, 0);
         self.bus.write_word(addr::SCREEN_BITS + 10, height);
         self.bus.write_word(addr::SCREEN_BITS + 12, width);
+        self.dispatcher
+            .sync_basic_window_manager_port_with_screen(&mut self.bus);
 
         let gdevice_handle = self.dispatcher.ensure_main_gdevice(&mut self.bus);
         self.bus.write_long(0x08A4, gdevice_handle);
@@ -15693,7 +15715,6 @@ fn load_app_generic<M: MemoryBus>(
     bus.fill_zeros(load_address, globals_zero_end.saturating_sub(load_address));
     bus.write_long(0x0904, a5_base); // CurrentA5
     bus.write_word(0x0934, header.jump_table_offset as u16); // CurJTOffset - Inside Macintosh Volume II, II-62
-    bus.write_word(0x028E, 0x0000); // ROM85
     bus.write_long(crate::memory::globals::addr::ROM_BASE, crate::machine_profile::CLASSIC_ROM_BASE);
 
     // Write RTS stubs at low-memory jump vectors that some runtimes

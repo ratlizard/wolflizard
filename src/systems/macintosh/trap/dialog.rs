@@ -208,6 +208,12 @@ enum EditSelection {
     Click(u32),
 }
 
+enum TextHit {
+    Caret,
+    DialogCaret,
+    Glyph,
+}
+
 impl super::TrapDispatcher {
     fn dialog_cancel_item_configuration(&self, bus: &mut MacMemoryBus, dialog: u32) -> Option<i16> {
         let private = self.window_list.has_caller_dialog_private_storage(dialog);
@@ -1347,7 +1353,7 @@ impl super::TrapDispatcher {
     /// glyph cell contains `point` (vertical, horizontal). Used by
     /// TEGetOffset ($A83C) per Inside Macintosh Volume V, V-172.
     fn te_point_to_char(&self, bus: &MacMemoryBus, te_handle: u32, point: (i16, i16)) -> i16 {
-        self.te_hit_test(bus, te_handle, point, false)
+        self.te_hit_test(bus, te_handle, point, TextHit::Caret)
     }
 
     fn te_hit_test(
@@ -1355,7 +1361,7 @@ impl super::TrapDispatcher {
         bus: &MacMemoryBus,
         te_handle: u32,
         point: (i16, i16),
-        hit_glyph: bool,
+        hit: TextHit,
     ) -> i16 {
         let te_ptr = Self::te_record_ptr(bus, te_handle);
         if te_ptr == 0 {
@@ -1438,7 +1444,7 @@ impl super::TrapDispatcher {
         let mut x_cursor = dest_rect.1.saturating_add(left_offset);
         for (offset, byte) in text_bytes[line_start..line_end].iter().enumerate() {
             let index = line_start + offset;
-            if matches!(*byte, b'\r' | b'\n') {
+            if *byte == b'\r' || (*byte == b'\n' && !self.is_scrolled_dialog_te(bus, te_handle)) {
                 return index.min(i16::MAX as usize) as i16;
             }
             let advance = if uses_styled_runs {
@@ -1449,7 +1455,15 @@ impl super::TrapDispatcher {
             };
             // A caret snaps to the nearer edge. A word selection needs the
             // character under the pointer, including its right half.
-            let threshold = if hit_glyph { advance } else { advance / 2 };
+            let threshold = match hit {
+                TextHit::Caret => advance / 2,
+                // Roman Dialog Manager keeps the leading insertion point
+                // through the midpoint on both mouse-down and drag.
+                TextHit::DialogCaret => (advance / 2 + 1).min(advance),
+                // Roman Dialog Manager assigns the exact right edge to
+                // the preceding glyph when targeting a double-click.
+                TextHit::Glyph => advance.saturating_add(1),
+            };
             if point_h < x_cursor.saturating_add(threshold) {
                 return index.min(i16::MAX as usize) as i16;
             }
@@ -2966,6 +2980,8 @@ impl super::TrapDispatcher {
         let uses_styled_runs = styled && !style_runs.is_empty();
         let lines = if text_bytes.is_empty() {
             Vec::new()
+        } else if text_bytes.contains(&b'\n') && self.is_scrolled_dialog_te(bus, te_handle) {
+            vec![(0, text_len)]
         } else if uses_styled_runs {
             self.te_wrap_lines_styled(&style_runs, &text_bytes, (dest_rect.3 - dest_rect.1).max(0))
         } else {
@@ -4927,6 +4943,7 @@ impl super::TrapDispatcher {
             .retain(|(dlg, _), _| *dlg != dialog_ptr);
         self.dialog_control_values
             .retain(|(dlg, _), _| *dlg != dialog_ptr);
+        self.dialog_edit_scroll.retain(|(dlg, _), _| *dlg != dialog_ptr);
         self.dialog_edit_text_modified_items
             .retain(|(dlg, _)| *dlg != dialog_ptr);
         self.hidden_dialog_item_rects
@@ -5130,6 +5147,16 @@ impl super::TrapDispatcher {
         (fallback, edit_item, default_item)
     }
 
+    // Mac OS shows the prefix when a one-line field loses focus. Keep
+    // the entry for one-line layout, but retire the offscreen caret so
+    // rebinding TextEdit for the next click won't scroll back to it.
+    fn reset_modal_field_scroll(tracking: &mut DialogTrackingState, offset: &mut i16) {
+        *offset = 0;
+        let item = &mut tracking.items[(tracking.edit_item - 1) as usize];
+        item.sel_start = 0;
+        item.sel_end = 0;
+    }
+
     fn sync_tracking_active_edit_item(tracking: &mut DialogTrackingState) {
         let edit_item = tracking.edit_item;
         if edit_item <= 0 {
@@ -5154,8 +5181,9 @@ impl super::TrapDispatcher {
         let text = encode_mac_roman_lossy(&tracking.edit_text);
         let (font, _, size) = self.item_text_state();
         let width = item.rect.3.saturating_sub(item.rect.1);
-        !text.contains(&b'\r')
-            && self.te_wrap_lines(font, self.tx_face as u8, size, &text, width).len() <= 1
+        self.dialog_edit_scroll.contains_key(&(tracking.dialog_ptr, tracking.edit_item))
+            || (!text.contains(&b'\r')
+                && self.te_wrap_lines(font, self.tx_face as u8, size, &text, width).len() <= 1)
     }
 
     // Only a change to the field should trigger an editText item hit.
@@ -5178,9 +5206,9 @@ impl super::TrapDispatcher {
         } else {
             (0, text.len())
         };
-        let caret = match key {
-            0x1E => 0,
-            0x1F => text.len(),
+        let caret = match (command, key) {
+            (false, 0x1E) => 0,
+            (false, 0x1F) => text.len(),
             _ => {
                 let mut buffer = crate::text_edit::TextEditBuffer::new(text, start, end);
                 // Use the same guest TextEdit scrap as TECut, TECopy and TEPaste.
@@ -5211,8 +5239,13 @@ impl super::TrapDispatcher {
                             buffer.replace_selection(&bus.read_bytes(bus.read_long(handle), len));
                         }
                     }
-                    (true, _) => return false,
+                    // Mac OS 8.1 ModalDialog inserts Forward Delete as a
+                    // literal byte. The shared key handler treats it as Backspace.
+                    (false, 0x7F) => buffer.replace_selection(&[key]),
                     (false, _) => buffer.apply_key(key),
+                    // Unhandled shortcuts (including Command-arrows) leave
+                    // the selection intact and do not return an item hit.
+                    (true, _) => return false,
                 }
                 tracking.edit_text = decode_mac_roman(buffer.text());
                 buffer.selection().start
@@ -5294,6 +5327,58 @@ impl super::TrapDispatcher {
         true
     }
 
+    // Dialog Manager shares a TERecord across fields. Only the currently
+    // bound, horizontally scrolling field treats LF as a printable symbol.
+    fn is_scrolled_dialog_te(&self, bus: &MacMemoryBus, te_handle: u32) -> bool {
+        self.dialog_edit_scroll.keys().any(|&(dialog, item)| {
+            bus.read_long(dialog + crate::dialog_manager::DIALOG_TEXT_HANDLE_OFFSET) == te_handle
+                && bus.read_word(dialog + crate::dialog_manager::DIALOG_EDIT_FIELD_OFFSET) as i16 == item - 1
+        })
+    }
+
+    fn modal_scrolled_dest(view: (i16, i16, i16, i16), scroll: i16) -> (i16, i16, i16, i16) {
+        let left = view.1.saturating_sub(scroll);
+        (view.0, left, view.2, left.saturating_add(i16::MAX))
+    }
+
+    // Mac OS 8.1 scrolls a one-line name field horizontally as the user
+    // types. Keep the origin stable while the caret remains in view.
+    fn update_modal_edit_scroll(
+        &mut self,
+        key: (u32, i16),
+        rect: (i16, i16, i16, i16),
+        caret: Option<i16>,
+        text: &[u8],
+    ) {
+        let previous = self.dialog_edit_scroll.remove(&key).unwrap_or(0);
+        let (font, face, size) = self.item_text_state();
+        let metrics = get_font_metrics(font, Self::font_lookup_size(size));
+        let height = metrics.ascent + metrics.descent + metrics.leading;
+        let width = rect.3.saturating_sub(rect.1);
+        if width < 2 || rect.2.saturating_sub(rect.0) >= height.saturating_mul(2)
+            || text.contains(&b'\r')
+        {
+            return;
+        }
+        let measure = |end: usize| text[..end].iter().fold(0i16, |width, &byte| {
+            width.saturating_add(self.te_char_width(font, face, size, byte))
+        });
+        let total = measure(text.len());
+        if total >= width {
+            let limit = total - width + 1;
+            let mut scroll = previous.min(limit);
+            if let Some(end) = caret {
+                let x = measure((end.max(0) as usize).min(text.len()));
+                scroll = scroll.clamp((x - width + 1).max(0), x);
+            }
+            self.dialog_edit_scroll.insert(key, scroll);
+        } else if text.contains(&b'\n') {
+            // Control-J is a visible symbol. Keep the single-line layout
+            // even before the text needs to scroll.
+            self.dialog_edit_scroll.insert(key, 0);
+        }
+    }
+
     // Dialog Manager shares the selected item's text handle with TextEdit,
     // including disabled editText items used by applications for layout.
     fn bind_dialog_edit_text(
@@ -5317,10 +5402,21 @@ impl super::TrapDispatcher {
             }
             bus.write_long(te_ptr + Self::TE_HTEXT_OFFSET, item_handle);
         }
-        Self::te_write_rect_words(bus, te_ptr + Self::TE_DEST_RECT_OFFSET, item.rect);
         Self::te_write_rect_words(bus, te_ptr + Self::TE_VIEW_RECT_OFFSET, item.rect);
         let text = Self::text_item_bytes_from_handle_if_present(bus, item_handle)
             .unwrap_or_else(|| encode_mac_roman_lossy(&item.text));
+        let key = (dialog_ptr, item_no);
+        let mut dest = item.rect;
+        if self.dialog_edit_text_modified_items.contains(&key) {
+            // A selection may have been dragged left. Its sorted end
+            // does not tell us which side of the text is visible.
+            let caret = (item.sel_start == item.sel_end).then_some(item.sel_end);
+            self.update_modal_edit_scroll(key, item.rect, caret, &text);
+            if let Some(&scroll) = self.dialog_edit_scroll.get(&key) {
+                dest = Self::modal_scrolled_dest(item.rect, scroll);
+            }
+        }
+        Self::te_write_rect_words(bus, te_ptr + Self::TE_DEST_RECT_OFFSET, dest);
         self.te_set_text_contents(bus, te_handle, &text);
         let len = text.len().min(i16::MAX as usize) as i16;
         bus.write_word(
@@ -5351,14 +5447,15 @@ impl super::TrapDispatcher {
             return (start as u16, end as u16);
         }
         // Roman TextEdit joins letters across a single apostrophe, hyphen
-        // or period. Between digits, a comma replaces the hyphen in that set.
+        // or period. Between digits, comma and the MacRoman fraction slash
+        // (0xDA) also join, while hyphen and ASCII slash separate.
         let (start, end) = Self::te_word_bounds_in_text(&text, pos);
-        // MacRoman currency signs, legal symbols, math symbols and punctuation separate words.
+        // The literal Forward Delete glyph separates words like MacRoman punctuation.
         // A right single quote also acts as an apostrophe between letters or digits.
         let is_separator = |b: u8| {
             matches!(
                 b,
-                0xA0..=0xA6 | 0xA8..=0xAD | 0xB0..=0xBD | 0xC0..=0xC9
+                0x7F | 0xA0..=0xA6 | 0xA8..=0xAD | 0xB0..=0xBD | 0xC0..=0xC9
                     | 0xD0..=0xD7 | 0xDA..=0xDD | 0xE0..=0xE4 | 0xF0
             )
         };
@@ -5368,10 +5465,37 @@ impl super::TrapDispatcher {
             if !text[i].is_ascii_punctuation() && !is_separator(text[i]) {
                 continue;
             }
+            // Keep numeric prefixes and suffixes attached to their digit
+            // when a nonbreaking space binds the opposite side.
+            let numeric_prefix = matches!(text[i], b'$' | 0xA3 | 0xB4 | 0xDB | b'.')
+                && text.get(i + 1).is_some_and(u8::is_ascii_digit);
+            let numeric_suffix = matches!(text[i], b'%' | 0xA2 | 0xE4)
+                && i > left
+                && text[i - 1].is_ascii_digit();
+            let bound_left = i > left && text[i - 1] == 0xCA;
+            let bound_right = text.get(i + 1) == Some(&0xCA);
+            if (numeric_prefix && bound_left) || (numeric_suffix && bound_right) {
+                continue;
+            }
+            // Other punctuation breaks on the side without a nonbreaking space.
+            if bound_left || bound_right {
+                if !bound_left {
+                    if pos < i {
+                        return (left as u16, i as u16);
+                    }
+                    left = i;
+                } else if !bound_right {
+                    if pos <= i {
+                        return (left as u16, (i + 1) as u16);
+                    }
+                    left = i + 1;
+                }
+                continue;
+            }
             if i > left && i + 1 < end as usize {
                 let (prev, next) = (text[i - 1], text[i + 1]);
                 if (matches!(text[i], b'\'' | 0xD5 | b'-' | b'.') && letter(prev) && letter(next))
-                    || (matches!(text[i], b'\'' | 0xD5 | b',' | b'.')
+                    || (matches!(text[i], b'\'' | 0xD5 | b',' | b'.' | 0xDA)
                         && prev.is_ascii_digit()
                         && next.is_ascii_digit())
                 {
@@ -5380,7 +5504,7 @@ impl super::TrapDispatcher {
             }
             // Percent, cent (¢) and per mille (‰) signs end the preceding number,
             // even when more digits follow ("12%34").
-            if matches!(text[i], b'%' | 0xA2 | 0xE4) && i > left && text[i - 1].is_ascii_digit() {
+            if numeric_suffix {
                 if pos <= i {
                     return (left as u16, (i + 1) as u16);
                 }
@@ -5389,9 +5513,7 @@ impl super::TrapDispatcher {
             }
             // MacRoman currency prefixes ($, £, ¥, ¤) and a leading dot start a word
             // before a digit. Internal periods joined above.
-            if matches!(text[i], b'$' | 0xA3 | 0xB4 | 0xDB | b'.')
-                && text.get(i + 1).is_some_and(u8::is_ascii_digit)
-            {
+            if numeric_prefix {
                 if pos < i {
                     return (left as u16, i as u16);
                 }
@@ -5464,7 +5586,7 @@ impl super::TrapDispatcher {
             // Hit-test after binding the shared TERecord to the clicked field.
             // TextEdit compares insertion offsets, so clicks on opposite sides
             // of a caret can match even when several pixels apart.
-            let caret = self.te_point_to_char(bus, text_handle, point);
+            let caret = self.te_hit_test(bus, text_handle, point, TextHit::DialogCaret);
             // Shift changes how this press selects text, but its offset and
             // time still count toward the next ordinary double-click.
             let (when, extend, allow_word) = match selection {
@@ -5491,7 +5613,7 @@ impl super::TrapDispatcher {
                 caret
             };
             if word {
-                let glyph = self.te_hit_test(bus, text_handle, point, true);
+                let glyph = self.te_hit_test(bus, text_handle, point, TextHit::Glyph);
                 let (start, end) = self.modal_word_bounds(bus, text_handle, glyph as usize);
                 item.sel_start = start as i16;
                 item.sel_end = end as i16;
@@ -5553,6 +5675,7 @@ impl super::TrapDispatcher {
             self.dialog_item_handles.get(&eval.item_handle).copied()
         {
             let item_no = (idx + 1) as i16;
+            self.dialog_edit_scroll.remove(&(dlg_ptr, item_no));
             if trace_dialog_items_enabled() {
                 eprintln!(
                     "[DIALOG-ITEM] SetDialogItemText pc=${:08X} dialog=${:08X} item={} handle=${:08X} text={:?}",
@@ -7640,6 +7763,7 @@ impl super::TrapDispatcher {
                         abs_bottom,
                         abs_right,
                         display_text,
+                        self.dialog_edit_scroll.get(&(dialog_ptr, item_num)).copied(),
                         selection_range,
                         None,
                         enabled,
@@ -8002,6 +8126,7 @@ impl super::TrapDispatcher {
                         abs_bottom,
                         abs_right,
                         display_text,
+                        self.dialog_edit_scroll.get(&(dialog_ptr, item_num)).copied(),
                         selection_range,
                         None,
                         enabled,
@@ -10281,6 +10406,7 @@ impl super::TrapDispatcher {
         bottom: i16,
         right: i16,
         text: &str,
+        scroll: Option<i16>,
         selection_range: Option<(usize, usize)>,
         cursor: Option<usize>,
         enabled: bool,
@@ -10334,9 +10460,13 @@ impl super::TrapDispatcher {
         let text_bytes = encode_mac_roman_lossy(text);
         let clip = (top, left, bottom, right);
         let mut text_y = top + metrics.ascent;
-        for (start, end) in
+        let origin = left.saturating_sub(scroll.unwrap_or(0));
+        let lines = if scroll.is_some() {
+            vec![(0, text_bytes.len())]
+        } else {
             self.te_wrap_lines(font_id, self.tx_face as u8, raw_font_size, &text_bytes, right.saturating_sub(left))
-        {
+        };
+        for (start, end) in lines {
             if text_y - metrics.ascent >= bottom {
                 break;
             }
@@ -10348,15 +10478,16 @@ impl super::TrapDispatcher {
                 pixel_size,
                 screen_width,
                 screen_height,
-                left + 1,
+                origin + 1,
                 text_y,
-                line.trim_end_matches(['\r', '\n']),
+                if scroll.is_some() { &line } else { line.trim_end_matches(['\r', '\n']) },
                 font_id,
                 font_size,
                 clip,
             );
             text_y = text_y.saturating_add(line_height);
         }
+        let line_bottom = top.saturating_add(line_height).min(bottom);
         if let Some((selection_start, selection_end)) = selection_range {
             // IM:I I-422 and MTE 1992 p. 6-131: SelIText /
             // SelectDialogItemText displays the selected range by inverting
@@ -10368,9 +10499,7 @@ impl super::TrapDispatcher {
                 let start = selection_start.min(text_bytes.len());
                 let end = selection_end.min(text_bytes.len());
                 if start < end {
-                    let line_height = metrics.ascent + metrics.descent + metrics.leading;
                     let selection_top = top;
-                    let selection_bottom = top.saturating_add(line_height).min(bottom);
                     // Measured as the text above is drawn (its font and
                     // size, plain), not in the current port's txSize and
                     // txFace; and kept inside the field.
@@ -10384,20 +10513,20 @@ impl super::TrapDispatcher {
                     let selection_left = if start == 0 {
                         left
                     } else {
-                        (left + Self::TE_LINE_LEFT_INSET + width(start)).min(right)
+                        origin.saturating_add(Self::TE_LINE_LEFT_INSET).saturating_add(width(start)).max(left).min(right)
                     };
                     let selection_right = if end >= text_bytes.len() {
                         right
                     } else {
-                        (left + Self::TE_LINE_LEFT_INSET + width(end)).min(right)
+                        origin.saturating_add(Self::TE_LINE_LEFT_INSET).saturating_add(width(end)).min(right)
                     };
-                    if selection_left < selection_right && selection_top < selection_bottom {
+                    if selection_left < selection_right && selection_top < line_bottom {
                         if self.ui_theme_id() == UiThemeId::ClassicSystem7 {
                             self.invert_rect_exact(
                                 bus,
                                 selection_top,
                                 selection_left,
-                                selection_bottom,
+                                line_bottom,
                                 selection_right,
                             );
                         } else {
@@ -10405,7 +10534,7 @@ impl super::TrapDispatcher {
                                 bus,
                                 selection_top,
                                 selection_left,
-                                selection_bottom,
+                                line_bottom,
                                 selection_right,
                                 true,
                             );
@@ -10414,17 +10543,25 @@ impl super::TrapDispatcher {
                 }
             }
         } else if let Some(cursor) = cursor {
-            // TextEdit offsets count Mac Roman bytes. Keep the trailing
-            // padding at the end, but stay between glyphs inside a word.
+            // Classic TextEdit places the caret at the measured Mac Roman
+            // prefix width, including at the end of the field. Only the
+            // themed caret needs extra space for its cap.
             let offset = cursor.min(text_bytes.len());
             let prefix = decode_mac_roman(&text_bytes[..offset]);
             let text_width = Self::fb_measure_string(&prefix, font_id, font_size);
-            let padding = if offset == text_bytes.len() { 3 } else { 0 };
-            let cursor_x = left + padding + text_width;
-            if cursor_x < right - 1
+            let mut cursor_x = origin.saturating_add(text_width);
+            if self.ui_theme_id() != UiThemeId::ClassicSystem7 && offset == text_bytes.len() {
+                let padded = cursor_x.saturating_add(3);
+                if padded < right.saturating_sub(1) {
+                    cursor_x = padded;
+                }
+            }
+            if cursor_x >= left && cursor_x < right
                 && !self.draw_theme_caret(bus, top + 2, cursor_x, bottom - 1, cursor_x + 1)
             {
-                for y in (top + 2)..=(bottom - 2) {
+                // Classic TextEdit uses the same clipped line height for
+                // the insertion bar and the selection it replaces.
+                for y in top..line_bottom {
                     Self::fb_set_pixel(
                         bus,
                         screen_base,
@@ -11730,7 +11867,24 @@ impl super::TrapDispatcher {
                 return;
             }
             let point = global_to_dialog_local_point(tracking.bounds, pos.0, pos.1);
-            let end = self.te_point_to_char(bus, handle, point);
+            // A held drag can leave a one-line field without another
+            // mouseMove. Reveal the hidden end before hit-testing so the
+            // selection and subsequent drags use the same TextEdit origin.
+            let key = (drag.dialog, drag.item);
+            if self.dialog_edit_scroll.contains_key(&key) {
+                let view = Self::te_read_rect(bus, te + Self::TE_VIEW_RECT_OFFSET);
+                if point.1 < view.1 || point.1 >= view.3 {
+                    let text = Self::te_text_bytes(bus, handle);
+                    let edge = if point.1 < view.1 { 0 } else { i16::MAX };
+                    self.update_modal_edit_scroll(key, view, Some(edge), &text);
+                    if let Some(&scroll) = self.dialog_edit_scroll.get(&key) {
+                        Self::te_write_rect_words(
+                            bus, te + Self::TE_DEST_RECT_OFFSET, Self::modal_scrolled_dest(view, scroll),
+                        );
+                    }
+                }
+            }
+            let end = self.te_hit_test(bus, handle, point, TextHit::DialogCaret);
             // Keep the original word selected even when reversing direction.
             let (start, end) = if let Some(word_end) = drag.word_end {
                 // The moving caret is exclusive on the right. Expand the
@@ -14246,9 +14400,19 @@ impl super::TrapDispatcher {
                                             }
                                             // EditText click: set as active
                                             16 => {
+                                                let tracking = self.dialog_tracking.as_mut().unwrap();
+                                                let previous = tracking.edit_item;
+                                                let extend = previous == hit && e.modifiers & 0x0200 != 0;
+                                                Self::sync_tracking_active_edit_item(tracking);
+                                                if previous != hit {
+                                                    if let Some(offset) = self.dialog_edit_scroll.get_mut(&(dialog_ptr, previous)) {
+                                                        Self::reset_modal_field_scroll(tracking, offset);
+                                                        // MouseDown returns the item, so reentry restores
+                                                        // the retained image without redrawing this field.
+                                                        self.refresh_dialog_tracking_snapshot(bus, Some(previous));
+                                                    }
+                                                }
                                                 let mut saved = self.dialog_tracking.take().unwrap();
-                                                let extend = saved.edit_item == hit && e.modifiers & 0x0200 != 0;
-                                                Self::sync_tracking_active_edit_item(&mut saved);
                                                 saved.edit_item = hit;
                                                 saved.edit_text = saved.items[(hit - 1) as usize].text.clone();
                                                 let point = global_to_dialog_local_point(bounds, e.where_v, e.where_h);
@@ -14451,6 +14615,9 @@ impl super::TrapDispatcher {
                                                 )
                                             {
                                                 let idx = next - 1;
+                                                if let Some(offset) = self.dialog_edit_scroll.get_mut(&(dialog_ptr, tracking.edit_item)) {
+                                                    Self::reset_modal_field_scroll(tracking, offset);
+                                                }
                                                 tracking.edit_item = next as i16;
                                                 // Tab selects the entire field. A later Shift-click
                                                 // binds the shared TERecord from these item offsets.
@@ -14474,11 +14641,12 @@ impl super::TrapDispatcher {
                                     crate::dialog_manager::DialogFilterDecision::Unhandled => {
                                         let char_code = (e.message & 0xFF) as u8;
                                         let key_code = ((e.message >> 8) & 0xFF) as u8;
-                                        let printable = matches!(char_code, 0x20..=0x7E | 0x80..=0xFF);
-                                        if matches!(char_code, 0x08 | 0x1C | 0x1D)
+                                        // Mac OS 8.1 inserts literal control bytes, including Control-J (0x0A).
+                                        // Keep function-key events (0x10) out of the field.
+                                        if matches!(char_code, 0x01 | 0x02 | 0x04..=0x08 | 0x0A..=0x0C | 0x0E | 0x0F | 0x11..=0x1A | 0x1C | 0x1D)
                                             || (matches!(char_code, 0x1E | 0x1F)
                                                 && self.modal_edit_is_single_line())
-                                            || printable
+                                            || char_code >= 0x20
                                         {
                                         let mut text_trace = None;
                                         let mut modified_key_to_set = None;
@@ -14487,11 +14655,10 @@ impl super::TrapDispatcher {
                                             if tracking.edit_item > 0
                                                 && Self::apply_modal_edit_key(
                                                     bus, tracking, char_code,
-                                                    printable && e.modifiers & 0x0100 != 0,
+                                                    e.modifiers & 0x0100 != 0,
                                                 )
                                             {
-                                                modified_key_to_set =
-                                                    Some((tracking.dialog_ptr, tracking.edit_item));
+                                                modified_key_to_set = Some((tracking.dialog_ptr, tracking.edit_item));
 
                                                 let edit_item = tracking.edit_item;
                                                 let item_type = tracking
@@ -14516,7 +14683,15 @@ impl super::TrapDispatcher {
                                             }
                                         }
                                         if let Some(key) = modified_key_to_set {
+                                            // Mac OS 8.1 lays out the field from the left after
+                                            // keyboard navigation too. Mouse selection alone
+                                            // preserves the current viewport.
+                                            self.dialog_edit_scroll.remove(&key);
                                             self.dialog_edit_text_modified_items.insert(key);
+                                            let item = &self.dialog_tracking.as_ref().unwrap().items[(key.1 - 1) as usize];
+                                            self.update_modal_edit_scroll(
+                                                key, item.rect, Some(item.sel_end), &encode_mac_roman_lossy(&item.text),
+                                            );
                                         }
                                         if let Some((
                                             edit_item,

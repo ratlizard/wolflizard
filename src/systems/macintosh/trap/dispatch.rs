@@ -2458,6 +2458,9 @@ pub struct TrapDispatcher {
     pub(crate) window_manager_port: u32,
     /// Pointer to the color Window Manager port returned by GetCWMgrPort.
     pub(crate) window_manager_cport: u32,
+    /// The color port's pixMap baseAddr, rowBytes and bounds that a basic
+    /// Window Manager port sharing its regions last took its geometry from.
+    pub(crate) window_manager_port_geometry: Option<(u32, u16, [u16; 4])>,
     /// Record standing for the single window layer that LayerDispatch reports.
     /// Allocated on first use; 0 until then.
     pub(crate) root_layer: u32,
@@ -3107,6 +3110,8 @@ pub struct TrapDispatcher {
     /// Dialogs whose application CDEF controls have completed at least one
     /// visible whole-control draw pass.
     pub(crate) dialog_cdefs_initially_drawn: FastHashSet<u32>,
+    /// Horizontal scroll of overflowing one-line modal fields across item returns.
+    pub(crate) dialog_edit_scroll: HashMap<(u32, i16), i16>,
     /// Editable dialog items whose initial all-selected text state has already
     /// been replaced by typed input. Keyed by (dialog_ptr, 1-based item number)
     /// so ModalDialog re-entry keeps appending instead of replacing again.
@@ -3227,6 +3232,7 @@ fn changes_resource_map(trap: u16) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClassicMovieController {
     pub movie: u32,
+    pub attached: bool,
     pub bounds: (i16, i16, i16, i16),
     pub port: u32,
     pub creation_flags: u32,
@@ -3285,6 +3291,9 @@ pub(crate) struct MovieState {
     /// Tracks in movie order (GetMovieIndTrack index 1 is `tracks[0]`).
     pub tracks: Vec<MovieTrack>,
     pub box_rect: (i16, i16, i16, i16),
+    /// The movie's display bounds as created, before any controller or
+    /// application moved or scaled it (GetMovieNaturalBoundsRect).
+    pub natural_box: (i16, i16, i16, i16),
     pub gworld_port: u32,
     pub gworld_gdh: u32,
     pub volume: i16,
@@ -3330,6 +3339,7 @@ impl MovieState {
         Self {
             tracks: Vec::new(),
             box_rect,
+            natural_box: box_rect,
             gworld_port: 0,
             gworld_gdh: 0,
             volume: 0x0100,
@@ -4947,6 +4957,7 @@ impl TrapDispatcher {
             front_window: 0,
             window_manager_port: 0,
             window_manager_cport: 0,
+            window_manager_port_geometry: None,
             root_layer: 0,
             event_counter: 0,
             window_title: String::new(),
@@ -5186,6 +5197,7 @@ impl TrapDispatcher {
             dialog_modal_entered: std::collections::HashSet::default(),
             dialog_cdef_draw_pending_snapshot: HashSet::default(),
             dialog_cdefs_initially_drawn: HashSet::default(),
+            dialog_edit_scroll: HashMap::default(),
             dialog_edit_text_modified_items: HashSet::default(),
             dialog_replaced_pictures: HashMap::default(),
             dialog_initial_draw_deferred: HashSet::default(),

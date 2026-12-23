@@ -28,6 +28,9 @@ pub(super) struct GuiState {
     pub screen_mode: (u32, u32, u16, u16, u16),
     pub cursor: Option<CursorImage>,
     pub warp: Option<CursorWarp>,
+    /// The guest has set its menu bar's height to 0, as a game does that
+    /// takes the whole screen.
+    pub menu_bar_gone: bool,
     #[cfg(target_os = "macos")]
     pub dialog_bounds: Option<(i16, i16, i16, i16)>,
     #[cfg(target_os = "macos")]

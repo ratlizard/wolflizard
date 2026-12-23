@@ -460,6 +460,12 @@ struct Cli {
     #[arg(long)]
     fullscreen: bool,
 
+    /// Go full screen when the game takes the whole screen by hiding the menu
+    /// bar, and stay in a window otherwise. Same as setting
+    /// SYSTEMLESS_FULLSCREEN_WITH_GAME=1
+    #[arg(long)]
+    fullscreen_with_game: bool,
+
     /// Show only the game's main window (title bar included), size the host
     /// window to it, and keep its aspect ratio when the host window is
     /// resized. For games that draw into an ordinary document window rather
@@ -899,6 +905,44 @@ fn window_monitor_bounds(
         }
     }
     Some((position, size))
+}
+
+/// Whether the guest has set MBarHeight to 0, as a game does that takes the
+/// whole screen. An active DrawSprocket context and QuickTime's
+/// BeginFullScreen set it as well. Inside Macintosh Volume V, V-245.
+fn guest_menu_bar_gone(runner: &FixtureRunner) -> bool {
+    use systemless::systems::macintosh::memory::MemoryBus;
+    runner
+        .bus()
+        .read_word(systemless::systems::macintosh::memory::globals::addr::MBAR_HEIGHT)
+        == 0
+}
+
+/// How long the menu bar stays hidden before `--fullscreen-with-game` acts,
+/// so a bar hidden for a moment leaves the window as it is.
+const FULLSCREEN_WITH_GAME_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The state of `--fullscreen-with-game`. It answers yes once in a run, so
+/// the window stays in the mode a person picks after that, and a game that
+/// brings its menu bar back for a while (Cythera, with the pointer at the
+/// top) stays full screen.
+#[derive(Default)]
+struct FullscreenWithGame {
+    hidden_since: Option<std::time::Duration>,
+    done: bool,
+}
+
+impl FullscreenWithGame {
+    /// `now` is measured from any fixed start.
+    fn should_enter(&mut self, menu_bar_gone: bool, now: std::time::Duration) -> bool {
+        if self.done || !menu_bar_gone {
+            self.hidden_since = None;
+            return false;
+        }
+        let since = *self.hidden_since.get_or_insert(now);
+        self.done = now.saturating_sub(since) >= FULLSCREEN_WITH_GAME_DELAY;
+        self.done
+    }
 }
 
 fn guest_resize_scale(
@@ -1549,6 +1593,8 @@ struct App {
     #[cfg(target_os = "macos")]
     force_gpu_present: bool,
     start_fullscreen: bool,
+    /// `--fullscreen-with-game`, and the moment the run started.
+    fullscreen_with_game: Option<(FullscreenWithGame, std::time::Instant)>,
     /// Show the Systemless debug overlay on top of the game framebuffer.
     debug_overlay_visible: bool,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1770,6 +1816,9 @@ impl App {
             #[cfg(target_os = "macos")]
             force_gpu_present: true,
             start_fullscreen,
+            fullscreen_with_game: std::env::var("SYSTEMLESS_FULLSCREEN_WITH_GAME")
+                .is_ok_and(|value| value == "1")
+                .then(|| (FullscreenWithGame::default(), std::time::Instant::now())),
             debug_overlay_visible: false,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             host_cursor: host_cursor::HostCursor::new(),
@@ -1849,6 +1898,17 @@ impl App {
                     }
                 }
                 self.force_next_render = true;
+            }
+        }
+
+        if let (Some((state, started)), Some(window)) =
+            (self.fullscreen_with_game.as_mut(), self.window.as_ref())
+        {
+            if state.should_enter(self.guest_state.menu_bar_gone, started.elapsed())
+                && window.fullscreen().is_none()
+            {
+                eprintln!("[SYSTEMLESS] The game hid the menu bar: going full screen");
+                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
             }
         }
     }
@@ -5173,6 +5233,7 @@ fn run_headless(
     let mut last_screenshot = 0usize;
     let mut next_event = 0usize;
     let mut memory_dump = memory_dump_request();
+    let mut fullscreen_with_game = FullscreenWithGame::default();
 
     while total < max_instructions {
         if let Some(server) = debug_server.as_mut() {
@@ -5253,6 +5314,16 @@ fn run_headless(
         );
         let advance = session.advance(InstructionBudget(steps_to_run));
         total += advance.instructions;
+
+        // The moment a window would go full screen with --fullscreen-with-game.
+        let tick = session.status().guest_tick;
+        if fullscreen_with_game.should_enter(
+            guest_menu_bar_gone(session.runner()),
+            std::time::Duration::from_secs_f64(tick as f64 / 60.15),
+        ) {
+            let (_, _, width, height, _) = session.runner().dispatcher().screen_mode;
+            eprintln!("[HEADLESS] Menu bar hidden by tick {tick}, screen {width}x{height}");
+        }
 
         if let Some(request) = memory_dump.as_mut() {
             if !request.done && total >= request.at {
@@ -5455,6 +5526,10 @@ fn main() {
     if let Some(folder) = &cli.install_folder {
         // Launch preferences must be set before the runtime threads start.
         unsafe { std::env::set_var("SYSTEMLESS_INSTALL_FOLDER", folder) };
+    }
+    if cli.fullscreen_with_game {
+        // SAFETY: the runner has not started and no worker threads exist yet.
+        unsafe { std::env::set_var("SYSTEMLESS_FULLSCREEN_WITH_GAME", "1") };
     }
     if let Some(size) = cli.screen_size {
         // The machine profile reads these once, on first use, so they must be
@@ -6518,6 +6593,23 @@ mod tests {
         // Returning manually to the startup dimensions leaves sizing with the user.
         AutomaticMenuWindow::observe_resize(&mut owner, PhysicalSize::new(1280, 920), false);
         assert!(owner.is_none());
+    }
+
+    #[test]
+    fn full_screen_follows_a_game_that_hides_its_menu_bar_once() {
+        let ms = std::time::Duration::from_millis;
+        let mut state = FullscreenWithGame::default();
+        assert!(!state.should_enter(false, ms(0)));
+        // Hidden for a moment, then shown again.
+        assert!(!state.should_enter(true, ms(100)));
+        assert!(!state.should_enter(false, ms(400)));
+        assert!(!state.should_enter(true, ms(700)));
+        assert!(!state.should_enter(true, ms(1100)));
+        assert!(state.should_enter(true, ms(1200)));
+        // Once only, whatever the bar does afterward.
+        assert!(!state.should_enter(true, ms(1300)));
+        assert!(!state.should_enter(false, ms(1400)));
+        assert!(!state.should_enter(true, ms(9000)));
     }
 
     #[test]

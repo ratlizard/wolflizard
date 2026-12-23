@@ -4172,14 +4172,23 @@ impl MacMemoryBus {
     /// there the count stays 0 and the window stays direct.
     #[inline]
     pub(crate) fn direct_window_allowed(&mut self) -> bool {
-        const DIRECT_WINDOW_RETURNS: u8 = 8;
-        if self.direct_window_returns >= DIRECT_WINDOW_RETURNS {
+        if self.direct_window_returns >= Self::DIRECT_WINDOW_RETURNS {
             return false;
         }
         if std::mem::take(&mut self.last_batch_tracked) {
             self.direct_window_returns += 1;
         }
         true
+    }
+
+    const DIRECT_WINDOW_RETURNS: u8 = 8;
+
+    /// Start on tracked stores, for a test that compares a run with idle
+    /// proofs to one without. Compiled traces leave the CPU's per-instruction
+    /// scratch (`dar_save`) different in the two store modes.
+    #[cfg(test)]
+    pub(crate) fn settle_on_tracked_stores(&mut self) {
+        self.direct_window_returns = Self::DIRECT_WINDOW_RETURNS;
     }
 
     /// The next batch runs with tracked stores.

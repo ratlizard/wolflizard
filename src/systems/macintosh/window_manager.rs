@@ -242,6 +242,36 @@ pub(crate) struct StandardGrowIcon {
     pub(crate) ink: Vec<WindowRect>,
 }
 
+/// System 7 draws two inset L shapes within an 11-pixel square.
+pub(crate) fn standard_close_ink(close_top: i16, close_left: i16) -> [WindowRect; 4] {
+    [
+        (
+            close_top,
+            close_left,
+            close_top.saturating_add(1),
+            close_left.saturating_add(11),
+        ),
+        (
+            close_top,
+            close_left,
+            close_top.saturating_add(11),
+            close_left.saturating_add(1),
+        ),
+        (
+            close_top.saturating_add(2),
+            close_left.saturating_add(9),
+            close_top.saturating_add(10),
+            close_left.saturating_add(10),
+        ),
+        (
+            close_top.saturating_add(9),
+            close_left.saturating_add(2),
+            close_top.saturating_add(10),
+            close_left.saturating_add(10),
+        ),
+    ]
+}
+
 /// Build the standard document WDEF size-box presentation geometry.
 ///
 /// `DrawGrowIcon` owns the 15-by-15 lower-right area of the content region.
@@ -311,6 +341,20 @@ pub(crate) fn standard_grow_icon(content: WindowRect, active: bool) -> StandardG
     }
 }
 
+fn standard_title_baseline(
+    tb_top: i16,
+    tb_bottom: i16,
+    title_ascent: i16,
+    title_descent: i16,
+) -> i16 {
+    let title_height = title_ascent.saturating_add(title_descent);
+    let title_interior_height = tb_bottom.saturating_sub(tb_top).saturating_sub(1);
+    tb_top
+        .saturating_add(1)
+        .saturating_add(title_interior_height.saturating_sub(title_height) / 2)
+        .saturating_add(title_ascent)
+}
+
 /// Build the standard document/movable-dialog WDEF presentation geometry.
 /// Rectangles use QuickDraw's exclusive bottom/right convention.
 pub(crate) fn standard_window_chrome(
@@ -325,8 +369,38 @@ pub(crate) fn standard_window_chrome(
     go_away: bool,
     zoom_box: bool,
 ) -> StandardWindowChrome {
+    let title_top = content.0.saturating_sub(19).max(menu_bar_height);
+    standard_window_chrome_with_controls(
+        content,
+        title_top,
+        title_top,
+        title_width,
+        title_ascent,
+        title_descent,
+        has_title,
+        active,
+        document_proc,
+        go_away,
+        zoom_box,
+        (content.0.saturating_sub(15), i16::MIN, i16::MAX),
+    )
+}
+
+pub(crate) fn standard_window_chrome_with_controls(
+    content: WindowRect,
+    tb_top: i16,
+    layout_top: i16,
+    title_width: i16,
+    title_ascent: i16,
+    title_descent: i16,
+    has_title: bool,
+    active: bool,
+    document_proc: bool,
+    go_away: bool,
+    zoom_box: bool,
+    (box_top, clip_top, clip_bottom): (i16, i16, i16),
+) -> StandardWindowChrome {
     let (top, left, bottom, right) = content;
-    let tb_top = top.saturating_sub(19).max(menu_bar_height);
     let tb_bottom = top.saturating_sub(1);
     let tb_left = left.saturating_sub(1);
     let tb_right = right.saturating_add(1);
@@ -341,12 +415,8 @@ pub(crate) fn standard_window_chrome(
     // in this case; the window outline and shadow still belong to the window
     // and are kept.
     let title_bar_drawable = tb_top <= tb_bottom;
-    let title_height = title_ascent.saturating_add(title_descent);
-    let title_interior_height = tb_bottom.saturating_sub(tb_top).saturating_sub(1);
-    let title_baseline = tb_top
-        .saturating_add(1)
-        .saturating_add(title_interior_height.saturating_sub(title_height) / 2)
-        .saturating_add(title_ascent);
+    let title_baseline =
+        standard_title_baseline(layout_top, tb_bottom, title_ascent, title_descent);
     let title_h =
         tb_left.saturating_add(tb_right.saturating_sub(tb_left).saturating_sub(title_width) / 2);
     let (title_clear_left, title_clear_right) = if has_title {
@@ -361,9 +431,14 @@ pub(crate) fn standard_window_chrome(
     // window outline. Keep the title bar enclosed on all four sides.
     // Macintosh Toolbox Essentials (1992), Figure 4-2, pp. 4-5--4-6;
     // Macintosh Human Interface Guidelines (1992), Figures 5-2--5-4.
+    // A menu overlap clips the frame. Its first exposed row can already
+    // contain lettering or stripes, so only paint the actual top edge.
+    let interior_top = layout_top.saturating_add(1).max(tb_top);
     let mut ink = Vec::new();
     if title_bar_drawable {
-    ink.push((tb_top, tb_left, tb_top.saturating_add(1), tb_right));
+    if layout_top == tb_top {
+        ink.push((tb_top, tb_left, interior_top, tb_right));
+    }
     ink.extend([
         (tb_bottom, tb_left, tb_bottom.saturating_add(1), tb_right),
         (
@@ -380,37 +455,18 @@ pub(crate) fn standard_window_chrome(
         ),
     ]);
     }
-
+    let clip_control = |(t, l, b, r): WindowRect| {
+        let t = t.max(clip_top);
+        let b = b.min(clip_bottom);
+        (t < b).then_some((t, l, b, r))
+    };
     let has_close_box = title_bar_drawable && active && document_proc && go_away;
     if has_close_box {
-        let close_top = top.saturating_sub(15);
-        let close_left = left.saturating_add(8);
-        ink.extend([
-            (
-                close_top,
-                close_left,
-                close_top.saturating_add(1),
-                close_left.saturating_add(11),
-            ),
-            (
-                close_top,
-                close_left,
-                close_top.saturating_add(11),
-                close_left.saturating_add(1),
-            ),
-            (
-                close_top.saturating_add(2),
-                close_left.saturating_add(9),
-                close_top.saturating_add(10),
-                close_left.saturating_add(10),
-            ),
-            (
-                close_top.saturating_add(9),
-                close_left.saturating_add(2),
-                close_top.saturating_add(10),
-                close_left.saturating_add(10),
-            ),
-        ]);
+        ink.extend(
+            standard_close_ink(box_top, left.saturating_add(8))
+                .into_iter()
+                .filter_map(clip_control),
+        );
     }
 
     let has_zoom_box = title_bar_drawable && active && document_proc && zoom_box;
@@ -422,13 +478,12 @@ pub(crate) fn standard_window_chrome(
         // vertical scroll bar and grow box. Macintosh Human Interface
         // Guidelines (1992), Figure 5-38, p. 168; Macintosh Toolbox
         // Essentials (1992), Figure 4-2 and Listing 5-17.
-        let box_top = top.saturating_sub(15);
         let box_left = right.saturating_sub(13);
         let box_bottom = box_top.saturating_add(11);
         let box_right = box_left.saturating_add(11);
         let small_bottom = box_top.saturating_add(7);
         let small_right = box_left.saturating_add(7);
-        zoom_ink.extend([
+        let strokes = [
             (box_top, box_left, box_top.saturating_add(1), box_right),
             (box_top, box_left, box_bottom, box_left.saturating_add(1)),
             (
@@ -450,7 +505,8 @@ pub(crate) fn standard_window_chrome(
                 small_bottom,
                 small_right,
             ),
-        ]);
+        ];
+        zoom_ink.extend(strokes.into_iter().filter_map(clip_control));
         ink.extend(zoom_ink.iter().copied());
     }
 
@@ -469,8 +525,10 @@ pub(crate) fn standard_window_chrome(
         } else {
             (stripe_right, stripe_right)
         };
-        for y in tb_top.saturating_add(2)..=tb_bottom.saturating_sub(3) {
-            if (y - tb_top) % 2 != 0 {
+        // Lay out stripes relative to the window, then clip against the
+        // visible frame. Restarting at the menu edge reverses odd-offset rows.
+        for y in (layout_top.saturating_add(2)..=tb_bottom.saturating_sub(3)).step_by(2) {
+            if y < interior_top {
                 continue;
             }
             let first_end = if has_close_box {
@@ -521,7 +579,13 @@ pub(crate) fn standard_window_chrome(
         zoom_ink,
         title_h,
         title_baseline,
-        title_clip: (tb_top, tb_left, tb_bottom.saturating_sub(2), tb_right),
+        // Clip title glyphs to the full interior, excluding only the frame.
+        title_clip: (
+            interior_top,
+            tb_left.saturating_add(1),
+            tb_bottom,
+            tb_right.saturating_sub(1),
+        ),
     }
 }
 

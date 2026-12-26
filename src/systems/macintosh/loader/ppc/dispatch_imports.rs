@@ -694,6 +694,7 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::CalcMenuSize | PpcImportDispatcherTarget::PopUpMenuSelect
         | PpcImportDispatcherTarget::InsertMenu | PpcImportDispatcherTarget::DeleteMenu
         | PpcImportDispatcherTarget::AppendMenu | PpcImportDispatcherTarget::InsertMenuItem
+        | PpcImportDispatcherTarget::AppendMenuCString
         | PpcImportDispatcherTarget::AppendResMenu | PpcImportDispatcherTarget::InsertResMenu
         | PpcImportDispatcherTarget::EnableMenuItem | PpcImportDispatcherTarget::DisableMenuItem
         | PpcImportDispatcherTarget::IsMenuItemEnabled | PpcImportDispatcherTarget::SetItemMark
@@ -1049,7 +1050,8 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::FrontWindow | PpcImportDispatcherTarget::SetWinColor
         | PpcImportDispatcherTarget::PaintOne | PpcImportDispatcherTarget::PaintBehind
         | PpcImportDispatcherTarget::CalcVisBehind | PpcImportDispatcherTarget::SelectWindow
-        | PpcImportDispatcherTarget::GetWMgrPort | PpcImportDispatcherTarget::FindWindow
+        | PpcImportDispatcherTarget::GetWMgrPort | PpcImportDispatcherTarget::GetCWMgrPort
+        | PpcImportDispatcherTarget::FindWindow
         | PpcImportDispatcherTarget::PinRect | PpcImportDispatcherTarget::GetWVariant
         | PpcImportDispatcherTarget::ClipAbove | PpcImportDispatcherTarget::SaveOld
         | PpcImportDispatcherTarget::DrawNew | PpcImportDispatcherTarget::DragGrayRgn
@@ -1125,6 +1127,7 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::GetCIcon | PpcImportDispatcherTarget::PlotCIcon
         | PpcImportDispatcherTarget::PlotIconID | PpcImportDispatcherTarget::PlotCIconHandle
         | PpcImportDispatcherTarget::PlotIconSuite | PpcImportDispatcherTarget::PtInIconSuite
+        | PpcImportDispatcherTarget::IconIDToRgn
         | PpcImportDispatcherTarget::DisposeCIcon
         | PpcImportDispatcherTarget::HMGetBalloons | PpcImportDispatcherTarget::HMShowBalloon
         | PpcImportDispatcherTarget::HMRemoveBalloon | PpcImportDispatcherTarget::HMIsBalloon
@@ -1260,6 +1263,7 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::UniqueID | PpcImportDispatcherTarget::Unique1ID
         | PpcImportDispatcherTarget::ReleaseResource | PpcImportDispatcherTarget::DetachResource
         | PpcImportDispatcherTarget::GetIndString | PpcImportDispatcherTarget::GetString
+        | PpcImportDispatcherTarget::GetIndCString
         | PpcImportDispatcherTarget::GetResAttrs | PpcImportDispatcherTarget::SetResAttrs
         | PpcImportDispatcherTarget::GetResInfo | PpcImportDispatcherTarget::GetResInfoCString
         | PpcImportDispatcherTarget::GetResourceSizeOnDisk | PpcImportDispatcherTarget::SetResInfo
@@ -1402,7 +1406,8 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::DrawString | PpcImportDispatcherTarget::DrawCString
         | PpcImportDispatcherTarget::TextFont | PpcImportDispatcherTarget::TextFace
         | PpcImportDispatcherTarget::TextMode | PpcImportDispatcherTarget::TextSize
-        | PpcImportDispatcherTarget::CharExtra | PpcImportDispatcherTarget::GetSysFont
+        | PpcImportDispatcherTarget::CharExtra | PpcImportDispatcherTarget::SpaceExtra
+        | PpcImportDispatcherTarget::GetSysFont
         | PpcImportDispatcherTarget::GetAppFont | PpcImportDispatcherTarget::GetDefFontSize
         | PpcImportDispatcherTarget::GetFontName | PpcImportDispatcherTarget::GetFontNameCString
         | PpcImportDispatcherTarget::InitFonts | PpcImportDispatcherTarget::MeasureText
@@ -1539,6 +1544,7 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::ModalDialog | PpcImportDispatcherTarget::SelectDialogItemText
         | PpcImportDispatcherTarget::InitDialogs | PpcImportDispatcherTarget::ErrorSound
         | PpcImportDispatcherTarget::ParamText | PpcImportDispatcherTarget::AlertReturnDefault(_)
+        | PpcImportDispatcherTarget::ParamTextCString
         | PpcImportDispatcherTarget::StandardAlert
         | PpcImportDispatcherTarget::DialogCompatibility(_) => {
             dispatch_dialog::dispatch_dialog_import(dispatch_dialog::PpcDialogDispatchContext {
@@ -1832,29 +1838,85 @@ pub(crate) fn dispatch_supported_import(
         PpcImportDispatcherTarget::StandardGetFile
         | PpcImportDispatcherTarget::StandardFileCompatibility(_) => {
             let standard_file_was_active = toolbox_startup.standard_file_active();
-            let standard_file_action = dispatch_standard_file::dispatch_standard_file_import(
-                dispatch_standard_file::PpcStandardFileDispatchContext {
-                    binding,
-                    cpu,
-                    memory,
-                    startup: toolbox_startup,
-                    process_memory_manager,
-                    heap_cursor,
-                    last_mem_error,
-                    gworlds,
-                    vfs_directories,
-                    vfs_files,
-                    vfs_resource_files,
-                    vfs_volumes,
-                    default_dir_id,
-                    working_directories,
-                    next_working_directory_ref_num,
-                    event_queue,
-                    heap_limit,
-                    handles,
-                    apple_event_descriptors: &apple_events.descriptors,
-                },
-            );
+            // A call that names a dialog of its own runs that dialog; every
+            // other call gets the standard one.
+            let custom_operation = match binding.dispatcher_target {
+                PpcImportDispatcherTarget::StandardFileCompatibility(operation) => Some(operation),
+                _ => None,
+            };
+            let custom_action = custom_operation.and_then(|operation| {
+                dispatch_standard_file_custom::dispatch_standard_file_custom(
+                    dispatch_standard_file_custom::PpcStandardFileCustomContext {
+                        dialog: dispatch_dialog::PpcDialogDispatchContext {
+                            binding,
+                            cpu: &mut *cpu,
+                            memory: &mut *memory,
+                            process_memory_manager: &mut *process_memory_manager,
+                            heap_cursor: &mut *heap_cursor,
+                            heap_limit,
+                            last_mem_error: &mut *last_mem_error,
+                            handles: &mut *handles,
+                            controls: &mut *controls,
+                            gworlds: &mut *gworlds,
+                            screen_clut: &mut *screen_clut,
+                            color_manager_clut: &mut *color_manager_clut,
+                            current_gworld: &mut *current_gworld,
+                            current_gdevice: &mut *current_gdevice,
+                            window_list,
+                            blanking_window: draw_sprocket.blanking_window,
+                            toolbox_startup: &mut *toolbox_startup,
+                            event_queue: &mut *event_queue,
+                            dialog_callback_stack: &mut *dialog_callback_stack,
+                            vfs_resources: &mut *vfs_resources,
+                            current_resource_refnum: *current_resource_refnum,
+                            last_resource_error: &mut *last_resource_error,
+                            param_text,
+                            tick_count: *tick_count,
+                            input,
+                            quickdraw_text_mode: *quickdraw_text_mode,
+                            quickdraw_text_size: *quickdraw_text_size,
+                            quickdraw_fore_color: &mut *quickdraw_fore_color,
+                            quickdraw_back_color: &mut *quickdraw_back_color,
+                            quickdraw_fore_indices: &mut *quickdraw_fore_indices,
+                        },
+                        operation,
+                        vfs_directories: &*vfs_directories,
+                        vfs_files,
+                        vfs_resource_files,
+                        vfs_volumes,
+                        default_dir_id,
+                        working_directories: &mut *working_directories,
+                        next_working_directory_ref_num: &mut *next_working_directory_ref_num,
+                    },
+                )
+            });
+            let standard_file_action = if custom_action.is_some() {
+                custom_action
+            } else {
+                dispatch_standard_file::dispatch_standard_file_import(
+                    dispatch_standard_file::PpcStandardFileDispatchContext {
+                        binding,
+                        cpu,
+                        memory,
+                        startup: toolbox_startup,
+                        process_memory_manager,
+                        heap_cursor,
+                        last_mem_error,
+                        gworlds,
+                        vfs_directories,
+                        vfs_files,
+                        vfs_resource_files,
+                        vfs_volumes,
+                        default_dir_id,
+                        working_directories,
+                        next_working_directory_ref_num,
+                        event_queue,
+                        heap_limit,
+                        handles,
+                        apple_event_descriptors: &apple_events.descriptors,
+                    },
+                )
+            };
             let standard_file_active = toolbox_startup.standard_file_active();
             if standard_file_active != standard_file_was_active {
                 // Mac OS 8 dims the application's menu titles while a Standard File
@@ -1970,6 +2032,37 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::LCellSize | PpcImportDispatcherTarget::LRect
         | PpcImportDispatcherTarget::LUpdate | PpcImportDispatcherTarget::LAutoScroll
         | PpcImportDispatcherTarget::LSearch | PpcImportDispatcherTarget::LLastClick => {
+            if matches!(binding.dispatcher_target, PpcImportDispatcherTarget::LClick) {
+                let action = dispatch_list::ppc_list_track_scroll_bar(
+                    dispatch_control::PpcControlDispatchContext {
+                        binding,
+                        cpu,
+                        memory,
+                        window_list,
+                        param_text,
+                        process_memory_manager,
+                        heap_cursor,
+                        heap_limit,
+                        last_mem_error,
+                        handles,
+                        controls,
+                        gworlds,
+                        screen_clut,
+                        current_gworld: *current_gworld,
+                        toolbox_startup,
+                        input,
+                        event_queue,
+                        vfs_resources,
+                        current_resource_refnum: *current_resource_refnum,
+                        last_resource_error,
+                    },
+                    list_manager,
+                    *tick_count,
+                );
+                if action.is_some() {
+                    return action;
+                }
+            }
             dispatch_list::dispatch_list_import(dispatch_list::PpcListDispatchContext {
                 binding,
                 cpu,
@@ -2685,7 +2778,7 @@ pub(crate) fn dispatch_supported_import(
                 font: ppc_current_text_font(memory, *current_gworld),
                 size: *quickdraw_text_size,
                 face: ppc_current_text_style(memory, *current_gworld),
-                char_extra: ppc_port_char_extra_packed(memory, *current_gworld),
+                extra: PpcTextExtra::of_port(memory, *current_gworld),
             };
             Some(dispatch_system::ppc_dispatch_system_compatibility(
                 operation,

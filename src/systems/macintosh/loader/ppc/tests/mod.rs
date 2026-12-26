@@ -234,6 +234,7 @@ mod c_string_glue;
 mod alias_relative;
 mod file_manager;
 mod file_manager_extras;
+mod standard_file_custom;
 mod fsref;
 mod opengl_memory;
 mod event_manager;
@@ -1455,20 +1456,32 @@ fn lclick_in_a_scroll_bar_scrolls_the_list() {
         Some(1),
         "the bar's value follows the list"
     );
-    // Below the thumb: a page, four rows shown less one.
+    // Below the thumb: a page, the four rows shown.
     click(&mut loaded, 60, 128);
+    assert_eq!(visible_top(&mut loaded), 5);
+    click(&mut loaded, 12, 128);
     assert_eq!(visible_top(&mut loaded), 4);
+    // A bar drawn by the application's definition (CDEF 128, Cythera's) scrolls
+    // the same way: up a row, then a page either way.
+    loaded.controls.set_proc_id(bar_ptr, 128 * 16);
     click(&mut loaded, 12, 128);
     assert_eq!(visible_top(&mut loaded), 3);
+    click(&mut loaded, 85, 128);
+    assert_eq!(visible_top(&mut loaded), 4);
+    click(&mut loaded, 27, 128);
+    assert_eq!(visible_top(&mut loaded), 0);
+    click(&mut loaded, 70, 128);
+    assert_eq!(visible_top(&mut loaded), 4);
+    loaded.controls.set_proc_id(bar_ptr, 16);
     // A click in the list itself still selects and does not scroll.
     click(&mut loaded, 15, 30);
-    assert_eq!(visible_top(&mut loaded), 3);
+    assert_eq!(visible_top(&mut loaded), 4);
     assert!(loaded
         .list_manager
         .get_record(list)
         .unwrap()
         .selected
-        .contains(&(3, 0)));
+        .contains(&(4, 0)));
 }
 
 #[test]

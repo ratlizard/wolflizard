@@ -2684,6 +2684,248 @@ fn line_pixels(depth: u32, to: (i16, i16), standard: bool) -> (Vec<u8>, (i16, i1
     (read_pixels(&mut loaded, pixels.len()), pen)
 }
 
+const PEN_PIXPAT_HANDLE: u32 = SCRATCH + 0x440;
+const PEN_PIXPAT: u32 = SCRATCH + 0x460;
+
+/// Draws in the fixture's colour port with `pattern` as its pen pattern (a
+/// bit-pattern PixPat in pnPixPat, as PenPat leaves it), pen `mode` and
+/// `pen` size (width, height). The draw is a zero-length or longer line
+/// between two points, or PaintRect on a rectangle. Returns the pixels.
+fn patterned_pen_pixels(
+    depth: u32,
+    (vis, clip): (RegionSpec, RegionSpec),
+    pattern: Option<[u8; 8]>,
+    mode: u16,
+    pen: (u16, u16),
+    line: Option<((i16, i16), (i16, i16))>,
+    rect: Option<(i16, i16, i16, i16)>,
+) -> Vec<u8> {
+    let pixels = line_initial_pixels(depth);
+    let fixture = fixture(&pixels, vis, clip);
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"LineTo")).unwrap();
+    install_port(&mut loaded, &fixture, depth);
+    if let Some(pattern) = pattern {
+        loaded
+            .memory
+            .write_u32_be(PEN_PIXPAT_HANDLE, PEN_PIXPAT)
+            .unwrap();
+        loaded
+            .memory
+            .write_bytes(PEN_PIXPAT + 20, &pattern)
+            .unwrap();
+        loaded
+            .memory
+            .write_u32_be(PORT + 58, PEN_PIXPAT_HANDLE)
+            .unwrap();
+    }
+    for (offset, value) in [
+        (PPC_CGRAF_PORT_PN_SIZE_OFFSET, pen.1),
+        (PPC_CGRAF_PORT_PN_SIZE_OFFSET + 2, pen.0),
+        (PPC_CGRAF_PORT_PN_MODE_OFFSET, mode),
+    ] {
+        loaded.memory.write_u16_be(PORT + offset, value).unwrap();
+    }
+    if let Some((from, to)) = line {
+        loaded.cpu.gpr[3] = u32::from(from.0 as u16);
+        loaded.cpu.gpr[4] = u32::from(from.1 as u16);
+        run_test_import(&mut loaded, PpcImportDispatcherTarget::MoveTo);
+        loaded.cpu.gpr[3] = u32::from(to.0 as u16);
+        loaded.cpu.gpr[4] = u32::from(to.1 as u16);
+        run_test_import(&mut loaded, PpcImportDispatcherTarget::LineTo);
+    }
+    if let Some((top, left, bottom, right)) = rect {
+        ppc_write_rect(&mut loaded.memory, RECT, top, left, bottom, right).unwrap();
+        loaded.cpu.gpr[3] = RECT;
+        run_test_import(&mut loaded, PpcImportDispatcherTarget::PaintRect);
+    }
+    read_pixels(&mut loaded, pixels.len())
+}
+
+#[test]
+fn patterned_pen_lines_match_paint_rect_at_every_depth() {
+    // (pen width, pen height), line from/to (h, v), the rectangle it covers.
+    let cases = [
+        ((1, 1), ((-4, 2), (17, 2)), (2, -4, 3, 18)),
+        ((1, 1), ((3, -2), (3, 7)), (-2, 3, 8, 4)),
+        ((3, 5), ((1, 0), (1, 0)), (0, 1, 5, 4)),
+        ((2, 2), ((12, 6), (-2, 6)), (6, -2, 8, 14)),
+    ];
+    for depth in [1, 2, 4, 8, 16] {
+        for clips in CLIPS {
+            for pattern in [GRAY, DIAGONAL, MIXED] {
+                for (pen, line, rect) in cases {
+                    let drawn =
+                        patterned_pen_pixels(depth, clips, Some(pattern), 8, pen, Some(line), None);
+                    let painted =
+                        patterned_pen_pixels(depth, clips, Some(pattern), 8, pen, None, Some(rect));
+                    // A sparse pattern can miss a thin line's visible pixels.
+                    if pattern == GRAY {
+                        assert_ne!(drawn, line_initial_pixels(depth), "depth={depth},{line:?}");
+                    }
+                    assert_eq!(
+                        drawn, painted,
+                        "depth={depth},pattern={pattern:02x?},pen={pen:?},line={line:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn patterned_pen_lines_with_extreme_sizes_paint_only_the_visible_port() {
+    for (mode, pattern) in [(8, GRAY), (10, DIAGONAL)] {
+        let run = |pen, line, rect| {
+            patterned_pen_pixels(8, CLIPS[1], Some(pattern), mode, pen, line, rect)
+        };
+        let painted = run((1, 1), None, Some(BOUNDS));
+        assert_ne!(painted, line_initial_pixels(8));
+        // The largest pen, stamped once and along the longest diagonal.
+        for line in [
+            ((-9000, -9000), (-9000, -9000)),
+            ((i16::MIN, i16::MIN), (8000, 8000)),
+        ] {
+            assert_eq!(run((0x7fff, 0x7fff), Some(line), None), painted);
+        }
+        // A pen with a side that is not positive draws nothing.
+        for pen in [(0, 5), (5, 0), (0xffff, 5), (5, 0xffff)] {
+            assert_eq!(
+                run(pen, Some(((1, 1), (9, 5))), None),
+                line_initial_pixels(8),
+                "pen={pen:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn patterned_pen_lines_apply_each_pen_mode_to_the_pattern_bits() {
+    let (y, first, last) = (4i16, -5i16, 18i16);
+    let run = |mode: u16| {
+        patterned_pen_pixels(
+            8,
+            CLIPS[0],
+            Some(MIXED),
+            mode,
+            (1, 1),
+            Some(((first, y), (last, y))),
+            None,
+        )
+    };
+    let before = line_initial_pixels(8);
+    let row = usize::from((y - BOUNDS.0) as u16) * usize::from(ROW_BYTES);
+    let at = |x: i16| row + usize::from((x - BOUNDS.1) as u16);
+    // The pattern is anchored at the port origin, as PaintRect anchors it.
+    let set = |x: i16| MIXED[y.rem_euclid(8) as usize] & (0x80 >> x.rem_euclid(8)) != 0;
+    let copy = run(8);
+    let fore = copy[at((first..=last).find(|&x| set(x)).unwrap())];
+    let back = copy[at((first..=last).find(|&x| !set(x)).unwrap())];
+    assert_ne!(fore, back);
+    for mode in 8..16u16 {
+        let after = run(mode);
+        let mut expected = before.clone();
+        for x in first..=last {
+            let bit = set(x) != (mode >= 12);
+            let old = before[at(x)];
+            expected[at(x)] = match (mode & 3, bit) {
+                (0, true) | (1, true) => fore,
+                (0, false) | (3, true) => back,
+                (2, true) => !old,
+                _ => old,
+            };
+        }
+        assert_eq!(after, expected, "mode={mode}");
+    }
+}
+
+#[test]
+fn solid_pen_pattern_lines_draw_as_they_do_without_a_pen_pattern() {
+    for depth in [1, 8, 16] {
+        for mode in 8..16u16 {
+            for (pen, line) in [((1, 1), ((-4, 2), (17, 9))), ((3, 2), ((6, -2), (6, 8)))] {
+                let run = |pattern| {
+                    patterned_pen_pixels(depth, CLIPS[3], pattern, mode, pen, Some(line), None)
+                };
+                assert_eq!(run(Some([0xff; 8])), run(None), "depth={depth},mode={mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rgb_pattern_pen_lines_do_not_depend_on_the_foreground_color() {
+    let draw = |foreground: [u16; 3], mode: u16| {
+        let pixels = line_initial_pixels(16);
+        let fixture = fixture(&pixels, WHOLE_PORT, WHOLE_PORT);
+        let mut loaded = load_pef_application(&synthetic_pef_with_import(b"MakeRGBPat")).unwrap();
+        install_port(&mut loaded, &fixture, 16);
+        let write_color = |loaded: &mut PpcLoadedApp, color: [u16; 3]| {
+            let [red, green, blue] = color;
+            ppc_write_rgb_color(
+                &mut loaded.memory,
+                PATTERN,
+                PpcRgbColor { red, green, blue },
+            )
+            .unwrap();
+        };
+        run_test_import(
+            &mut loaded,
+            PpcImportDispatcherTarget::QuickDrawCompatibility(
+                PpcQuickDrawCompatibilityOperation::NewPixPat,
+            ),
+        );
+        let handle = loaded.cpu.gpr[3];
+        write_color(&mut loaded, [0xFFFF, 0, 0]);
+        loaded.cpu.gpr[4] = PATTERN;
+        run_test_import(
+            &mut loaded,
+            PpcImportDispatcherTarget::QuickDrawCompatibility(
+                PpcQuickDrawCompatibilityOperation::MakeRGBPat,
+            ),
+        );
+        write_color(&mut loaded, foreground);
+        loaded.cpu.gpr[3] = PATTERN;
+        run_test_import(&mut loaded, PpcImportDispatcherTarget::RGBForeColor);
+        loaded.memory.write_u32_be(PORT + 58, handle).unwrap();
+        loaded
+            .memory
+            .write_u16_be(PORT + PPC_CGRAF_PORT_PN_MODE_OFFSET, mode)
+            .unwrap();
+        for (target, (h, v)) in [
+            (PpcImportDispatcherTarget::MoveTo, (1u32, 2u32)),
+            (PpcImportDispatcherTarget::LineTo, (9, 2)),
+        ] {
+            loaded.cpu.gpr[3] = h;
+            loaded.cpu.gpr[4] = v;
+            run_test_import(&mut loaded, target);
+        }
+        read_pixels(&mut loaded, pixels.len())
+    };
+    let before = line_initial_pixels(16);
+    let at = |x: i16| {
+        usize::from((2 - BOUNDS.0) as u16) * usize::from(ROW_BYTES)
+            + usize::from((x - BOUNDS.1) as u16) * 2
+    };
+    for mode in 8..16u16 {
+        let drawn = draw([0xFFFF, 0, 0], mode);
+        assert_eq!(drawn, draw([0, 0, 0xFFFF], mode), "mode={mode}");
+        // The pattern's colour combines with the destination by pixel value.
+        let source = if mode >= 12 { !0x7C00u16 } else { 0x7C00 };
+        let mut expected = before.clone();
+        for x in 1..=9 {
+            let old = u16::from_be_bytes([before[at(x)], before[at(x) + 1]]);
+            let new = match mode & 3 {
+                0 => source,
+                1 => source | old,
+                2 => source ^ old,
+                _ => !source & old,
+            };
+            expected[at(x)..at(x) + 2].copy_from_slice(&new.to_be_bytes());
+        }
+        assert_eq!(drawn, expected, "mode={mode}");
+    }
+}
+
 #[test]
 fn std_line_unpacks_its_point_and_draws_like_line_to() {
     for library in ["InterfaceLib", "CarbonLib"] {
@@ -4191,4 +4433,178 @@ fn pat_or_matches_pat_copy_and_not_pat_xor_leaves_lines_alone() {
     let mut untouched = load_pef_application(&synthetic_pef_with_import(b"LineTo")).unwrap();
     install_port(&mut untouched, &fixture, 8);
     assert_eq!(run(14), read_pixels(&mut untouched, pixels.len()));
+}
+
+/// Runs the FrameRect import on `fixture` with a pen `mode` and size (width,
+/// height), and returns the pixels after each of `times` calls.
+fn frame_rect_ppc(
+    fixture: &IndexedPortFixture<'_>,
+    depth: u32,
+    (top, left, bottom, right): (i16, i16, i16, i16),
+    mode: u16,
+    pen: (u16, u16),
+    times: usize,
+) -> Vec<Vec<u8>> {
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"FrameRect")).unwrap();
+    install_port(&mut loaded, fixture, depth);
+    ppc_write_rect(&mut loaded.memory, RECT, top, left, bottom, right).unwrap();
+    for (offset, value) in [
+        (PPC_CGRAF_PORT_PN_SIZE_OFFSET, pen.1),
+        (PPC_CGRAF_PORT_PN_SIZE_OFFSET + 2, pen.0),
+        (PPC_CGRAF_PORT_PN_MODE_OFFSET, mode),
+    ] {
+        loaded.memory.write_u16_be(PORT + offset, value).unwrap();
+    }
+    (0..times)
+        .map(|_| {
+            loaded.cpu.gpr[3] = RECT;
+            run_test_import(&mut loaded, PpcImportDispatcherTarget::FrameRect);
+            read_pixels(&mut loaded, fixture.pixels.len())
+        })
+        .collect()
+}
+
+#[test]
+fn xor_frame_rects_invert_once_and_restore_when_redrawn() {
+    // PageMaker 7 drags a box outline by framing the same rectangle twice in
+    // srcXor mode; the second frame must erase the first, even where a thick
+    // pen makes the edges overlap.
+    let pixels = initial_pixels();
+    for depth in [1, 2, 4, 8, 16] {
+        for (vis, clip) in CLIPS {
+            let fixture = fixture(&pixels, vis, clip);
+            for pen in [(1, 1), (3, 2), (20, 20)] {
+                for mode in [2, 10] {
+                    let drawn = frame_rect_ppc(&fixture, depth, (0, -1, 6, 12), mode, pen, 2);
+                    let case = format!("depth={depth},mode={mode},pen={pen:?}");
+                    assert_ne!(drawn[0], pixels, "{case}");
+                    assert_eq!(drawn[1], pixels, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn frame_rect_combines_a_solid_pen_with_each_boolean_mode() {
+    let pixels = initial_pixels();
+    let fixture = fixture(&pixels, WHOLE_PORT, WHOLE_PORT);
+    let run = |mode| frame_rect_ppc(&fixture, 8, (0, -1, 6, 12), mode, (1, 1), 1).remove(0);
+    let copy = run(8);
+    assert_ne!(copy, pixels);
+    // patBic and notPatCopy paint the background colour.
+    let background = run(11);
+    assert_ne!(background, copy);
+    assert_ne!(background, pixels);
+    for (mode, expected) in [
+        (9, &copy),
+        (12, &background),
+        (13, &pixels),
+        (14, &pixels),
+        (15, &pixels),
+    ] {
+        assert_eq!(&run(mode), expected, "mode={mode}");
+        assert_eq!(&run(mode - 8), expected, "mode={}", mode - 8);
+    }
+    // The inverted frame covers the same pixels as the copied one.
+    for ((xor, copy), before) in run(10).iter().zip(&copy).zip(&pixels) {
+        assert!(*xor == !before || (xor == before && copy == before));
+    }
+}
+
+/// Runs the PaintRect import over the whole port with a PenPat-style pnPixPat
+/// holding `pattern` and pen `mode`, and returns the pixels.
+fn paint_rect_with_pen(pixels: &[u8], depth: u32, pattern: [u8; 8], mode: u16) -> Vec<u8> {
+    paint_rect_with_pixpat(pixels, depth, mode, |memory| {
+        memory.write_bytes(PIXPAT + 20, &pattern).unwrap();
+    })
+}
+
+fn paint_rect_with_pixpat(
+    pixels: &[u8],
+    depth: u32,
+    mode: u16,
+    fill_pixpat: impl FnOnce(&mut PpcSectionMem),
+) -> Vec<u8> {
+    let fixture = fixture(pixels, WHOLE_PORT, WHOLE_PORT);
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"PaintRect")).unwrap();
+    install_port(&mut loaded, &fixture, depth);
+    let (top, left, bottom, right) = BOUNDS;
+    ppc_write_rect(&mut loaded.memory, RECT, top, left, bottom, right).unwrap();
+    let memory = &mut loaded.memory;
+    memory.write_u32_be(PIXPAT_HANDLE, PIXPAT).unwrap();
+    fill_pixpat(memory);
+    memory.write_u32_be(PORT + 58, PIXPAT_HANDLE).unwrap();
+    memory
+        .write_u16_be(PORT + PPC_CGRAF_PORT_PN_MODE_OFFSET, mode)
+        .unwrap();
+    loaded.cpu.gpr[3] = RECT;
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::PaintRect);
+    read_pixels(&mut loaded, pixels.len())
+}
+
+#[test]
+fn paint_rect_applies_boolean_pen_modes_to_a_bit_pattern() {
+    // A solid pen in patOr mode over white paints the foreground colour.
+    let white = vec![0xff; usize::from(ROW_BYTES) * HEIGHT];
+    for depth in [8, 16] {
+        let solid = paint_rect_with_pen(&white, depth, [0xff; 8], 8);
+        assert_ne!(solid, white);
+        assert_eq!(paint_rect_with_pen(&white, depth, [0xff; 8], 9), solid);
+
+        let pixels = initial_pixels();
+        let fore = paint_rect_with_pen(&pixels, depth, [0xff; 8], 8);
+        let back = paint_rect_with_pen(&pixels, depth, [0; 8], 8);
+        let inverted = |i: usize| match (depth, i % 2) {
+            (16, 0) => pixels[i] ^ 0x7f,
+            _ => !pixels[i],
+        };
+        for mode in 9..=15 {
+            let drawn = paint_rect_with_pen(&pixels, depth, MIXED, mode);
+            for (i, &pixel) in drawn.iter().enumerate() {
+                let row = i / usize::from(ROW_BYTES);
+                let column = i % usize::from(ROW_BYTES) / (depth as usize / 8);
+                let (v, h) = (row as i16 + BOUNDS.0, column as i16 + BOUNDS.1);
+                let bit = (MIXED[v.rem_euclid(8) as usize] << h.rem_euclid(8)) & 0x80 != 0;
+                let expected = match (mode, bit != (mode >= 12)) {
+                    _ if h >= BOUNDS.3 => pixels[i],
+                    (9 | 12 | 13, true) => fore[i],
+                    (11 | 15, true) | (12, false) => back[i],
+                    (10 | 14, true) => inverted(i),
+                    _ => pixels[i],
+                };
+                assert_eq!(pixel, expected, "depth={depth},mode={mode},byte={i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn paint_rect_combines_a_generated_rgb_pattern_by_pixel_value() {
+    // A MakeRGBPat pattern is a pixel image, so the Boolean modes combine its
+    // colour with the destination instead of applying a bit pattern.
+    let generated = |memory: &mut PpcSectionMem| {
+        let (map_handle, map) = (SCRATCH + 0x540, SCRATCH + 0x550);
+        let (table_handle, table) = (SCRATCH + 0x590, SCRATCH + 0x5a0);
+        memory.write_u16_be(PIXPAT, 2).unwrap();
+        memory.write_u32_be(PIXPAT + 2, map_handle).unwrap();
+        memory.write_u32_be(map_handle, map).unwrap();
+        memory.write_u32_be(map + 42, table_handle).unwrap();
+        memory.write_u32_be(table_handle, table).unwrap();
+        // One colorSpec holding green.
+        memory.write_u16_be(table + 6, 0).unwrap();
+        memory.write_u16_be(table + 12, 0xffff).unwrap();
+    };
+    let pixels = initial_pixels();
+    let word = |bytes: &[u8]| u16::from_be_bytes([bytes[0], bytes[1]]);
+    let green = word(&paint_rect_with_pixpat(&pixels, 16, 8, generated));
+    assert_eq!(green, 0x03e0);
+    for (mode, expected) in [
+        (9, word(&pixels) | green),
+        (10, word(&pixels) ^ green),
+        (11, word(&pixels) & !green),
+    ] {
+        let drawn = paint_rect_with_pixpat(&pixels, 16, mode, generated);
+        assert_eq!(word(&drawn), expected, "mode={mode}");
+    }
 }

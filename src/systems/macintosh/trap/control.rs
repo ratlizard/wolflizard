@@ -679,6 +679,8 @@ impl super::TrapDispatcher {
         let Some(tracking) = self.control_tracking.take() else {
             return;
         };
+        bus.write_byte(tracking.ctrl_ptr + 17, tracking.saved_hilite);
+        self.draw_control(cpu, bus, tracking.ctrl_ptr);
         let part = if current_part == tracking.scrollbar_part {
             current_part
         } else {
@@ -923,9 +925,13 @@ impl super::TrapDispatcher {
         let selected_value = bus.read_word(ctrl_ptr + 18) as i16;
         let selected_index = selected_value.max(0) as usize;
         let abs_top = owner_top + r_top;
-        let abs_left = owner_left + r_left;
+        // The popup CDEF reserves the label column even while tracking.
+        // Use the saved CNTL title width, since contrlMax can change after creation.
+        let title_width = self.popup_control_title_width(ctrl_ptr, bus.read_word(ctrl_ptr + 22) as i16);
+        let box_left = r_left.saturating_add(title_width.max(0));
+        let abs_left = owner_left.saturating_add(box_left);
 
-        let mut width = (r_right - r_left).max(80);
+        let mut width = r_right.saturating_sub(box_left).max(80);
         if let Some(menu) = self.menus.get(menu_idx) {
             width = width.max(self.standard_menu_width(bus, &menu.items));
             // The standard popup CDEF opens the live menu with the current
@@ -956,7 +962,7 @@ impl super::TrapDispatcher {
             clamped_top,
             abs_left,
             clamped_top + height,
-            (abs_left + width).min(screen_width),
+            abs_left.saturating_add(width).min(screen_width),
         )
     }
 
@@ -1050,17 +1056,20 @@ impl super::TrapDispatcher {
         cpu.write_reg(Register::A7, tracking.stack_ptr + 12);
     }
 
+    fn queued_control_release(&self) -> Option<(i16, i16)> {
+        self.event_queue
+            .iter()
+            .find(|event| matches!(event.what, 1 | 2))
+            .filter(|event| event.what == 2)
+            .map(|event| (event.where_v, event.where_h))
+    }
+
     fn control_tracking_sample(&self, bus: &MacMemoryBus) -> (bool, (i16, i16)) {
         // A second press can restore MBState before TrackControl resumes.
         // The first mouseUp still ends this click, at its own coordinates.
-        let release = self.event_queue
-            .iter()
-            .find(|event| matches!(event.what, 1 | 2))
-            .filter(|event| event.what == 2);
+        let release = self.queued_control_release();
         let down = release.is_none() && self.control_tracking_button_down(bus);
-        let mouse = release
-            .map(|event| (event.where_v, event.where_h))
-            .unwrap_or_else(|| self.control_tracking_mouse_pos(bus));
+        let mouse = release.unwrap_or_else(|| self.control_tracking_mouse_pos(bus));
         (down, mouse)
     }
 
@@ -1178,7 +1187,7 @@ impl super::TrapDispatcher {
             return;
         };
         let ctrl_ptr = tracking.ctrl_ptr;
-        let hilite = match tracking.simple_part {
+        let hilite = match tracking.scrollbar_part {
             _ if !highlighted => tracking.saved_hilite,
             part @ 20..=23 => part as u8,
             _ => 1,
@@ -3098,8 +3107,8 @@ impl super::TrapDispatcher {
                 // Draw thumb (fixed 16px height)
                 let track_len = track_bottom - track_top;
                 let thumb_h = 16i16.min(track_len);
-                let range = (max - min).max(1) as i32;
-                let val_clamped = (value - min).max(0).min(max - min) as i32;
+                let range = (i32::from(max) - i32::from(min)).max(1);
+                let val_clamped = (i32::from(value) - i32::from(min)).clamp(0, range);
                 let travel = (track_len - thumb_h) as i32;
                 let thumb_top = track_top + ((val_clamped * travel) / range) as i16;
                 let thumb_bottom = thumb_top + thumb_h;
@@ -3241,8 +3250,8 @@ impl super::TrapDispatcher {
                 // Draw thumb (fixed 16px width)
                 let track_len = track_right - track_left;
                 let thumb_w = 16i16.min(track_len);
-                let range = (max - min).max(1) as i32;
-                let val_clamped = (value - min).max(0).min(max - min) as i32;
+                let range = (i32::from(max) - i32::from(min)).max(1);
+                let val_clamped = (i32::from(value) - i32::from(min)).clamp(0, range);
                 let travel = (track_len - thumb_w) as i32;
                 let thumb_left = track_left + ((val_clamped * travel) / range) as i16;
                 let thumb_right = thumb_left + thumb_w;
@@ -4702,15 +4711,19 @@ impl super::TrapDispatcher {
                         let start_axis = if tracking.is_vertical { tracking.start_mouse.0 } else { tracking.start_mouse.1 };
                         let delta = mouse_axis.wrapping_sub(start_axis);
                         let final_pos = (tracking.start_thumb_pos + delta).clamp(tracking.track_start, tracking.track_start + tracking.travel);
-                        let range = (tracking.max - tracking.min) as i32;
-                        let new_value = if tracking.travel > 0 && range > 0 {
+                        let range = i32::from(tracking.max) - i32::from(tracking.min);
+                        // Mapping a value to a thumb pixel loses precision. Reuse the
+                        // original value when the pointer returns to its starting axis position.
+                        let new_value = if delta != 0 && tracking.travel > 0 && range > 0 {
                             let rel = (final_pos - tracking.track_start) as i32;
-                            tracking.min + ((rel * range + tracking.travel as i32 / 2) / tracking.travel as i32) as i16
+                            let travel = i32::from(tracking.travel);
+                            let offset = (rel * range + travel / 2) / travel;
+                            (i32::from(tracking.min) + offset) as i16
                         } else {
                             tracking.start_value
                         }.clamp(tracking.min, tracking.max);
 
-                        bus.write_word(tracking.ctrl_ptr + 18, new_value as u16);
+                        self.write_control_value(bus, tracking.ctrl_handle, new_value);
                         self.draw_control(cpu, bus, tracking.ctrl_ptr);
                         129u16
                     } else {
@@ -4752,10 +4765,15 @@ impl super::TrapDispatcher {
                         }
                         if inside { simple_part } else { 0 }
                     } else {
-                        let part = self.scrollbar_tracking_part(bus, self.control_tracking_mouse_pos(bus));
-                        if !self.control_tracking_button_down(bus) {
+                        let (down, mouse) = self.control_tracking_sample(bus);
+                        let part = self.scrollbar_tracking_part(bus, mouse);
+                        if !down {
                             self.finish_scrollbar_control_tracking(cpu, bus, part);
                             return Some(Ok(()));
+                        }
+                        let inside = part == tracking.scrollbar_part;
+                        if inside != highlighted {
+                            self.redraw_simple_control_tracking_state(cpu, bus, inside);
                         }
                         part
                     };
@@ -5054,13 +5072,23 @@ impl super::TrapDispatcher {
                                     };
                                     let saved_pixels = self.save_window_drag_outline_pixels(bus, outline);
                                     self.draw_drag_outline_pattern(bus, outline, Self::GRAY_DRAG_PATTERN);
+                                    // The click has moved the thumb, so a release at the same
+                                    // point sets the value there, not the old one.
+                                    let start_value = if travel > 0 && max > min {
+                                        let range = i32::from(max) - i32::from(min);
+                                        let rel = i32::from(thumb_pos - track_start);
+                                        let travel = i32::from(travel);
+                                        (i32::from(min) + (rel * range + travel / 2) / travel) as i16
+                                    } else {
+                                        val
+                                    };
                                     self.scrollbar_thumb_tracking = Some(super::dispatch::ScrollbarThumbTrackingState {
-                                        _ctrl_handle: ctrl_handle,
+                                        ctrl_handle,
                                         ctrl_ptr,
                                         stack_ptr: sp,
                                         start_mouse: mouse,
                                         start_thumb_pos: thumb_pos,
-                                        start_value: val,
+                                        start_value,
                                         min,
                                         max,
                                         track_start,
@@ -5145,13 +5173,15 @@ impl super::TrapDispatcher {
                                                 scrollbar_idle_refires: 0,
                                                 scrollbar_callback_pending: !simple,
                                             });
-                                            if simple {
-                                                self.redraw_simple_control_tracking_state(cpu, bus, true);
-                                            }
+                                            self.redraw_simple_control_tracking_state(cpu, bus, true);
                                             return Some(Ok(()));
                                         }
                                     }
-                                    if part == 129 && self.input_state.mouse_button_pressed() {
+                                    // The guest may enter TrackControl after mouseUp. Let the
+                                    // normal thumb path apply the queued drag or cancel it.
+                                    if part == 129 && (self.input_state.mouse_button_pressed()
+                                        || self.queued_control_release().is_some())
+                                    {
                                         let window_ptr = bus.read_long(ctrl_ptr + 4);
                                         let (scr_top, scr_left, _, _) =
                                             Self::dialog_screen_bounds(bus, window_ptr);
@@ -5171,9 +5201,10 @@ impl super::TrapDispatcher {
                                             (scr_left + r_left + arrow_len, scr_left + r_right - arrow_len, scr_top + r_top, scr_top + r_bottom)
                                         };
                                         let travel = (track_end - track_start - thumb_size).max(0);
-                                        let range = (max - min) as i32;
+                                        let range = i32::from(max) - i32::from(min);
                                         let thumb_pos = if travel > 0 && range > 0 {
-                                            track_start + (((val - min) as i32 * travel as i32) / range) as i16
+                                            let offset = (i32::from(val) - i32::from(min)).clamp(0, range);
+                                            track_start + (offset * i32::from(travel) / range) as i16
                                         } else {
                                             track_start
                                         };
@@ -5193,7 +5224,7 @@ impl super::TrapDispatcher {
 
                                         let mouse = (pt_v + scr_top, pt_h + scr_left);
                                         self.scrollbar_thumb_tracking = Some(super::dispatch::ScrollbarThumbTrackingState {
-                                            _ctrl_handle: ctrl_handle,
+                                            ctrl_handle,
                                             ctrl_ptr,
                                             stack_ptr: sp,
                                             start_mouse: mouse,

@@ -49,6 +49,9 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
         last_resource_error,
     } = context;
 
+    if let Some(action) = ppc_call_replaced_text_proc(binding, cpu, memory, current_gworld) {
+        return Some(action);
+    }
     match binding.dispatcher_target {
         PpcImportDispatcherTarget::FMSwapFont => {
             let result = font_swap::swap_font(
@@ -145,7 +148,7 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
             let count = cpu.gpr[3] as u16 as i16;
             let text_font = ppc_current_text_font(memory, current_gworld);
             let text_face = ppc_current_text_style(memory, current_gworld);
-            let char_extra = ppc_port_char_extra_packed(memory, current_gworld);
+            let extra = PpcTextExtra::of_port(memory, current_gworld);
             ppc_measure_text(
                 memory,
                 count,
@@ -154,7 +157,7 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
                 text_font,
                 *quickdraw_text_size,
                 text_face,
-                char_extra,
+                extra,
             );
             Some(PpcImportAction::ReturnPreserve)
         }
@@ -181,7 +184,7 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
         PpcImportDispatcherTarget::TruncString => {
             let font = ppc_current_text_font(memory, current_gworld);
             let style = ppc_current_text_style(memory, current_gworld);
-            let char_extra = ppc_port_char_extra_packed(memory, current_gworld);
+            let extra = PpcTextExtra::of_port(memory, current_gworld);
             Some(PpcImportAction::Return(ppc_i16_result(ppc_trunc_string(
                 memory,
                 cpu.gpr[4],
@@ -190,7 +193,7 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
                 font,
                 *quickdraw_text_size,
                 style,
-                char_extra,
+                extra,
             ))))
         }
         PpcImportDispatcherTarget::StringWidth | PpcImportDispatcherTarget::StringWidthCString => {
@@ -209,11 +212,8 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
                         *quickdraw_text_size,
                         text_face,
                         &bytes,
-                    )) + ppc_char_extra_width(
-                        ppc_port_char_extra_packed(memory, current_gworld),
-                        *quickdraw_text_size,
-                        &bytes,
-                    ))
+                    )) + PpcTextExtra::of_port(memory, current_gworld)
+                        .width(*quickdraw_text_size, &bytes))
                     .max(0) as u32
                 })
                 .unwrap_or(0);
@@ -232,11 +232,8 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
                     *quickdraw_text_size,
                     text_face,
                     &bytes,
-                )) + ppc_char_extra_width(
-                    ppc_port_char_extra_packed(memory, current_gworld),
-                    *quickdraw_text_size,
-                    &bytes,
-                ))
+                )) + PpcTextExtra::of_port(memory, current_gworld)
+                    .width(*quickdraw_text_size, &bytes))
                 .max(0) as u32,
             ))
         }
@@ -379,22 +376,15 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
         PpcImportDispatcherTarget::StdText => {
             // Inside Macintosh: Imaging With QuickDraw (StdText): the text
             // bottleneck draws byteCount bytes at the pen, scaled by
-            // numer/denom. Text is drawn at the vertically scaled size.
+            // numer/denom. Text is drawn at the vertically scaled size, and
+            // what the horizontal ratio adds to or takes from that
+            // stretches its columns and the pen advance.
             let count = u32::from((cpu.gpr[3] as u16 as i16).max(0) as u16);
             let bytes = ppc_memory_read_bytes(memory, cpu.gpr[4], count).unwrap_or_default();
-            let (numer, denom) = (
-                (cpu.gpr[5] >> 16) as u16 as i16,
-                (cpu.gpr[6] >> 16) as u16 as i16,
-            );
-            let size = if numer > 0 && denom > 0 && numer != denom {
-                let size = i32::from(*quickdraw_text_size).max(1);
-                (size * i32::from(numer) / i32::from(denom)).clamp(1, i32::from(i16::MAX)) as i16
-            } else {
-                *quickdraw_text_size
-            };
+            let (size, stretch) = ppc_std_text_scale(*quickdraw_text_size, cpu.gpr[5], cpu.gpr[6]);
             let text_font = ppc_current_text_font(memory, current_gworld);
             let text_style = ppc_current_text_style(memory, current_gworld);
-            let advance = ppc_draw_text_bytes_styled(
+            let advance = ppc_draw_text_bytes_styled_stretched(
                 memory,
                 gworlds,
                 current_gworld,
@@ -405,6 +395,8 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
                 *quickdraw_fore_color,
                 quickdraw_fore_indices.get(&current_gworld).copied(),
                 text_style,
+                None,
+                stretch,
                 &bytes,
             );
             *quickdraw_pen_h = (*quickdraw_pen_h).saturating_add(advance);
@@ -414,8 +406,10 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
         PpcImportDispatcherTarget::StdTxMeas => {
             // Inside Macintosh: Imaging With QuickDraw (StdTxMeas): returns
             // the unscaled width of byteCount bytes and fills FontInfo.
-            // numer and denom are left as the scaling the caller still has
-            // to apply.
+            // numer and denom return the scaling the caller still has to
+            // apply to both. None of it is applied here, so they are left
+            // as passed: the width times numer.h/denom.h is the pen advance
+            // of StdText with the same Points.
             let (count, text, info) = (cpu.gpr[3] as u16 as i16, cpu.gpr[4], cpu.gpr[7]);
             let mut call = cpu.clone();
             call.gpr[3] = text;
@@ -476,11 +470,8 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
                     let base =
                         ppc_text_width_bytes(text_font, *quickdraw_text_size, text_style, &bytes);
                     (i32::from(base)
-                        + ppc_char_extra_width(
-                            ppc_port_char_extra_packed(memory, current_gworld),
-                            *quickdraw_text_size,
-                            &bytes,
-                        ))
+                        + PpcTextExtra::of_port(memory, current_gworld)
+                            .width(*quickdraw_text_size, &bytes))
                     .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
                 } else {
                     ppc_draw_text_bytes_styled(
@@ -595,6 +586,15 @@ pub(super) fn dispatch_font_import(context: PpcFontDispatchContext<'_>) -> Optio
             }
             Some(PpcImportAction::ReturnPreserve)
         }
+        PpcImportDispatcherTarget::SpaceExtra => {
+            // Inside Macintosh Volume I (1985), p. I-171: SpaceExtra stores
+            // the Fixed amount added to each space in the port's spExtra.
+            if current_gworld != 0 {
+                let _ = memory
+                    .write_u32_be(current_gworld + PPC_CGRAF_PORT_SP_EXTRA_OFFSET, cpu.gpr[3]);
+            }
+            Some(PpcImportAction::ReturnPreserve)
+        }
         PpcImportDispatcherTarget::GetFNum | PpcImportDispatcherTarget::GetFNumCString => {
             // Inside Macintosh: Text (1993), 4-52: GetFNum maps a Str255 font
             // family name to its ID and returns zero when no family matches.
@@ -650,11 +650,7 @@ fn ppc_text_width(
     }
     (i32::from(ppc_text_width_bytes(
         text_font, text_size, text_face, &bytes,
-    )) + ppc_char_extra_width(
-        ppc_port_char_extra_packed(memory, current_gworld),
-        text_size,
-        &bytes,
-    ))
+    )) + PpcTextExtra::of_port(memory, current_gworld).width(text_size, &bytes))
     .max(0) as u32
 }
 
@@ -698,6 +694,129 @@ fn ppc_reported_font_info(
         wid_max: scale(face.metrics.wid_max),
         leading: scale(face.metrics.leading),
     }
+}
+
+/// The size StdText draws and the horizontal stretch left for its columns,
+/// from numer and denom as PowerPC passes a Point: v in the high word, h in
+/// the low word. A ratio with a term that is not positive leaves its axis
+/// unscaled.
+fn ppc_std_text_scale(text_size: i16, numer: u32, denom: u32) -> (i16, PpcTextStretch) {
+    let ratio = |numer: u32, denom: u32| {
+        let (numer, denom) = (numer as u16 as i16, denom as u16 as i16);
+        if numer > 0 && denom > 0 {
+            (i32::from(numer), i32::from(denom))
+        } else {
+            (1, 1)
+        }
+    };
+    let (v_numer, v_denom) = ratio(numer >> 16, denom >> 16);
+    let (h_numer, h_denom) = ratio(numer, denom);
+    if v_numer == v_denom {
+        return (text_size, PpcTextStretch::new(h_numer, h_denom));
+    }
+    let port_size = if text_size == PPC_QD_TEXT_SIZE_SYSTEM {
+        12
+    } else {
+        i32::from(text_size).max(1)
+    };
+    let size = (port_size * v_numer / v_denom).clamp(1, i32::from(i16::MAX));
+    // The strike is already `size / port_size` as wide. Text scaled alike on
+    // both axes keeps the strike's own widths.
+    let stretch = if h_numer * v_denom == h_denom * v_numer {
+        PpcTextStretch::NONE
+    } else {
+        PpcTextStretch::new(h_numer * port_size, h_denom * size)
+    };
+    (size as i16, stretch)
+}
+
+/// StdText, the textProc that SetStdProcs and SetStdCProcs install.
+const PPC_STD_TEXT_TRAP: u16 = 0xA882;
+/// numer and denom of text that is not scaled: the Point (1, 1).
+const PPC_TEXT_UNIT_SCALE: u32 = 0x0001_0001;
+
+/// DrawChar, DrawString and DrawText draw through the port's textProc
+/// (Inside Macintosh: Imaging With QuickDraw (1994), QDProcs; Volume I
+/// (1985), p. I-197). When an application has replaced it with a PowerPC
+/// routine, call `textProc(byteCount, textAddr, numer, denom)` with unit
+/// scale in place of the native renderer and return from it to the
+/// import's caller: the routine draws, usually through StdText, which moves
+/// the pen. NIL grafProcs, a NIL textProc, the standard StdText entry and
+/// 68K routines keep the native renderer.
+fn ppc_call_replaced_text_proc(
+    binding: &PpcImportBinding,
+    cpu: &mut PpcCpu,
+    memory: &mut PpcSectionMem,
+    port: u32,
+) -> Option<PpcImportAction> {
+    if !matches!(
+        binding.dispatcher_target,
+        PpcImportDispatcherTarget::DrawChar
+            | PpcImportDispatcherTarget::DrawText
+            | PpcImportDispatcherTarget::DrawString
+            | PpcImportDispatcherTarget::DrawCString
+    ) || port == 0
+    {
+        return None;
+    }
+    let procs = memory
+        .read_u32_be(port.checked_add(0x68)?)
+        .filter(|procs| *procs != 0)?;
+    let text_proc = memory.read_u32_be(procs).filter(|proc| *proc != 0)?;
+    if ppc_logical_trap_address(memory, PPC_STD_TEXT_TRAP, true) == Some(text_proc)
+        || memory.system_code_isa(text_proc) == Some(GuestIsa::M68k)
+    {
+        return None;
+    }
+    let (final_pc, restore_rtoc) = (cpu.lr, cpu.gpr[2]);
+    let target = ppc_resolve_callback_target(memory, text_proc, restore_rtoc, None)?;
+    memory.read_u32_be(target.entry)?;
+    let unit = PPC_TEXT_UNIT_SCALE;
+    let arguments = match binding.dispatcher_target {
+        PpcImportDispatcherTarget::DrawChar => {
+            // The character needs an address. It rides in the fifth
+            // parameter word of the caller's parameter area, which a
+            // four-parameter routine has no reason to store into.
+            let text = ppc_parameter_area_slot_addr(cpu.gpr[1], 4)?;
+            vec![1, text, unit, unit, (cpu.gpr[3] & 0xff) << 24]
+        }
+        PpcImportDispatcherTarget::DrawText => {
+            let count = cpu.gpr[5] as u16 as i16;
+            let first_byte = cpu.gpr[4] as u16 as i16;
+            let text = cpu.gpr[3].wrapping_add(i32::from(first_byte) as u32);
+            vec![u32::from(count.max(0) as u16), text, unit, unit]
+        }
+        PpcImportDispatcherTarget::DrawString => {
+            let count = memory.read_u8(cpu.gpr[3])?;
+            vec![u32::from(count), cpu.gpr[3].checked_add(1)?, unit, unit]
+        }
+        _ => {
+            // drawstring's glue passes at most the 255 bytes of a Str255.
+            let mut count = 0u32;
+            while count < 255 && memory.read_u8(cpu.gpr[3].checked_add(count)?)? != 0 {
+                count += 1;
+            }
+            vec![count, cpu.gpr[3], unit, unit]
+        }
+    };
+    if arguments[0] == 0 {
+        return None;
+    }
+    install_powerpc_call_arguments(cpu, memory, &arguments)?;
+    GuestCallEffect::call_guest(
+        GuestCallRequest::new(GuestCallTarget {
+            isa: GuestIsa::PowerPc,
+            entry: target.entry,
+            rtoc: target.rtoc,
+        }),
+        GuestCallContinuation::to_powerpc(
+            PPC_GUEST_CALL_RETURN_PC,
+            final_pc,
+            restore_rtoc,
+            PpcNativeReturnGpr3::Preserve,
+        ),
+    )
+    .into_ppc_import_action()
 }
 
 const PPC_WIDTH_TAB_HANDLE_ADDR: u32 = 0x0B2A;

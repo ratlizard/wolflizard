@@ -449,15 +449,8 @@ pub(crate) fn ppc_line_to_with_mode(
 
     wrote
 }
-
-/// A line drawn with the port's pen pattern. A solid pattern is
-/// `ppc_line_to_with_mode`'s; any other combines each pattern bit with the
-/// destination by the pen mode, as FrameRect does (Imaging With QuickDraw
-/// (1994), pp. 3-6--3-8), and the pattern is aligned to the port's origin.
-/// Each pixel is written once however the pen's squares overlap, so a
-/// patXor line drawn twice leaves nothing behind. Cythera draws the outline
-/// of a drawer being dragged with FrameRect and LineTo in the grey pattern
-/// and patXor, and draws it again to take it away.
+/// A line drawn with the port's pen, blend mode included. Every other mode is
+/// `ppc_line_to_with_pen_pattern`'s.
 ///
 /// In blend mode (32) each pen pixel mixes the foreground with what is there,
 /// weighted by `op_color` (Imaging With QuickDraw (1994), p. 4-38: "dest =
@@ -479,8 +472,8 @@ pub(crate) fn ppc_line_to_with_pen(
     op_color: Option<PpcRgbColor>,
 ) -> bool {
     let blend = pen_mode as i16 == PPC_QD_PEN_MODE_BLEND;
-    if *pattern == [0xFF; 8] && !blend {
-        return ppc_line_to_with_mode(
+    if !blend {
+        return ppc_line_to_with_pen_pattern(
             memory,
             gworlds,
             current_gworld,
@@ -600,6 +593,158 @@ pub(crate) fn ppc_line_to_with_pen(
     wrote
 }
 
+/// Line and LineTo with the port's pen pattern: a basic port's pnPat, or a
+/// colour port's pnPixPat, anchored as PaintRect anchors each. A bit pattern
+/// selects, pixel by pixel, where the pen mode acts: patCopy paints the
+/// foreground where it is set and the background where it is clear, patOr
+/// and patBic paint the foreground and the background where it is set,
+/// patXor inverts there, and the notPat modes use the inverted pattern. A
+/// colour pixel pattern combines with the destination as it does in
+/// PaintRect. A solid pattern in the foreground colour draws through
+/// `ppc_line_to_with_mode`, unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ppc_line_to_with_pen_pattern(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    current_gworld: u32,
+    from: (i16, i16),
+    to: (i16, i16),
+    color: PpcRgbColor,
+    explicit_index: Option<u8>,
+    back_color: PpcRgbColor,
+    pen_mode: u16,
+) -> bool {
+    let solid = |memory: &mut PpcSectionMem| {
+        ppc_line_to_with_mode(
+            memory,
+            gworlds,
+            current_gworld,
+            from,
+            to,
+            color,
+            explicit_index,
+            back_color,
+            pen_mode,
+        )
+    };
+    let pixpat = if ppc_port_is_color(memory, current_gworld) {
+        memory
+            .read_u32_be(current_gworld.wrapping_add(PPC_PORT_PN_PAT_OFFSET))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let bit_pattern = ppc_port_pen_pattern(memory, current_gworld);
+    if pixpat == 0 && bit_pattern == [0xff; 8] {
+        return solid(memory);
+    }
+    let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
+        return false;
+    };
+    if memory
+        .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_VIS_OFFSET))
+        .is_some_and(|visibility| (visibility as i16) < 0)
+    {
+        return false;
+    }
+    let front_buffer = surface.front_buffer;
+    if !matches!(front_buffer.depth, 1 | 2 | 4 | 8 | 16) {
+        return false;
+    }
+    let Some(fore_pixel) = ppc_quickdraw_surface_fore_pixel(memory, surface, color, explicit_index)
+    else {
+        return false;
+    };
+    let back_pixel = ppc_quickdraw_surface_color_pixel(memory, surface, back_color).unwrap_or(0);
+    // PaintRect samples a pnPixPat in port coordinates and a basic port's
+    // pnPat in pixel-image coordinates.
+    let (sampler, anchor) = if pixpat != 0 {
+        let sampler = ppc_decode_pixpat_sampler(memory, surface, pixpat, fore_pixel, back_pixel);
+        (sampler, (i32::from(surface.left), i32::from(surface.top)))
+    } else {
+        let sampler = PpcPixPatSampler {
+            width: 8,
+            height: 8,
+            kind: PpcPixPatKind::Mono {
+                pat1: bit_pattern,
+                fore_pixel,
+                back_pixel,
+            },
+        };
+        (sampler, (0, 0))
+    };
+    if matches!(&sampler.kind, PpcPixPatKind::Mono { pat1, .. } if *pat1 == [0xff; 8]) {
+        return solid(memory);
+    }
+    let clip_storage = memory
+        .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_CLIP_RGN_OFFSET))
+        .and_then(|clip_rgn| ppc_region_storage(memory, clip_rgn));
+    let vis_storage = memory
+        .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_VIS_RGN_OFFSET))
+        .and_then(|vis_rgn| ppc_region_storage(memory, vis_rgn));
+    let (x0, y0) = surface.local_point((i32::from(from.0), i32::from(from.1)));
+    let (x1, y1) = surface.local_point((i32::from(to.0), i32::from(to.1)));
+    let pen_side = |memory: &mut PpcSectionMem, offset: u32| {
+        i32::from(
+            memory
+                .read_u16_be(current_gworld.wrapping_add(offset))
+                .unwrap_or(1) as i16,
+        )
+    };
+    let pen_height = pen_side(memory, PPC_CGRAF_PORT_PN_SIZE_OFFSET);
+    let pen_width = pen_side(memory, PPC_CGRAF_PORT_PN_SIZE_OFFSET + 2);
+    if pen_height <= 0 || pen_width <= 0 {
+        return false;
+    }
+    // The pen covers some pixels more than once. Its columns in one row are
+    // contiguous, so one span for each visible row combines each destination
+    // pixel with the pen exactly once.
+    let columns = i32::try_from(front_buffer.width).unwrap_or(i32::MAX);
+    let mut spans: Vec<Option<(i32, i32)>> = vec![None; front_buffer.height as usize];
+    ppc_visit_line_centers((x0, y0), (x1, y1), |x: i32, y: i32| {
+        let rows = y.max(0) as usize..(y.saturating_add(pen_height).max(0) as usize);
+        let rows = rows.start..rows.end.min(spans.len());
+        for span in spans.get_mut(rows).into_iter().flatten() {
+            let (left, right) = (x, x.saturating_add(pen_width));
+            *span = Some(match *span {
+                Some((first, last)) => (first.min(left), last.max(right)),
+                None => (left, right),
+            });
+        }
+    });
+    let pixels = (0..).zip(spans).flat_map(|(py, span)| {
+        let (left, right) = span.unwrap_or((0, 0));
+        (left.max(0)..right.min(columns)).map(move |px| (py, px))
+    });
+    let mode = pen_mode & 7;
+    let mut wrote = false;
+    for (py, px) in pixels {
+        if !ppc_local_point_in_port_regions(
+            surface,
+            (px, py),
+            vis_storage.as_deref(),
+            clip_storage.as_deref(),
+        ) {
+            continue;
+        }
+        let (pattern_x, pattern_y) = (px + anchor.0, py + anchor.1);
+        let (Ok(pattern_x), Ok(pattern_y)) = (i16::try_from(pattern_x), i16::try_from(pattern_y))
+        else {
+            continue;
+        };
+        let pixel = if mode == 0 {
+            Some(sampler.sample(pattern_x, pattern_y))
+        } else {
+            ppc_quickdraw_read_pixel(memory, front_buffer, (px, py)).map(|destination| {
+                sampler.combine(pattern_x, pattern_y, destination, front_buffer.depth, mode)
+            })
+        };
+        if let Some(pixel) = pixel {
+            wrote |= ppc_quickdraw_write_raw_pixel(memory, front_buffer, (px, py), pixel);
+        }
+    }
+    wrote
+}
 fn ppc_pen_pixel_value_mask(depth: u32) -> u16 {
     match depth {
         1 | 2 | 4 | 8 => (1u16 << depth) - 1,
@@ -1176,9 +1321,14 @@ pub(crate) fn ppc_paint_region(
     let Some((top, _, bottom, _)) = ppc_region_storage_bbox(&storage) else {
         return true;
     };
-    let Some(rows) = ppc_region_rows_for_band(&storage, top, bottom) else {
+    let Some(mut rows) = ppc_region_rows_for_band(&storage, top, bottom) else {
         return false;
     };
+    // Drawing is confined to the port's visRgn and clipRgn, so windows in
+    // front stay intact.
+    if ppc_clip_rows_to_port(memory, current_gworld, top, &mut rows).is_none() {
+        return false;
+    }
     let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
         return false;
     };
@@ -1227,6 +1377,10 @@ enum PpcPixPatKind {
         fore_pixel: u16,
         back_pixel: u16,
     },
+    /// A pixel image of one colour.
+    Solid {
+        pixel: u16,
+    },
 }
 
 struct PpcPixPatSampler {
@@ -1236,6 +1390,56 @@ struct PpcPixPatSampler {
 }
 
 impl PpcPixPatSampler {
+    /// The bit pattern with its foreground and background pixels that patCopy
+    /// can draw this pattern as.
+    fn as_bit_pattern(&self) -> Option<([u8; 8], u16, u16)> {
+        match self.kind {
+            PpcPixPatKind::Mono {
+                pat1,
+                fore_pixel,
+                back_pixel,
+            } => Some((pat1, fore_pixel, back_pixel)),
+            PpcPixPatKind::Solid { pixel } => Some(([0xFF; 8], pixel, pixel)),
+            _ => None,
+        }
+    }
+
+    /// The pixel a Boolean transfer `mode` leaves over `destination`. A bit
+    /// pattern applies the foreground colour (patOr), the background colour
+    /// (patBic) or an inversion (patXor) where its bits are set and leaves
+    /// other pixels alone; a pixel image combines pixel values (Imaging With
+    /// QuickDraw (1994), pp. 3-9--3-10 and 4-33).
+    fn combine(&self, x: i16, y: i16, destination: u16, depth: u32, mode: u16) -> u16 {
+        let PpcPixPatKind::Mono {
+            pat1,
+            fore_pixel,
+            back_pixel,
+        } = &self.kind
+        else {
+            return ppc_deep_mask_boolean_pixel(
+                u32::from(self.sample(x, y)),
+                u32::from(destination),
+                depth,
+                mode & 7,
+            ) as u16;
+        };
+        let bits = pat1[y.rem_euclid(8) as usize];
+        let set = (bits << x.rem_euclid(8)) & 0x80 != 0;
+        let set = set != (mode & 4 != 0);
+        match (mode & 3, set) {
+            (0 | 1, true) => *fore_pixel,
+            (0, false) | (3, true) => *back_pixel,
+            (2, true) => {
+                destination
+                    ^ match depth {
+                        1 | 2 | 4 | 8 => (1 << depth) - 1,
+                        _ => 0x7fff,
+                    }
+            }
+            _ => destination,
+        }
+    }
+
     fn sample(&self, x: i16, y: i16) -> u16 {
         match &self.kind {
             PpcPixPatKind::ColorDirect { pixels } => {
@@ -1300,6 +1504,7 @@ impl PpcPixPatSampler {
                     *back_pixel
                 }
             }
+            PpcPixPatKind::Solid { pixel } => *pixel,
         }
     }
 }
@@ -1377,11 +1582,7 @@ fn ppc_decode_pixpat_sampler(
             return PpcPixPatSampler {
                 width: 8,
                 height: 8,
-                kind: PpcPixPatKind::Mono {
-                    pat1: [0xFF; 8],
-                    fore_pixel: pixel,
-                    back_pixel: pixel,
-                },
+                kind: PpcPixPatKind::Solid { pixel },
             };
         }
     }
@@ -1580,19 +1781,14 @@ fn ppc_fill_rows_with_pixpat(
     let front_buffer = surface.front_buffer;
 
     if mode & 7 == 0 {
-        if let PpcPixPatKind::Mono {
-            pat1,
-            fore_pixel,
-            back_pixel,
-        } = &sampler.kind
-        {
+        if let Some((pat1, fore_pixel, back_pixel)) = sampler.as_bit_pattern() {
             if let Some(wrote) = ppc_gpu_region_rows(
                 memory,
                 surface,
                 top,
                 &rows,
-                *pat1,
-                [[0, u32::from(*back_pixel)], [0, u32::from(*fore_pixel)]],
+                pat1,
+                [[0, u32::from(back_pixel)], [0, u32::from(fore_pixel)]],
             ) {
                 return wrote;
             }
@@ -1650,53 +1846,15 @@ fn ppc_fill_rows_with_pixpat(
             }
             for x in seg_left..seg_right {
                 let buf_x = i32::from(x) - i32::from(surf_left);
-                let source = sampler.sample(x, y);
                 let pixel = if mode & 7 == 0 {
-                    source
-                } else if let PpcPixPatKind::Mono {
-                    pat1,
-                    fore_pixel,
-                    back_pixel,
-                } = &sampler.kind
-                {
-                    // A one-bit pattern combines its bits with the
-                    // destination, not its colors' index values (Imaging
-                    // With QuickDraw (1994), pp. 3-6--3-8): patOr paints the
-                    // foreground where a bit is set and leaves the rest. The
-                    // index values in OR made Cythera's conversation tint
-                    // (PenPat gray, patOr, rgb(0, 0, 168)) leave the scene
-                    // nearly unchanged where the 68K path paints a blue
-                    // half-tone.
-                    let bit_x = i32::from(x).rem_euclid(8) as u32;
-                    let bit_y = i32::from(y).rem_euclid(8) as usize;
-                    let bit = ((pat1[bit_y] >> (7 - bit_x)) & 1 != 0) != (mode & 4 != 0);
-                    if !bit {
-                        continue;
-                    }
-                    match mode & 3 {
-                        1 => *fore_pixel,
-                        2 => {
-                            let Some(destination) =
-                                ppc_quickdraw_read_pixel(memory, front_buffer, (buf_x, buf_y))
-                            else {
-                                continue;
-                            };
-                            destination ^ *fore_pixel
-                        }
-                        _ => *back_pixel,
-                    }
+                    sampler.sample(x, y)
                 } else {
                     let Some(destination) =
                         ppc_quickdraw_read_pixel(memory, front_buffer, (buf_x, buf_y))
                     else {
                         continue;
                     };
-                    ppc_deep_mask_boolean_pixel(
-                        u32::from(source),
-                        u32::from(destination),
-                        front_buffer.depth,
-                        mode & 7,
-                    ) as u16
+                    sampler.combine(x, y, destination, front_buffer.depth, mode)
                 };
                 wrote |= ppc_quickdraw_write_raw_pixel(memory, front_buffer, (buf_x, buf_y), pixel);
             }
@@ -1948,6 +2106,11 @@ pub(crate) fn ppc_frame_region(
     let Some(rows) = ppc_region_rows_for_band(&storage, top, bottom) else {
         return false;
     };
+    // The outline follows the whole region; only its visible part is drawn.
+    let mut visible_rows = rows.clone();
+    if ppc_clip_rows_to_port(memory, current_gworld, top, &mut visible_rows).is_none() {
+        return false;
+    }
     let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
         return false;
     };
@@ -1994,7 +2157,7 @@ pub(crate) fn ppc_frame_region(
             .saturating_mul(2 * pen_height as u64 + 1);
         if work <= 64_000_000 {
             let mut frame_rows = vec![Vec::new(); rows.len()];
-            for (row_idx, endpoints) in rows.iter().enumerate() {
+            for (row_idx, endpoints) in visible_rows.iter().enumerate() {
                 let v = i32::from(top) + row_idx as i32;
                 if v < i32::from(surface.top)
                     || v >= i32::from(surface.top) + front_buffer.height as i32
@@ -2040,7 +2203,7 @@ pub(crate) fn ppc_frame_region(
         }
     }
     let mut wrote = false;
-    for (row_idx, endpoints) in rows.iter().enumerate() {
+    for (row_idx, endpoints) in visible_rows.iter().enumerate() {
         let v = i32::from(top) + row_idx as i32;
         let y = v - i32::from(surface.top);
         for interval in endpoints.chunks_exact(2) {
@@ -2103,7 +2266,9 @@ fn ppc_clip_rows_to_port(
     top: i16,
     rows: &mut [Vec<i16>],
 ) -> Option<()> {
-    let bottom = top.checked_add(i16::try_from(rows.len()).ok()?)?;
+    // A region can span more rows than an i16 counts.
+    let bottom = i32::from(top).checked_add(i32::try_from(rows.len()).ok()?)?;
+    let bottom = i16::try_from(bottom).ok()?;
     for offset in [PPC_CGRAF_PORT_VIS_RGN_OFFSET, PPC_CGRAF_PORT_CLIP_RGN_OFFSET] {
         let Some(storage) = memory
             .read_u32_be(current_gworld.wrapping_add(offset))
@@ -2501,12 +2666,44 @@ pub(crate) fn ppc_port_char_extra_packed(memory: &mut PpcSectionMem, port: u32) 
         .unwrap_or(0) as i16
 }
 
-pub(crate) fn ppc_char_extra_width(packed: i16, text_size: i16, bytes: &[u8]) -> i32 {
-    let nonspaces = bytes.iter().filter(|&&byte| byte != b' ').count() as i32;
-    ppc_char_extra_pixels(packed, text_size, nonspaces)
+/// Extra advance a port adds to text: CharExtra's amount after each nonspace
+/// character and SpaceExtra's after each space. Inside Macintosh: Text
+/// (1993), p. 3-23; Volume I (1985), p. I-171.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PpcTextExtra {
+    /// chExtra: signed 4.12 pixels per txSize.
+    pub(crate) char_extra: i16,
+    /// spExtra: Fixed pixels.
+    pub(crate) space_extra: i32,
 }
 
-pub(crate) fn ppc_char_extra_pixels(packed: i16, text_size: i16, nonspaces: i32) -> i32 {
+impl PpcTextExtra {
+    pub(crate) fn of_port(memory: &mut PpcSectionMem, port: u32) -> Self {
+        if port == 0 {
+            return Self::default();
+        }
+        Self {
+            char_extra: ppc_port_char_extra_packed(memory, port),
+            space_extra: memory
+                .read_u32_be(port + PPC_CGRAF_PORT_SP_EXTRA_OFFSET)
+                .unwrap_or(0) as i32,
+        }
+    }
+
+    /// The whole pixels added to `bytes`.
+    pub(crate) fn width(self, text_size: i16, bytes: &[u8]) -> i32 {
+        let spaces = bytes.iter().filter(|&&byte| byte == b' ').count() as i32;
+        self.pixels(text_size, spaces, bytes.len() as i32 - spaces)
+    }
+
+    pub(crate) fn pixels(self, text_size: i16, spaces: i32, nonspaces: i32) -> i32 {
+        let space_pixels = (i64::from(self.space_extra) * i64::from(spaces) + 0x8000) >> 16;
+        ppc_char_extra_pixels(self.char_extra, text_size, nonspaces)
+            .saturating_add(space_pixels.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    }
+}
+
+fn ppc_char_extra_pixels(packed: i16, text_size: i16, nonspaces: i32) -> i32 {
     let effective_size = if text_size == PPC_QD_TEXT_SIZE_SYSTEM {
         12
     } else {
@@ -2565,15 +2762,14 @@ pub(crate) fn ppc_trunc_string(
     font: i16,
     size: i16,
     style: u8,
-    char_extra: i16,
+    extra: PpcTextExtra,
 ) -> i16 {
     let Some(bytes) = ppc_read_pstring_bytes(memory, string) else {
         return crate::text_utils::TRUNC_ERR;
     };
     let measure = |text: &[u8]| {
-        (i32::from(ppc_text_width_bytes(font, size, style, text))
-            + ppc_char_extra_width(char_extra, size, text))
-        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        (i32::from(ppc_text_width_bytes(font, size, style, text)) + extra.width(size, text))
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
     };
     let eval = crate::text_utils::evaluate_trunc_string(
         &bytes,
@@ -2608,11 +2804,17 @@ pub(crate) fn ppc_text_width_bytes(text_font: i16, text_size: i16, style: u8, by
 }
 
 pub(crate) fn ppc_scale_font_value(value: i32, numerator: i32, denominator: i32) -> i16 {
-    let scaled = value
+    ppc_scale_font_distance(value, numerator, denominator)
+        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+/// [`ppc_scale_font_value`] for a distance a stretch may still bring into
+/// QuickDraw's coordinate range.
+fn ppc_scale_font_distance(value: i32, numerator: i32, denominator: i32) -> i32 {
+    value
         .saturating_mul(numerator)
         .saturating_add(denominator / 2)
-        / denominator;
-    i16::try_from(scaled).unwrap_or(if scaled < 0 { i16::MIN } else { i16::MAX })
+        / denominator
 }
 
 pub(crate) fn ppc_scale_font_floor(value: i32, numerator: i32, denominator: i32) -> i32 {
@@ -2621,6 +2823,118 @@ pub(crate) fn ppc_scale_font_floor(value: i32, numerator: i32, denominator: i32)
         scaled / denominator
     } else {
         -((-scaled).saturating_add(denominator - 1) / denominator)
+    }
+}
+
+/// The horizontal scaling a text bottleneck applies on top of the strike it
+/// draws: StdText's numer.h/denom.h relative to numer.v/denom.v, which has
+/// already selected the size. Inside Macintosh: Imaging With QuickDraw
+/// (1994), StdText.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PpcTextStretch {
+    numer: i32,
+    denom: i32,
+}
+
+impl PpcTextStretch {
+    pub(crate) const NONE: Self = Self { numer: 1, denom: 1 };
+
+    /// `numer/denom` in lowest terms. A ratio that is not positive is no
+    /// stretch.
+    pub(crate) fn new(numer: i32, denom: i32) -> Self {
+        if numer <= 0 || denom <= 0 {
+            return Self::NONE;
+        }
+        let (mut divisor, mut rest) = (numer, denom);
+        while rest != 0 {
+            (divisor, rest) = (rest, divisor % rest);
+        }
+        Self {
+            numer: numer / divisor,
+            denom: denom / divisor,
+        }
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        self.numer == self.denom
+    }
+
+    /// The pen advance of a run that advances `advance` unstretched.
+    pub(crate) fn advance(self, advance: i32) -> i16 {
+        let (numer, denom) = (i64::from(self.numer), i64::from(self.denom));
+        (i64::from(advance) * numer + denom / 2)
+            .div_euclid(denom)
+            .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+    }
+
+    fn floor(self, distance: i32) -> i32 {
+        (i64::from(distance) * i64::from(self.numer))
+            .div_euclid(i64::from(self.denom))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+}
+
+/// A [`PpcTextStretch`] anchored at the left edge of the run it draws, in
+/// the surface's coordinates.
+#[derive(Clone, Copy)]
+struct PpcTextRunStretch {
+    stretch: PpcTextStretch,
+    origin: i32,
+    /// The size of the surface's pixel image. Stretched pixels outside it
+    /// are never visited, as a large ratio can produce millions of them.
+    size: (i32, i32),
+}
+
+impl PpcTextRunStretch {
+    fn new(stretch: PpcTextStretch, origin: i32, front: PpcFrontBuffer) -> Self {
+        let pixels = |length: u32| i32::try_from(length).unwrap_or(i32::MAX);
+        Self {
+            stretch,
+            origin,
+            size: (pixels(front.width), pixels(front.height)),
+        }
+    }
+
+    /// Where the unstretched column edge `x` lands.
+    fn x(self, x: i32) -> i32 {
+        if self.stretch.is_none() {
+            return x;
+        }
+        self.origin
+            .saturating_add(self.stretch.floor(x.saturating_sub(self.origin)))
+    }
+
+    /// The visible columns of the unstretched character cell `left..right`.
+    fn cell(self, left: i32, right: i32) -> (i32, i32) {
+        if self.stretch.is_none() {
+            return (left, right);
+        }
+        (self.x(left).max(0), self.x(right).min(self.size.0))
+    }
+
+    /// The visible rows of `top..bottom`.
+    fn rows(self, top: i32, bottom: i32) -> std::ops::Range<i32> {
+        if self.stretch.is_none() {
+            return top..bottom;
+        }
+        top.max(0)..bottom.min(self.size.1)
+    }
+
+    /// The visible columns that the unstretched ink columns `left..right`
+    /// cover. Ink always covers at least one column.
+    fn ink(self, left: i32, right: i32) -> (i32, i32) {
+        if self.stretch.is_none() {
+            return (left, right);
+        }
+        let stretched = self.x(left);
+        let end = self.x(right).max(stretched.saturating_add(1));
+        (stretched.max(0), end.min(self.size.0))
+    }
+
+    /// The pixels a narrowed run has painted. Columns that land on the same
+    /// pixel must reach a mode that is not a plain copy only once.
+    fn painted(self, text_mode: i16) -> Option<HashSet<(i32, i32)>> {
+        (!self.stretch.is_none() && text_mode & 0x3f != 0).then(HashSet::new)
     }
 }
 
@@ -3119,9 +3433,9 @@ pub(crate) fn ppc_draw_text_bytes_clipped(
     clip_rect: Option<(i16, i16, i16, i16)>,
     bytes: &[u8],
 ) -> i16 {
-    let packed_extra = ppc_port_char_extra_packed(memory, current_gworld);
+    let extra = PpcTextExtra::of_port(memory, current_gworld);
     let advance = i32::from(ppc_text_bytes_advance_for_font(bytes, text_font, text_size))
-        .saturating_add(ppc_char_extra_width(packed_extra, text_size, bytes))
+        .saturating_add(extra.width(text_size, bytes))
         .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     ppc_draw_text_chars(
         memory,
@@ -3186,6 +3500,41 @@ pub(crate) fn ppc_draw_text_bytes_styled_clipped(
     clip_rect: Option<(i16, i16, i16, i16)>,
     bytes: &[u8],
 ) -> i16 {
+    ppc_draw_text_bytes_styled_stretched(
+        memory,
+        gworlds,
+        current_gworld,
+        pen,
+        text_font,
+        text_size,
+        text_mode,
+        color,
+        explicit_index,
+        style,
+        clip_rect,
+        PpcTextStretch::NONE,
+        bytes,
+    )
+}
+
+/// [`ppc_draw_text_bytes_styled_clipped`] with the run and its pen advance
+/// stretched horizontally by `stretch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ppc_draw_text_bytes_styled_stretched(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    current_gworld: u32,
+    pen: (i16, i16),
+    text_font: i16,
+    text_size: i16,
+    text_mode: i16,
+    color: PpcRgbColor,
+    explicit_index: Option<u8>,
+    style: u8,
+    clip_rect: Option<(i16, i16, i16, i16)>,
+    stretch: PpcTextStretch,
+    bytes: &[u8],
+) -> i16 {
     // A family's own bold face, where one stands in, replaces synthesized
     // bold: its glyphs and widths, with no extra advance or second strike.
     let (text_font, style) = crate::quickdraw::fonts::styled_face(text_font, text_size, style);
@@ -3198,12 +3547,11 @@ pub(crate) fn ppc_draw_text_bytes_styled_clipped(
                 .unwrap_or_else(|| style.glyph_advance(6)),
         )
     });
-    let packed_extra = ppc_port_char_extra_packed(memory, current_gworld);
-    let advance = i32::from(ppc_scale_font_value(base_advance, numerator, denominator))
-        .saturating_add(ppc_char_extra_width(packed_extra, text_size, bytes))
-        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let extra = PpcTextExtra::of_port(memory, current_gworld);
+    let advance = ppc_scale_font_distance(base_advance, numerator, denominator)
+        .saturating_add(extra.width(text_size, bytes));
     if style.is_plain() && !matches!(text_mode & 0x3f, 4..=7) {
-        ppc_draw_text_chars(
+        ppc_draw_text_chars_stretched(
             memory,
             gworlds,
             current_gworld,
@@ -3214,6 +3562,7 @@ pub(crate) fn ppc_draw_text_bytes_styled_clipped(
             color,
             explicit_index,
             clip_rect,
+            stretch,
             bytes.iter().map(|byte| char::from(*byte)),
         );
     } else {
@@ -3230,10 +3579,11 @@ pub(crate) fn ppc_draw_text_bytes_styled_clipped(
             style,
             base_advance,
             clip_rect,
+            stretch,
             bytes.iter().map(|byte| char::from(*byte)),
         );
     }
-    advance
+    stretch.advance(advance)
 }
 
 // srcCopy replaces the complete character cell, including a space's background.
@@ -3250,6 +3600,7 @@ fn ppc_clear_text_cell(
     metrics: super::super::super::quickdraw::fonts::FontMetrics,
     numerator: i32,
     denominator: i32,
+    run: PpcTextRunStretch,
 ) {
     let Some(background) = ppc_read_rgb_color(memory, port + PPC_CGRAF_PORT_RGB_BK_COLOR_OFFSET)
         .and_then(|color| ppc_quickdraw_surface_color_pixel(memory, surface, color))
@@ -3260,13 +3611,14 @@ fn ppc_clear_text_cell(
     let bottom =
         baseline + ppc_scale_font_floor(i32::from(metrics.descent), numerator, denominator);
     let right = left + ppc_scale_font_floor(advance, numerator, denominator);
+    let (left, right) = run.cell(left, right);
     let band_top = (top + i32::from(surface.top))
         .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     let band_bottom = (bottom + i32::from(surface.top))
         .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     let mut vis_rows = regions::PpcRegionRowCache::for_band(vis, band_top, band_bottom);
     let mut clip_rows = regions::PpcRegionRowCache::for_band(clip, band_top, band_bottom);
-    for y in top..bottom {
+    for y in run.rows(top, bottom) {
         for x in left..right {
             if ppc_cached_point_in_port_regions(surface, (x, y), &mut vis_rows, &mut clip_rows) {
                 let _ =
@@ -3288,6 +3640,38 @@ pub(crate) fn ppc_draw_text_chars(
     color: PpcRgbColor,
     explicit_index: Option<u8>,
     clip_rect: Option<(i16, i16, i16, i16)>,
+    chars: impl IntoIterator<Item = char>,
+) {
+    ppc_draw_text_chars_stretched(
+        memory,
+        gworlds,
+        current_gworld,
+        pen,
+        text_font,
+        text_size,
+        text_mode,
+        color,
+        explicit_index,
+        clip_rect,
+        PpcTextStretch::NONE,
+        chars,
+    );
+}
+
+/// [`ppc_draw_text_chars`] with the run stretched horizontally by `stretch`.
+#[allow(clippy::too_many_arguments)]
+fn ppc_draw_text_chars_stretched(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    current_gworld: u32,
+    pen: (i16, i16),
+    text_font: i16,
+    text_size: i16,
+    text_mode: i16,
+    color: PpcRgbColor,
+    explicit_index: Option<u8>,
+    clip_rect: Option<(i16, i16, i16, i16)>,
+    stretch: PpcTextStretch,
     chars: impl IntoIterator<Item = char>,
 ) {
     // One text run: its offscreen detail is kept or dropped together.
@@ -3314,10 +3698,12 @@ pub(crate) fn ppc_draw_text_chars(
     let mut text_vis_rows = regions::PpcRegionRowCache::new(vis_storage.as_deref());
     let mut text_clip_rows = regions::PpcRegionRowCache::new(clip_storage.as_deref());
     let (local_h, local_v) = surface.local_point((i32::from(pen.0), i32::from(pen.1)));
+    let run = PpcTextRunStretch::new(stretch, local_h, front_buffer);
+    let mut painted = run.painted(text_mode);
     let (face, numerator, denominator) = get_font_face_scale_ratio(text_font, text_size);
     let mut base_advance = 0i32;
-    let packed_extra = ppc_port_char_extra_packed(memory, current_gworld);
-    let mut nonspaces = 0i32;
+    let extra = PpcTextExtra::of_port(memory, current_gworld);
+    let (mut spaces, mut nonspaces) = (0i32, 0i32);
     let chars: Vec<char> = chars.into_iter().collect();
     // Resolved at the first smoothed glyph (crate::quickdraw::fonts::smoothed).
     let mut text_blend: Option<Option<PpcTextBlend>> = None;
@@ -3329,7 +3715,7 @@ pub(crate) fn ppc_draw_text_chars(
     // turns smoothing off around them with SetAntiAliasedTextEnabled
     // (FontManager, dispatch_imports.rs).
     for ch in chars {
-        let local_h = local_h + ppc_char_extra_pixels(packed_extra, text_size, nonspaces);
+        let local_h = local_h + extra.pixels(text_size, spaces, nonspaces);
         let found = crate::quickdraw::fonts::get_smoothed_glyph(text_font, face.size, ch)
             .or_else(|| get_glyph(text_font, face.size, ch));
         if let Some((glyph, data)) = found {
@@ -3338,6 +3724,7 @@ pub(crate) fn ppc_draw_text_chars(
             // stay out of the outline presentation, so the window shows
             // these pixels as SheepShaver shows Mac OS 8.5's.
             let smoothed = numerator == denominator
+                && stretch.is_none()
                 && matches!(text_mode & 0x3f, 0 | 1)
                 && crate::quickdraw::fonts::glyph_has_partial_coverage(glyph, data);
             if text_mode & 0x3f == 0 {
@@ -3353,9 +3740,14 @@ pub(crate) fn ppc_draw_text_chars(
                     get_font_metrics(text_font, face.size),
                     numerator,
                     denominator,
+                    run,
                 );
             }
-            if matches!(text_mode & 0x3f, 0 | 1) && numerator == denominator && !smoothed {
+            if matches!(text_mode & 0x3f, 0 | 1)
+                && numerator == denominator
+                && stretch.is_none()
+                && !smoothed
+            {
                 ppc_begin_outline_text_glyph(
                     memory,
                     surface,
@@ -3371,7 +3763,7 @@ pub(crate) fn ppc_draw_text_chars(
                     None,
                 );
             }
-            let gpu_glyph = if smoothed {
+            let gpu_glyph = if smoothed || !stretch.is_none() {
                 false
             } else if numerator == denominator {
                 ppc_gpu_text_glyph(
@@ -3443,14 +3835,18 @@ pub(crate) fn ppc_draw_text_chars(
                                 + ppc_scale_font_floor(source_x + 1, numerator, denominator).max(
                                     ppc_scale_font_floor(source_x, numerator, denominator) + 1,
                                 );
+                            let (left, right) = run.ink(left, right);
                             let top =
                                 local_v + ppc_scale_font_floor(source_y, numerator, denominator);
                             let bottom = local_v
                                 + ppc_scale_font_floor(source_y + 1, numerator, denominator).max(
                                     ppc_scale_font_floor(source_y, numerator, denominator) + 1,
                                 );
-                            for y in top..bottom {
+                            for y in run.rows(top, bottom) {
                                 for x in left..right {
+                                    if painted.as_mut().is_some_and(|seen| !seen.insert((x, y))) {
+                                        continue;
+                                    }
                                     if ppc_cached_point_in_port_regions(
                                         surface, (x, y), &mut text_vis_rows, &mut text_clip_rows,
                                     ) {
@@ -3469,12 +3865,13 @@ pub(crate) fn ppc_draw_text_chars(
         } else {
             base_advance = base_advance.saturating_add(6);
         }
+        spaces += i32::from(ch == ' ');
         nonspaces += i32::from(ch != ' ');
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ppc_apply_scaled_text_source_pixel(
+fn ppc_apply_scaled_text_source_pixel(
     memory: &mut PpcSectionMem,
     surface: PpcQuickDrawSurface,
     vis_storage: Option<&[u8]>,
@@ -3487,17 +3884,23 @@ pub(crate) fn ppc_apply_scaled_text_source_pixel(
     denominator: i32,
     color_pixel: u16,
     text_mode: i16,
+    run: PpcTextRunStretch,
+    painted: &mut Option<HashSet<(i32, i32)>>,
 ) {
     let scaled_x = ppc_scale_font_floor(source_x, numerator, denominator);
     let scaled_y = ppc_scale_font_floor(source_y, numerator, denominator);
     let left = local_h + scaled_x;
     let right =
         local_h + ppc_scale_font_floor(source_x + 1, numerator, denominator).max(scaled_x + 1);
+    let (left, right) = run.ink(left, right);
     let top = local_v + scaled_y;
     let bottom =
         local_v + ppc_scale_font_floor(source_y + 1, numerator, denominator).max(scaled_y + 1);
-    for y in top..bottom {
+    for y in run.rows(top, bottom) {
         for x in left..right {
+            if painted.as_mut().is_some_and(|seen| !seen.insert((x, y))) {
+                continue;
+            }
             let _ = ppc_apply_text_pixel(
                 memory,
                 surface,
@@ -3525,6 +3928,7 @@ pub(crate) fn ppc_draw_text_chars_styled(
     style: QuickDrawTextStyle,
     line_advance: i32,
     clip_rect: Option<(i16, i16, i16, i16)>,
+    stretch: PpcTextStretch,
     chars: impl IntoIterator<Item = char>,
 ) {
     // One text run: its offscreen detail is kept or dropped together.
@@ -3548,11 +3952,13 @@ pub(crate) fn ppc_draw_text_chars_styled(
         .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_VIS_RGN_OFFSET))
         .and_then(|vis_rgn| ppc_region_storage(memory, vis_rgn));
     let (local_h, local_v) = surface.local_point((i32::from(pen.0), i32::from(pen.1)));
+    let run = PpcTextRunStretch::new(stretch, local_h, front_buffer);
+    let mut painted = run.painted(text_mode);
     let (face, numerator, denominator) = get_font_face_scale_ratio(text_font, text_size);
     let metrics = get_font_metrics(text_font, face.size);
     let mut source_advance = 0i32;
-    let packed_extra = ppc_port_char_extra_packed(memory, current_gworld);
-    let mut nonspaces = 0i32;
+    let extra = PpcTextExtra::of_port(memory, current_gworld);
+    let (mut spaces, mut nonspaces) = (0i32, 0i32);
     // Bold alone is smoothed on Mac OS 8.5 as plain text is: the character
     // window's tab labels, Argos 14 bold, show blends of black into the
     // parchment on 8.5 (work/autoplay/realmac/equip-1120/equipped.png) where
@@ -3570,11 +3976,12 @@ pub(crate) fn ppc_draw_text_chars_styled(
         && !style.condensed()
         && !style.extended()
         && numerator == denominator
+        && stretch.is_none()
         && matches!(text_mode & 0x3f, 0 | 1);
     let mut text_blend: Option<Option<PpcTextBlend>> = None;
 
     for ch in chars {
-        let local_h = local_h + ppc_char_extra_pixels(packed_extra, text_size, nonspaces);
+        let local_h = local_h + extra.pixels(text_size, spaces, nonspaces);
         let smoothed = smooth_bold
             .then(|| crate::quickdraw::fonts::get_smoothed_glyph(text_font, face.size, ch))
             .flatten()
@@ -3593,6 +4000,7 @@ pub(crate) fn ppc_draw_text_chars_styled(
                     metrics,
                     numerator,
                     denominator,
+                    run,
                 );
             }
             let width = usize::from(glyph.width);
@@ -3639,6 +4047,7 @@ pub(crate) fn ppc_draw_text_chars_styled(
             }
             source_advance =
                 source_advance.saturating_add(style.glyph_advance(i32::from(glyph.advance)));
+            spaces += i32::from(ch == ' ');
             nonspaces += i32::from(ch != ' ');
             continue;
         }
@@ -3653,6 +4062,7 @@ pub(crate) fn ppc_draw_text_chars_styled(
         };
         let Some((glyph, data)) = glyph_hit else {
             source_advance = source_advance.saturating_add(6);
+            spaces += i32::from(ch == ' ');
             nonspaces += i32::from(ch != ' ');
             continue;
         };
@@ -3669,9 +4079,10 @@ pub(crate) fn ppc_draw_text_chars_styled(
                 metrics,
                 numerator,
                 denominator,
+                run,
             );
         }
-        if matches!(text_mode & 0x3f, 0 | 1) && numerator == denominator {
+        if matches!(text_mode & 0x3f, 0 | 1) && numerator == denominator && stretch.is_none() {
             ppc_begin_outline_text_glyph(
                 memory,
                 surface,
@@ -3796,21 +4207,23 @@ pub(crate) fn ppc_draw_text_chars_styled(
                 let y = ppc_scale_font_floor(source_y, numerator, denominator);
                 let right = ppc_scale_font_floor(source_x + 1, numerator, denominator).max(x + 1);
                 let bottom = ppc_scale_font_floor(source_y + 1, numerator, denominator).max(y + 1);
-                for py in local_v + y..local_v + bottom {
-                    for px in local_h + x..local_h + right {
+                let (ink_left, ink_right) = run.ink(local_h + x, local_h + right);
+                for py in run.rows(local_v + y, local_v + bottom) {
+                    for px in ink_left..ink_right {
                         ink.insert((px, py));
                     }
                 }
             }
             let left = local_h + ppc_scale_font_floor(source_advance, numerator, denominator);
             let right = left + ppc_scale_font_floor(style.glyph_advance(i32::from(glyph.advance)), numerator, denominator);
+            let (left, right) = run.cell(left, right);
             let top = local_v + ppc_scale_font_floor(-i32::from(metrics.ascent), numerator, denominator);
             let bottom = local_v + ppc_scale_font_floor(i32::from(metrics.descent), numerator, denominator);
             let background = ppc_read_rgb_color(memory, current_gworld + PPC_CGRAF_PORT_RGB_BK_COLOR_OFFSET)
                 .and_then(|color| ppc_quickdraw_surface_color_pixel(memory, surface, color));
             if let Some(background) = background {
                 let mut points = ink.clone();
-                for y in top..bottom {
+                for y in run.rows(top, bottom) {
                     for x in left..right {
                         points.insert((x, y));
                     }
@@ -3833,20 +4246,22 @@ pub(crate) fn ppc_draw_text_chars_styled(
                 }
             }
             source_advance = source_advance.saturating_add(style.glyph_advance(i32::from(glyph.advance)));
+            spaces += i32::from(ch == ' ');
             nonspaces += i32::from(ch != ' ');
             continue;
         }
-        let gpu_painted = ppc_gpu_text_points(
-            memory,
-            surface,
-            vis_storage.as_deref(),
-            clip_storage.as_deref(),
-            paint_pixels.iter().copied(),
-            (local_h, local_v),
-            color_pixel,
-            text_mode,
-            (numerator, denominator),
-        );
+        let gpu_painted = stretch.is_none()
+            && ppc_gpu_text_points(
+                memory,
+                surface,
+                vis_storage.as_deref(),
+                clip_storage.as_deref(),
+                paint_pixels.iter().copied(),
+                (local_h, local_v),
+                color_pixel,
+                text_mode,
+                (numerator, denominator),
+            );
         if !gpu_painted {
             for (source_x, source_y) in paint_pixels {
                 ppc_apply_scaled_text_source_pixel(
@@ -3862,28 +4277,32 @@ pub(crate) fn ppc_draw_text_chars_styled(
                     denominator,
                     color_pixel,
                     text_mode,
+                    run,
+                    &mut painted,
                 );
             }
         }
         memory.presentation().end_outline_glyph();
         source_advance =
             source_advance.saturating_add(style.glyph_advance(i32::from(glyph.advance)));
+        spaces += i32::from(ch == ' ');
         nonspaces += i32::from(ch != ' ');
     }
 
     if style.underline() && style.smear_max().is_none() && source_advance > 0 && !matches!(text_mode & 0x3f, 4..=7) {
         let thickness = get_underline_thickness(text_font, face.size).max(1);
-        let gpu_painted = ppc_gpu_text_points(
-            memory,
-            surface,
-            vis_storage.as_deref(),
-            clip_storage.as_deref(),
-            (1..=i32::from(thickness)).flat_map(|y| (0..source_advance).map(move |x| (x, y))),
-            (local_h, local_v),
-            color_pixel,
-            text_mode,
-            (numerator, denominator),
-        );
+        let gpu_painted = stretch.is_none()
+            && ppc_gpu_text_points(
+                memory,
+                surface,
+                vis_storage.as_deref(),
+                clip_storage.as_deref(),
+                (1..=i32::from(thickness)).flat_map(|y| (0..source_advance).map(move |x| (x, y))),
+                (local_h, local_v),
+                color_pixel,
+                text_mode,
+                (numerator, denominator),
+            );
         if !gpu_painted {
             for dy in 1..=i32::from(thickness) {
                 for source_x in 0..source_advance {
@@ -3900,6 +4319,8 @@ pub(crate) fn ppc_draw_text_chars_styled(
                         denominator,
                         color_pixel,
                         text_mode,
+                        run,
+                        &mut painted,
                     );
                 }
             }
@@ -3967,6 +4388,7 @@ pub(crate) fn ppc_paint_rect(
     // tints its conversation panel with a grey pattern in patOr.
     let pen_mode = memory
         .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_MODE_OFFSET))
+        .filter(|&mode| mode < 16)
         .map_or(PPC_QD_PEN_MODE_PAT_COPY, |mode| mode as i16);
     let operation = pen_mode & 0x03;
     let inverted = pen_mode & 0x04 != 0;
@@ -4466,7 +4888,7 @@ pub(crate) fn ppc_frame_rect(
     current_gworld: u32,
     color: PpcRgbColor,
     explicit_index: Option<u8>,
-    back_color: PpcRgbColor,
+    (back_color, back_index): (PpcRgbColor, Option<u8>),
     pen_pattern: &[u8; 8],
 ) -> bool {
     let Some(rect) = ppc_read_rect(memory, cpu.gpr[3]) else {
@@ -4510,7 +4932,7 @@ pub(crate) fn ppc_frame_rect(
         return false;
     };
     let back_pixel =
-        ppc_quickdraw_surface_fore_pixel(memory, surface, back_color, None).unwrap_or(0);
+        ppc_quickdraw_surface_fore_pixel(memory, surface, back_color, back_index).unwrap_or(0);
     let pen_mode = memory
         .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_MODE_OFFSET))
         .map_or(PPC_QD_PEN_MODE_PAT_COPY, |mode| mode as i16);
@@ -4556,7 +4978,8 @@ pub(crate) fn ppc_frame_rect(
             // patXor: set bits invert the destination.
             2 => {
                 if bit {
-                    ppc_quickdraw_read_pixel(memory, front_buffer, point).map(|dst| dst ^ color_pixel)
+                    ppc_quickdraw_read_pixel(memory, front_buffer, point)
+                        .map(|dst| !dst & ppc_pen_pixel_value_mask(front_buffer.depth))
                 } else {
                     None
                 }

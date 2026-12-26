@@ -832,7 +832,7 @@ impl PpcLoadedApp {
                         Some(PpcImportDispatcherTarget::Q3ViewEndRendering)
                     ) {
                         let is_q3_window_port = |port: u32| {
-                            port == PPC_MAIN_GWORLD
+                            ppc_is_window_manager_port(port)
                                 || port == draw_sprocket.front_buffer_gworld
                                 || window_list.contains_window(port)
                         };
@@ -1563,7 +1563,7 @@ impl PpcLoadedApp {
                             );
                         }
                         let is_q3_window_port = |port: u32| {
-                            port == PPC_MAIN_GWORLD
+                            ppc_is_window_manager_port(port)
                                 || port == draw_sprocket.front_buffer_gworld
                                 || window_list.contains_window(port)
                         };
@@ -2370,7 +2370,7 @@ impl PpcLoadedApp {
                                             let q3_present_tick = import_tick_count;
                                             let dsp_front_buffer = draw_sprocket.front_buffer_gworld;
                                             let is_q3_window_port = |port: u32| {
-                                                port == PPC_MAIN_GWORLD
+                                                ppc_is_window_manager_port(port)
                                                     || port == dsp_front_buffer
                                                     || window_list.contains_window(port)
                                             };
@@ -2393,7 +2393,8 @@ impl PpcLoadedApp {
                                                 binding, cpu, memory, &mut *process_memory_manager, &mut heap_cursor,
                                                 heap_limit, &mut last_mem_error, controls, &gworlds, window_list,
                                                 vfs_resources, *current_resource_refnum, &mut last_resource_error,
-                                                &mut toolbox_startup, list_manager, current_gworld, current_gdevice, None,
+                                                &mut toolbox_startup, list_manager, current_gworld, current_gdevice, &mut cfm_connections,
+                                                &mut next_cfm_connection_id, &mut import_run_state, None,
                                             );
                                             let action = if let Some(action) = resumed_control { Some(action) } else {
                                             let previous_file = *current_resource_refnum;
@@ -2518,7 +2519,8 @@ impl PpcLoadedApp {
                                                 binding, cpu, memory, &mut *process_memory_manager, &mut heap_cursor,
                                                 heap_limit, &mut last_mem_error, controls, &gworlds, window_list,
                                                 vfs_resources, *current_resource_refnum, &mut last_resource_error,
-                                                &mut toolbox_startup, list_manager, current_gworld, current_gdevice, Some(action),
+                                                &mut toolbox_startup, list_manager, current_gworld, current_gdevice, &mut cfm_connections,
+                                                &mut next_cfm_connection_id, &mut import_run_state, Some(action),
                                             ))
                                             };
                                             // QDGlobals.thePort is guest-visible state. Keep it

@@ -2137,17 +2137,102 @@ fn trackcontrol_calls_radio_action_with_the_radio_handle_and_part() {
 }
 
 #[test]
-fn scrollbar_thumb_ends_at_queued_release_before_later_input() {
-    use crate::memory::globals::addr;
-    for (release, pointer, pressed_again, part, value) in [
-        (200, 100, false, 129, 100),
-        (300, 188, false, 0, 40),
-        (200, 100, true, 129, 100),
-    ] {
+fn scrollbar_thumb_outline_survives_repaint_only_while_tracking_inside_slop() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (base, stride, _, _, _) = disp.screen_mode;
+    let (handle, _) =
+        alloc_scrollbar_control(&mut disp, &mut bus, (60, 240, 220, 256), 255, 0, 40, 0, 100);
+    let sp = 0x300000;
+    cpu.write_reg(Register::A7, sp);
+    bus.write_long(sp, 0);
+    bus.write_long(sp + 4, (125 << 16) | 248);
+    bus.write_long(sp + 8, handle);
+    disp.input_state.set_mouse_button_for_test(true);
+    bus.write_byte(crate::memory::globals::addr::MB_STATE, 0);
+    for point in [(125, 248), (170, 248)] {
+        disp.input_state.set_mouse_position_for_test(point);
+        disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+    }
+    let tracking = disp.scrollbar_thumb_tracking.as_ref().unwrap();
+    let (top, left, _, _) = tracking.outline_rect.unwrap();
+    let edge = base + top as u32 * stride + left as u32;
+    let pattern = bus.read_word(edge);
+    assert_ne!(pattern >> 8, pattern & 255);
+    // Simulate the dialog painting its unmodified track over the preview.
+    for _ in 0..2 {
+        bus.write_word(edge, 0x4242);
+        disp.redraw_chrome(&mut bus);
+        assert_eq!(bus.read_word(edge), pattern);
+    }
+
+    disp.input_state.set_mouse_position_for_test((170, 100));
+    disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    assert!(disp
+        .scrollbar_thumb_tracking
+        .as_ref()
+        .unwrap()
+        .outline_rect
+        .is_none());
+    bus.write_word(edge, 0x4242);
+    disp.redraw_chrome(&mut bus);
+    assert_eq!(bus.read_word(edge), 0x4242);
+}
+
+#[test]
+fn scrollbar_thumb_tracks_release_already_queued_at_entry() {
+    for (release, expected_part, expected_value) in [(200, 129, 100), (300, 0, 40)] {
         let (mut disp, mut cpu, mut bus) = setup();
         let sp = 0x300000;
         let (handle, ptr) =
             alloc_scrollbar_control(&mut disp, &mut bus, (60, 240, 220, 256), 255, 0, 40, 0, 100);
+        cpu.write_reg(Register::A7, sp);
+        bus.write_long(sp, 0);
+        bus.write_long(sp + 4, (125 << 16) | 248);
+        bus.write_long(sp + 8, handle);
+        // The guest has received mouseDown, but the user has already released
+        // and moved away by the time the guest calls TrackControl.
+        disp.push_mouse_up(release, 248);
+        disp.input_state.set_mouse_position_for_test((65, 248));
+        bus.write_byte(crate::memory::globals::addr::MB_STATE, 0x80);
+        for _ in 0..2 {
+            disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
+                .unwrap()
+                .unwrap();
+            if disp.scrollbar_thumb_tracking.is_none() {
+                break;
+            }
+        }
+        assert_eq!(cpu.read_reg(Register::A7), sp + 12);
+        assert_eq!(bus.read_word(sp + 12), expected_part);
+        assert_eq!(bus.read_word(ptr + 18), expected_value);
+        assert!(!disp.event_queue.iter().any(|event| event.what == 2));
+    }
+}
+
+#[test]
+fn scrollbar_thumb_ends_at_queued_release_before_later_input() {
+    use crate::memory::globals::addr;
+    for (release, pointer, pressed_again, part, value, min, max, start) in [
+        // 40 maps to pixel 44 of 112, which rounds back to 39. A stationary
+        // release must preserve the original value even if the mouse moves later.
+        (125, 188, false, 129, 40, 0, 100, 40),
+        (200, 100, false, 129, 100, 0, 100, 40),
+        (300, 188, false, 0, 40, 0, 100, 40),
+        (200, 100, true, 129, 100, 0, 100, 40),
+        // A signed control range can span more than i16::MAX units.
+        (200, 100, false, 129, 30000, -20000, 30000, 0),
+    ] {
+        let (mut disp, mut cpu, mut bus) = setup();
+        let sp = 0x300000;
+        let (handle, ptr) =
+            alloc_scrollbar_control(&mut disp, &mut bus, (60, 240, 220, 256), 255, 0, start, min, max);
+        let dialog_item = (0x200000, 3);
+        disp.dialog_control_handles.insert(handle, dialog_item);
+        disp.dialog_control_values.insert(dialog_item, start);
         cpu.write_reg(Register::A7, sp);
         bus.write_long(sp, 0);
         bus.write_word(sp + 4, 125);
@@ -2174,6 +2259,15 @@ fn scrollbar_thumb_ends_at_queued_release_before_later_input() {
         assert_eq!(cpu.read_reg(Register::A7), sp + 12);
         assert_eq!(bus.read_word(sp + 12), part);
         assert_eq!(bus.read_word(ptr + 18), value);
+
+        // Dialog clients read the result through GetCtlValue after TrackControl.
+        cpu.write_reg(Register::A7, sp);
+        bus.write_long(sp, handle);
+        bus.write_word(sp + 4, 0xffff);
+        disp.dispatch_control(true, 0x160, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.read_word(sp + 4), value);
         assert!(!disp.event_queue.iter().any(|event| event.what == 2));
         assert_eq!(disp.event_queue.iter().any(|event| event.what == 1), pressed_again);
     }
@@ -2215,13 +2309,59 @@ fn nil_action_scrollbar_waits_for_release_on_the_original_part() {
 }
 
 #[test]
+fn scrollbar_action_ends_at_queued_release_before_later_input() {
+    for (start, release, later, pressed_again, expected) in [
+        (210, 210, 65, false, 21),
+        (210, 65, 210, false, 0),
+        (170, 170, 65, true, 23),
+    ] {
+        let (mut disp, mut cpu, mut bus) = setup();
+        let sp = 0x300000;
+        let action = bus.alloc(2);
+        bus.write_word(action, 0x4E75);
+        let (handle, ptr) =
+            alloc_scrollbar_control(&mut disp, &mut bus, (60, 240, 220, 256), 255, 0, 40, 0, 100);
+        cpu.write_reg(Register::PC, 0x123456);
+        cpu.write_reg(Register::A7, sp);
+        bus.write_long(sp, action);
+        bus.write_word(sp + 4, start);
+        bus.write_word(sp + 6, 248);
+        bus.write_long(sp + 8, handle);
+        disp.dispatch_control(true, 0x168, &mut cpu, &mut bus).unwrap().unwrap();
+        assert!(disp.control_tracking.as_ref().unwrap().scrollbar_callback_pending);
+
+        // Input arrives while the guest is running its action procedure.
+        disp.push_mouse_up(release, 248);
+        if pressed_again {
+            disp.push_mouse_down(later, 248);
+        }
+        disp.input_state.set_mouse_button_for_test(pressed_again);
+        bus.write_byte(crate::memory::globals::addr::MB_STATE, if pressed_again { 0 } else { 0x80 });
+        disp.input_state.set_mouse_position_for_test((later, 248));
+        // Return from the callback, then refire the retained trap.
+        for _ in 0..2 {
+            cpu.write_reg(Register::PC, 0x123456);
+            cpu.write_reg(Register::A7, sp);
+            disp.dispatch_control(true, 0x168, &mut cpu, &mut bus).unwrap().unwrap();
+        }
+        assert!(disp.control_tracking.is_none());
+        assert_eq!(bus.read_word(sp + 12), expected);
+        assert_eq!(bus.read_byte(ptr + 17), 0);
+        assert_eq!(cpu.read_reg(Register::A7), sp + 12);
+        if pressed_again {
+            assert!(disp.event_queue.iter().any(|event| event.what == 1));
+        }
+    }
+}
+
+#[test]
 fn track_control_scrollbar_arrow_calls_action_proc_with_part_code() {
     let (mut disp, mut cpu, mut bus) = setup();
     let sp = 0x300000u32;
     let trap_pc = 0x0012_3454;
     let action_proc = bus.alloc(2);
     bus.write_word(action_proc, 0x4E75); // RTS
-    let (ctrl_handle, _) =
+    let (ctrl_handle, ctrl_ptr) =
         alloc_scrollbar_control(&mut disp, &mut bus, (60, 240, 220, 256), 255, 0, 40, 0, 100);
 
     cpu.write_reg(Register::PC, trap_pc + 2);
@@ -2237,6 +2377,7 @@ fn track_control_scrollbar_arrow_calls_action_proc_with_part_code() {
         .unwrap();
 
     assert_eq!(bus.read_word(sp + 12), 21, "down arrow is inDownButton");
+    assert_eq!(bus.read_byte(ctrl_ptr + 17), 21, "highlight before the first callback");
     let trampoline = disp.control_def_trampoline;
     assert_ne!(trampoline, 0);
     assert_eq!(cpu.read_reg(Register::PC), trampoline);
@@ -2300,17 +2441,24 @@ fn track_control_scrollbar_arrow_calls_action_proc_with_part_code() {
         disp.dispatch_control(true, 0x168, &mut cpu, &mut bus).unwrap().unwrap();
         assert_eq!(cpu.read_reg(Register::PC), trampoline);
         assert_eq!(bus.read_word(trampoline + 12), 0);
+        assert_eq!(bus.read_byte(ctrl_ptr + 17), 0, "outside the armed arrow");
         cpu.write_reg(Register::PC, trap_pc + 2);
         cpu.write_reg(Register::A7, sp);
         disp.dispatch_control(true, 0x168, &mut cpu, &mut bus).unwrap().unwrap();
     }
     disp.input_state.set_mouse_position_for_test((210, 248));
+    cpu.write_reg(Register::PC, trap_pc + 2);
+    disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bus.read_byte(ctrl_ptr + 17), 21, "reenter before repeat");
     disp.input_state.set_mouse_button_for_test(false);
     cpu.write_reg(Register::PC, trap_pc + 2);
     disp.dispatch_control(true, 0x168, &mut cpu, &mut bus)
         .unwrap()
         .unwrap();
     assert!(disp.control_tracking.is_none());
+    assert_eq!(bus.read_byte(ctrl_ptr + 17), 0, "restore on release");
     assert_eq!(cpu.read_reg(Register::A7), sp + 12);
     assert_eq!(bus.read_word(sp + 12), 21);
 }
@@ -5765,6 +5913,22 @@ fn classic_indexed_scrollbar_dims_only_inactive_interior() {
         assert_eq!(bus.read_byte(base + 25 * 128 + 14), ink, "divider");
         assert_eq!(bus.read_byte(base + 16 * 128 + 10), 255, "frame");
         assert_eq!(bus.read_byte(base + 16 * 128 + 12), 0, "background");
+    }
+}
+
+#[test]
+fn classic_pressed_scrollbar_arrows_reverse_only_the_interior() {
+    let (mut disp, _, mut bus) = setup_with_port();
+    let base = bus.alloc(128 * 128);
+    disp.set_screen_mode_for_test(base, 128, 128, 128, 8);
+    disp.device_clut.replace([[0xffff; 3]; 256]);
+    disp.device_clut.set_entry(255, [0; 3]);
+    for (bottom, right, part, x, y) in [(110, 26, 20, 10, 10), (26, 110, 21, 94, 10)] {
+        disp.draw_scroll_bar(&mut bus, 10, 10, bottom, right, 0, 0, 10, part);
+        let button = base + y * 128 + x;
+        assert_eq!(bus.read_byte(button + 8 * 128 + 8), 0, "white glyph");
+        assert_eq!(bus.read_byte(button + 2 * 128 + 2), 255, "black fill");
+        assert_eq!(bus.read_byte(button + 8), 255, "black frame");
     }
 }
 

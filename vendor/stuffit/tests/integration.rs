@@ -25,6 +25,40 @@ fn macbinary_wrapped_classic_archive() {
 }
 
 #[test]
+fn installer_signature_uses_classic_archive_layout() {
+    let mut data = include_bytes!("fixtures/wrapped_classic.sit.bin")[128..264].to_vec();
+    data[..4].copy_from_slice(b"STi4");
+
+    let archive = SitArchive::parse_auto(&data).unwrap();
+    assert_eq!(archive.entries.len(), 1);
+    assert_eq!(archive.entries[0].name, "huff.txt");
+    assert_eq!(
+        archive.entries[0].decompressed_forks().unwrap().0,
+        b"AAAAAAAA"
+    );
+}
+
+#[test]
+fn malformed_classic_method_14_does_not_return_compressed_bytes() {
+    let mut data = include_bytes!("fixtures/wrapped_classic.sit.bin")[128..264].to_vec();
+    data[22 + 1] = 14;
+    let crc = utils::crc16(&data[22..132]);
+    data[132..134].copy_from_slice(&crc.to_be_bytes());
+    let archive = SitArchive::parse(&data).unwrap();
+    assert!(archive.entries[0].decompressed_forks().is_err());
+}
+
+#[test]
+fn unsupported_classic_method_returns_error() {
+    let mut data = include_bytes!("fixtures/wrapped_classic.sit.bin")[128..264].to_vec();
+    data[22 + 1] = 12;
+    let crc = utils::crc16(&data[22..132]);
+    data[132..134].copy_from_slice(&crc.to_be_bytes());
+    let archive = SitArchive::parse(&data).unwrap();
+    assert!(archive.entries[0].decompressed_forks().is_err());
+}
+
+#[test]
 fn macbinary_rejects_truncated_data_fork() {
     let mut wrapped = include_bytes!("fixtures/wrapped_classic.sit.bin").to_vec();
     wrapped[83..87].copy_from_slice(&1000u32.to_be_bytes());
@@ -70,8 +104,65 @@ fn cli_extracts_macbinary_wrapped_archive() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Resource forks were extracted"));
     assert_eq!(fs::read(output_dir.join("huff.txt")).unwrap(), b"AAAAAAAA");
     fs::remove_dir_all(output_dir).unwrap();
+}
+
+#[test]
+fn cli_extracts_wrapped_folder_icon_on_host_filesystem() {
+    let wrapped = include_bytes!("fixtures/windows_icon.sit.bin");
+    let archive = SitArchive::parse_auto(wrapped).unwrap();
+    assert_eq!(archive.entries.len(), 2);
+    assert_eq!(archive.entries[1].name, "Folder/Icon");
+
+    let output_dir = std::env::temp_dir().join(format!(
+        "stuffit-icon-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_stuffit"))
+        .args(["extract", "tests/fixtures/windows_icon.sit.bin", "-o"])
+        .arg(&output_dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Resource forks were extracted"));
+
+    #[cfg(target_os = "macos")]
+    let icon_path = output_dir.join("Folder/Icon\r");
+    #[cfg(not(target_os = "macos"))]
+    let icon_path = output_dir.join("Folder/Icon");
+    assert_eq!(fs::read(&icon_path).unwrap(), b"icon data");
+
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        fs::read(output_dir.join("Folder/Icon.rsrc")).unwrap(),
+        b"icon resource"
+    );
+    fs::remove_dir_all(output_dir).unwrap();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn cli_reports_resource_sidecar_write_failure() {
+    let dir = std::env::temp_dir().join(format!("stuffit-blocked-sidecar-{}", std::process::id()));
+    fs::create_dir_all(dir.join("Folder/Icon.rsrc")).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_stuffit"))
+        .args(["extract", "tests/fixtures/windows_icon.sit.bin", "-o"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Error extracting Folder/Icon"));
 }
 
 // ============================================================================
@@ -634,11 +725,7 @@ mod cli {
 
     /// Get path to the compiled binary
     fn get_binary_path() -> std::path::PathBuf {
-        let mut path = std::env::current_exe().unwrap();
-        path.pop(); // Remove test binary name
-        path.pop(); // Remove 'deps'
-        path.push("stuffit");
-        path
+        env!("CARGO_BIN_EXE_stuffit").into()
     }
 
     #[test]

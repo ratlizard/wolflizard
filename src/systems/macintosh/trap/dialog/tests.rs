@@ -4971,6 +4971,76 @@
         )
     }
 
+    #[test]
+    fn dialog_select_tracks_standard_controls_until_release() {
+        for kind in [4, 5, 6] {
+            for inside in [true, false] {
+                let (mut disp, mut cpu, mut bus) = setup();
+
+                let dialog_ptr = bus.alloc(170);
+                let event_ptr = 0x300000u32;
+                let dialog_out_ptr = 0x300100u32;
+                let item_hit_ptr = 0x300104u32;
+
+                disp.front_window = dialog_ptr;
+                bus.write_word(dialog_ptr + 8, 0);
+                bus.write_word(dialog_ptr + 10, 0);
+                bus.write_word(dialog_ptr + 16, 0);
+                bus.write_word(dialog_ptr + 18, 0);
+                bus.write_word(dialog_ptr + 20, 100);
+                bus.write_word(dialog_ptr + 22, 160);
+                disp.dialog_items.insert(
+                    dialog_ptr,
+                    vec![DialogItem {
+                        item_type: kind,
+                        rect: (20, 30, 40, 130),
+                        text: "Enabled".to_string(),
+                        resource_id: 0,
+                        proc_ptr: 0,
+                        sel_start: 0,
+                        sel_end: 0,
+                    }],
+                );
+                disp.dialog_control_values.insert((dialog_ptr, 1), 1);
+                disp.push_mouse_down(30, 40);
+                disp.event_queue.pop_front().unwrap();
+                bus.write_word(event_ptr, 1);
+                bus.write_word(event_ptr + 10, 30);
+                bus.write_word(event_ptr + 12, 40);
+                bus.write_long(TEST_SP, item_hit_ptr);
+                bus.write_long(TEST_SP + 4, dialog_out_ptr);
+                bus.write_long(TEST_SP + 8, event_ptr);
+                bus.write_word(item_hit_ptr, 99);
+                bus.write_long(dialog_out_ptr, 123);
+                for h in [40, 150, 40] {
+                    disp.set_mouse_position(30, h);
+                    disp.dispatch_dialog(true, 0x180, &mut cpu, &mut bus)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(cpu.read_reg(Register::A7), TEST_SP);
+                    assert!(disp.is_tracking_refire(0xA980));
+                    assert_eq!(bus.read_word(item_hit_ptr), 99);
+                    assert_eq!(bus.read_long(dialog_out_ptr), 123);
+                }
+                disp.push_mouse_up(30, if inside { 40 } else { 130 });
+                disp.set_mouse_position(30, if inside { 150 } else { 40 });
+                disp.dispatch_dialog(true, 0x180, &mut cpu, &mut bus)
+                    .unwrap()
+                    .unwrap();
+                assert!(!disp.is_tracking_refire(0xA980));
+                assert_eq!(cpu.read_reg(Register::A7), TEST_SP + 12);
+                assert_eq!(bus.read_byte(TEST_SP + 12), u8::from(inside));
+                assert_eq!(bus.read_word(item_hit_ptr), if inside { 1 } else { 99 });
+                assert_eq!(
+                    bus.read_long(dialog_out_ptr),
+                    if inside { dialog_ptr } else { 123 }
+                );
+                assert_eq!(disp.dialog_control_values[&(dialog_ptr, 1)], 1);
+                assert!(disp.event_queue.is_empty());
+            }
+        }
+    }
+
     fn dialog_select_enabled_checkbox_hit_for_theme(
         theme_id: UiThemeId,
     ) -> (u8, u32, u16, u32, u16, u16) {
@@ -6265,7 +6335,9 @@
         drag: Option<(i16, i16, i16)>,
         second_click: Option<(u32, i16)>,
     ) -> ModalDialogEditTextMouseSnapshot {
-        modal_edit_mouse_sequence(theme_id, click_h, active, modifiers, drag, second_click, false)
+        let next = second_click.map(|(when, h)| (when, h, 0));
+        let drag = drag.map(|points| (next.as_slice().len(), points));
+        modal_edit_mouse_sequence(theme_id, click_h, active, modifiers, drag, next.as_slice(), false)
     }
 
     fn modal_edit_mouse_sequence(
@@ -6273,8 +6345,8 @@
         click_h: i16,
         active: i16,
         modifiers: u16,
-        drag: Option<(i16, i16, i16)>,
-        second_click: Option<(u32, i16)>,
+        drag: Option<(usize, (i16, i16, i16))>,
+        following: &[(u32, i16, u16)],
         tab_first: bool,
     ) -> ModalDialogEditTextMouseSnapshot {
         let (mut disp, mut cpu, mut bus) = setup();
@@ -6320,7 +6392,7 @@
         bus.write_long(item1_text_handle, item1_text_ptr);
         bus.write_bytes(item1_text_ptr, first.as_bytes());
         bus.write_long(item2_text_handle, item2_text_ptr);
-        let second = if second_click.is_some() { "ab cde" } else { "Second" };
+        let second = if following.is_empty() { "Second" } else { "ab cde" };
         bus.write_bytes(item2_text_ptr, second.as_bytes());
         disp.te_set_text_contents(&mut bus, text_h, first.as_bytes());
         let te_ptr = bus.read_long(text_h);
@@ -6407,10 +6479,10 @@
             assert_eq!(disp.dialog_edit_scroll.get(&(dialog_ptr, 1)), Some(&0));
         }
         bus.write_long(crate::memory::globals::addr::DOUBLE_TIME, 20);
-        for (when, click_h, modifiers) in [
-            Some((100, click_h, modifiers)),
-            second_click.map(|(when, h)| (when, h, 0)),
-        ].into_iter().flatten() {
+        for (index, (when, click_h, modifiers)) in std::iter::once((100, click_h, modifiers))
+            .chain(following.iter().copied())
+            .enumerate()
+        {
             if disp.dialog_tracking.is_none() {
                 let mut tracking = dialog_tracking_state_for_test(dialog_ptr);
                 tracking.bounds = (100, 200, 200, 360);
@@ -6434,13 +6506,35 @@
                     where_h: click_h,
                     modifiers,
                 });
-            if drag.is_none() || second_click.is_some_and(|(second_press, _)| when != second_press) {
+            let current_drag = drag.filter(|&(press, _)| press == index);
+            if current_drag.is_none() {
                 disp.push_mouse_up(150, click_h);
             }
 
             disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
                 .unwrap()
                 .unwrap();
+            if let Some((_, (held, release, expected_start))) = current_drag {
+                // The enabled item returned on mouseDown. Resume with the saved
+                // field, as a game calling ModalDialog again would do.
+                let mut tracking = dialog_tracking_state_for_test(dialog_ptr);
+                tracking.bounds = (100, 200, 200, 360);
+                tracking.items = disp.dialog_items[&dialog_ptr].clone();
+                tracking.edit_item = 2;
+                tracking.edit_text = second.into();
+                tracking.edit_text_modified = true;
+                tracking.rendered_pixels_final = false;
+                disp.dialog_tracking = Some(tracking);
+                disp.input_state.set_mouse_position_for_test((150, held));
+                disp.track_modal_edit_drag(&mut bus);
+                let field = &disp.dialog_tracking.as_ref().unwrap().items[1];
+                assert_eq!((field.sel_start, field.sel_end), (expected_start, 6));
+                disp.push_mouse_up(150, release);
+                disp.input_state.set_mouse_position_for_test((150, held));
+                disp.track_modal_edit_drag(&mut bus);
+                assert!(disp.modal_edit_drag.is_none());
+                disp.dialog_items.insert(dialog_ptr, disp.dialog_tracking.take().unwrap().items);
+            }
         }
         if active == 1 {
             assert_eq!(disp.dialog_edit_scroll.get(&(dialog_ptr, 1)), Some(&0));
@@ -6448,33 +6542,12 @@
             assert_eq!(name.text, first);
             assert_eq!((name.sel_start, name.sel_end), (0, 0));
         }
-        if let Some((held, release, expected_start)) = drag {
-            // The enabled item returned on mouseDown. Resume with the saved
-            // field, as a game calling ModalDialog again would do.
-            let mut tracking = dialog_tracking_state_for_test(dialog_ptr);
-            tracking.bounds = (100, 200, 200, 360);
-            tracking.items = disp.dialog_items[&dialog_ptr].clone();
-            tracking.edit_item = 2;
-            tracking.edit_text = second.into();
-            tracking.edit_text_modified = true;
-            tracking.rendered_pixels_final = false;
-            disp.dialog_tracking = Some(tracking);
-            disp.input_state.set_mouse_position_for_test((150, held));
-            disp.track_modal_edit_drag(&mut bus);
-            let field = &disp.dialog_tracking.as_ref().unwrap().items[1];
-            assert_eq!((field.sel_start, field.sel_end), (expected_start, 6));
-            disp.push_mouse_up(150, release);
-            disp.input_state.set_mouse_position_for_test((150, held));
-            disp.track_modal_edit_drag(&mut bus);
-            assert!(disp.modal_edit_drag.is_none());
-            disp.dialog_items.insert(dialog_ptr, disp.dialog_tracking.take().unwrap().items);
-        }
         // Probe another press between a and b, still within DoubleTime.
         let repeat_press_is_double = disp.modal_edit_click_is_double(&bus, super::ModalEditClick {
             dialog: dialog_ptr,
             item: 2,
             caret: 1,
-            when: 115,
+            when: following.last().map_or(115, |&(when, _, _)| when + 1),
         });
         let item = &disp.dialog_items[&dialog_ptr][1];
 
@@ -8978,6 +9051,72 @@
     }
 
     #[test]
+    fn modal_shift_click_continues_only_a_recent_word_selection() {
+        // At the a|b caret in "ab cde", Mac OS 8.1 retains both letters
+        // on a rapid third press. After DoubleTime it selects only "a".
+        let shift = 0x0200;
+        for (clicks, expected) in [
+            (&[(107, 228, shift)][..], (1, 1)),
+            (&[(107, 228, 0), (114, 228, shift)][..], (0, 2)),
+            (&[(107, 228, 0), (128, 228, shift)][..], (0, 1)),
+        ] {
+            let result = modal_edit_mouse_sequence(
+                UiThemeId::ClassicSystem7, 228, 1, 0, None, clicks, false,
+            );
+            assert_eq!(result.item_selection, expected, "{clicks:?}");
+            assert_eq!(result.te_selection, (expected.0 as u16, expected.1 as u16));
+        }
+    }
+
+    #[test]
+    fn modal_shift_word_drag_releases_the_word_when_crossing_its_start() {
+        // Double-click inside "cde" in "ab cde", then immediately Shift-drag.
+        for (release, expected) in [(220, (0, 3)), (243, (3, 3)), (250, (3, 6))] {
+            let result = modal_edit_mouse_sequence(
+                UiThemeId::ClassicSystem7, 250, 1, 0, Some((2, (250, release, 3))),
+                &[(107, 250, 0), (114, 250, 0x0200)], false,
+            );
+            assert_eq!(result.item_selection, expected, "release at {release}");
+            assert_eq!(result.te_selection, (expected.0 as u16, expected.1 as u16));
+        }
+    }
+
+    #[test]
+    fn modal_shift_word_drag_from_first_caret_fixes_the_word_end() {
+        // Double-click the first caret of "cde" in "ab cde", then Shift-drag.
+        for (release, expected) in [(250, (3, 6)), (228, (0, 6)), (310, (6, 6))] {
+            let result = modal_edit_mouse_sequence(
+                UiThemeId::ClassicSystem7, 243, 1, 0, Some((2, (243, release, 3))),
+                &[(107, 243, 0), (114, 243, 0x0200)], false,
+            );
+            assert_eq!(result.item_selection, expected, "release at {release}");
+            assert_eq!(result.te_selection, (expected.0 as u16, expected.1 as u16));
+        }
+    }
+
+    #[test]
+    fn modal_shift_click_after_word_drag_keeps_the_fixed_end() {
+        // Double-click in "ab cde" and drag over both words. A rapid
+        // Shift-click at a word start uses the ordinary Shift anchor.
+        // Inside the word it snaps to the end of the hit word.
+        for (press, when, expected) in [
+            (224, 114, (0, 6)),
+            (243, 114, (0, 3)),
+            (228, 114, (0, 2)),
+            (250, 114, (0, 6)),
+            (228, 128, (0, 1)),
+        ] {
+            let release = if press <= 228 { 310 } else { 220 };
+            let result = modal_edit_mouse_sequence(
+                UiThemeId::ClassicSystem7, press, 1, 0, Some((1, (release, release, 0))),
+                &[(107, press, 0), (when, press, 0x0200)], false,
+            );
+            assert_eq!(result.item_selection, expected, "{press} at {when}");
+            assert_eq!(result.te_selection, (expected.0 as u16, expected.1 as u16));
+        }
+    }
+
+    #[test]
     fn modal_rapid_clicks_measure_double_time_from_the_previous_click() {
         let (mut disp, _, mut bus) = setup();
         bus.write_long(crate::memory::globals::addr::DOUBLE_TIME, 20);
@@ -9058,6 +9197,22 @@
                     );
                 }
                 start = end;
+            }
+        }
+    }
+
+    #[test]
+    fn modal_word_selection_selects_one_literal_control_glyph_at_a_time() {
+        let (mut disp, _, mut bus) = setup();
+        for byte in [0x02, 0x0A, 0x0B, 0x0C] {
+            let handle = make_te_with_text(&mut disp, &mut bus, &[b'a', byte, byte, b'b']);
+            for pos in 0..4 {
+                let start = pos as u16;
+                assert_eq!(
+                    disp.modal_word_bounds(&bus, handle, pos),
+                    (start, start + 1),
+                    "byte {byte:#x} at {pos}",
+                );
             }
         }
     }
@@ -9395,7 +9550,7 @@
     fn modal_shift_click_after_tab_extends_the_new_full_selection() {
         // Tab selects all of "Second", replacing the previous 2..4 selection.
         let result = modal_edit_mouse_sequence(
-            UiThemeId::ClassicSystem7, 310, 1, 0x0200, None, None, true,
+            UiThemeId::ClassicSystem7, 310, 1, 0x0200, None, &[], true,
         );
         assert_eq!(result.item_selection, (0, 6));
         assert_eq!(result.te_selection, (0, 6));
@@ -17973,7 +18128,8 @@
                 dialog,
                 item: 1,
                 anchor,
-                word_end: None,
+                other_word_edge: None,
+                extend: false,
                 last: (130, 270),
                 release: Some((130, h)),
             });
@@ -18146,7 +18302,7 @@
         for (key, ch) in [
             (0x00, 1), (0x02, 4), (0x0E, 5), (0x26, 10), (0x28, 11), (0x25, 12),
             (0x0B, 2), (0x03, 6), (0x05, 7), (0x2D, 14), (0x1F, 15),
-            (0x0C, 17), (0x0F, 18), (0x01, 19), (0x11, 20), (0x20, 21),
+            (0x23, 16), (0x0C, 17), (0x0F, 18), (0x01, 19), (0x11, 20), (0x20, 21),
             (0x09, 22), (0x0D, 23), (0x07, 24), (0x10, 25), (0x06, 26),
         ] {
             enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
@@ -18162,6 +18318,8 @@
 
         for (key, ch, expected, caret) in [
             (0x7B, 0x1C, "du", 1),
+            (0x60, 0x10, "d\x10u", 2), // Unhandled F5 inserts a down arrow.
+            (0x33, 0x08, "du", 1),
             (0x73, 0x01, "d\x01u", 2), // Home inserts a literal byte on Mac OS 8.1.
             (0x33, 0x08, "du", 1),
             (0x77, 0x04, "d\x04u", 2),
@@ -18291,6 +18449,25 @@
                 assert_eq!(scroll, end_scroll);
             }
         }
+
+        // Double-click the middle word, move beyond its boundary, then type.
+        for (key, ch, caret, expected) in [
+            (0x7B, 0x1C, 2, "abz cd ef"),
+            (0x7C, 0x1D, 6, "ab cd zef"),
+        ] {
+            enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
+            let tracking = disp.dialog_tracking.as_mut().unwrap();
+            tracking.edit_text = "ab cd ef".to_owned();
+            tracking.items[0].text = tracking.edit_text.clone();
+            tracking.items[0].sel_start = 3;
+            tracking.items[0].sel_end = 5;
+            key_down(&mut disp, &mut cpu, &mut bus, item_hit_addr, key, ch, 0);
+            let item = &disp.dialog_items[&dialog_ptr][0];
+            assert_eq!((item.sel_start, item.sel_end), (caret, caret));
+            enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
+            key_down(&mut disp, &mut cpu, &mut bus, item_hit_addr, 6, b'z', 0);
+            assert_eq!(disp.dialog_items[&dialog_ptr][0].text, expected);
+        }
     }
 
     #[test]
@@ -18332,11 +18509,11 @@
             ctrl_ptr,
             dialog_ptr,
             (10, 20, 30, 130),
-            b"",
+            b"Type",
             true,
             1,
             900,
-            0,
+            20,
             1009,
             0,
         );
@@ -18423,14 +18600,14 @@
             active_user_item: None,
         });
         disp.input_state.set_mouse_button_for_test(true);
-        disp.input_state.set_mouse_position_for_test((115, 125));
+        disp.input_state.set_mouse_position_for_test((115, 155));
         disp.event_queue
             .push_back(crate::trap::dispatch::QueuedEvent {
                 what: 1,
                 message: 0,
                 when: 0,
                 where_v: 115,
-                where_h: 125,
+                where_h: 155,
                 modifiers: 0,
             });
 
@@ -18448,13 +18625,16 @@
         tracking.rendered_pixels = stale_open_popup_pixels.clone();
         tracking.rendered_pixels_final = true;
 
-        let (dropdown_top, dropdown_left, _, _) = disp
+        let (dropdown_top, dropdown_left, _, dropdown_right) = disp
             .dialog_tracking
             .as_ref()
             .and_then(|tracking| tracking.active_popup.as_ref())
             .map(|popup| popup.dropdown_rect)
             .expect("popup tracking should expose the live dropdown rect");
-        let hover_v = dropdown_top + if cancel { 18 } else { 2 };
+        // The label occupies x=120..140. Opening the menu must leave it visible.
+        assert_eq!((dropdown_left, dropdown_right), (140, 230));
+        // The first 16-pixel row ends immediately before the next painted row.
+        let hover_v = dropdown_top + if cancel { 16 } else { 15 };
         disp.input_state.set_mouse_position_for_test((hover_v, dropdown_left + 5));
         disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
             .unwrap()
@@ -18469,7 +18649,7 @@
 
         // Release on a different row (or outside), then move back before
         // the next dialog poll. Neither the hover nor the live point wins.
-        let release_v = if cancel { dropdown_top - 1 } else { dropdown_top + 18 };
+        let release_v = if cancel { dropdown_top - 1 } else { dropdown_top + 16 };
         disp.push_mouse_up(release_v, dropdown_left + 5);
         disp.input_state.set_mouse_position_for_test((hover_v, dropdown_left + 5));
         disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
@@ -19553,6 +19733,15 @@
 
     #[test]
     fn modal_dialog_plain_user_item_returns_on_mouse_down() {
+        check_plain_user_item_press(false);
+    }
+
+    #[test]
+    fn modal_dialog_leaves_queued_release_for_plain_user_item_tracking() {
+        check_plain_user_item_press(true);
+    }
+
+    fn check_plain_user_item_press(released: bool) {
         // A plain userItem's content and mouse tracking are application-owned
         // (IM:I I-405). ModalDialog returns the item on the initial press so
         // the application can run its own StillDown()/GetMouse() tracking loop
@@ -19601,17 +19790,10 @@
             active_button: None,
             active_user_item: None,
         });
-        disp.input_state.set_mouse_button_for_test(true);
-        disp.input_state.set_mouse_position_for_test((130, 240));
-        disp.event_queue
-            .push_back(crate::trap::dispatch::QueuedEvent {
-                what: 1,
-                message: 0,
-                when: 0,
-                where_v: 130,
-                where_h: 240,
-                modifiers: 0,
-            });
+        disp.push_mouse_down(130, 240);
+        if released {
+            disp.push_mouse_up(135, 290);
+        }
 
         let result = disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus);
         assert!(result.unwrap().is_ok());
@@ -19620,6 +19802,11 @@
         assert_eq!(cpu.read_reg(Register::A7), TEST_SP + 8);
         assert_eq!(bus.read_word(item_hit_ptr), 1);
         assert!(disp.dialog_tracking.is_none());
+        assert!(!disp.pending_modal_dialog_mouse_up);
+        if released {
+            let event = disp.event_queue.front().unwrap();
+            assert_eq!((event.what, event.where_v, event.where_h), (2, 135, 290));
+        }
     }
 
     #[test]

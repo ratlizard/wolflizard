@@ -1,6 +1,6 @@
-# stuffit 0.3.0, vendored
+# stuffit 0.4.2, vendored
 
-The `stuffit` crate 0.3.0 from crates.io (Ben Letchford, MIT or Apache-2.0),
+The `stuffit` crate 0.4.2 from crates.io (Ben Letchford, MIT or Apache-2.0),
 used through `[patch.crates-io]` in the top-level `Cargo.toml`, with one change:
 the StuffIt 5 writer fills in the header fields StuffIt Expander checks.
 

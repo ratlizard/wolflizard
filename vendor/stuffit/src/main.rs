@@ -178,13 +178,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
 
-            if errors.load(Ordering::Relaxed) > 0 {
-                eprintln!(
-                    "Warning: {} files failed to extract",
-                    errors.load(Ordering::Relaxed)
-                );
-            }
-
             // Third pass: apply folder timestamps only after their contents
             // exist, since creating files inside a folder bumps its
             // modification time.
@@ -192,6 +185,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if entry.is_folder {
                     apply_timestamps(&output_base.join(&entry.name), entry);
                 }
+            }
+
+            let failed = errors.load(Ordering::Relaxed);
+            if failed > 0 {
+                return Err(format!("{failed} files failed to extract").into());
+            }
+            if archive.entries.iter().any(|entry| {
+                !entry.is_folder && (entry.rsrc_ulen > 0 || !entry.resource_fork.is_empty())
+            }) {
+                #[cfg(target_os = "macos")]
+                eprintln!("Resource forks were extracted. A file can show zero bytes and still contain a font. Keep the original .sit or use a backup tool that preserves macOS resource forks.");
+                #[cfg(not(target_os = "macos"))]
+                eprintln!("Resource forks were extracted. Keep the .rsrc files alongside their matching files when copying or backing up this folder.");
             }
         }
         Commands::Archive {
@@ -414,13 +420,14 @@ fn extract_entry(
     entry: &SitEntry,
     verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut name = entry.name.clone();
-
-    // Handle special "Icon" file used for folder icons in Classic Mac OS
-    // In archives it's often named "Icon", but on disk it must be "Icon\r"
-    if name.ends_with("/Icon") || name == "Icon" {
-        name.push('\r');
-    }
+    // Classic Mac folder icons use an Icon\r filename on macOS. A carriage
+    // return is invalid in Windows filenames, so keep the archive name there.
+    let name =
+        if cfg!(target_os = "macos") && (entry.name.ends_with("/Icon") || entry.name == "Icon") {
+            format!("{}\r", entry.name)
+        } else {
+            entry.name.clone()
+        };
 
     let path = base.join(&name);
 
@@ -481,7 +488,7 @@ fn extract_entry(
         {
             if !resource_fork.is_empty() {
                 let rsrc_path = path.join("..namedfork/rsrc");
-                let _ = fs::write(&rsrc_path, &resource_fork);
+                fs::write(&rsrc_path, &resource_fork)?;
             }
 
             let mut info = [0u8; 32];

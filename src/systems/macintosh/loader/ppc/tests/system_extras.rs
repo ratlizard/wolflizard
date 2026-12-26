@@ -616,7 +616,7 @@ fn low_memory_driver_paging_and_printing_calls_report_the_runtime_state() {
     );
 
     run_test_import(&mut loaded, toolbox(PpcToolboxCompatOperation::WMgrPort));
-    assert_eq!(loaded.cpu.gpr[3], PPC_MAIN_GWORLD);
+    assert_eq!(loaded.cpu.gpr[3], PPC_WMGR_PORT);
     run_test_import(
         &mut loaded,
         toolbox(PpcToolboxCompatOperation::GetPageState),
@@ -791,7 +791,7 @@ fn absent_manager_imports_return_their_documented_errors() {
         dispatcher_target_for_import("InterfaceLib", "SCSIGet"),
     );
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(2));
-    for symbol in ["PicComment", "SpaceExtra", "ColorBit", "ResizePalette"] {
+    for symbol in ["PicComment", "ColorBit", "ResizePalette"] {
         assert_eq!(
             dispatcher_target_for_import("InterfaceLib", symbol),
             PpcImportDispatcherTarget::NoOpPreserve,

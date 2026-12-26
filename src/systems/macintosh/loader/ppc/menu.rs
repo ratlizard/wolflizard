@@ -424,7 +424,7 @@ pub(crate) fn ppc_insert_menu_items_with_allocator(
     last_mem_error: &mut i16,
     handles: &mut Vec<PpcHandleRecord>,
     menu_handle: u32,
-    data_ptr: u32,
+    data: &[u8],
     after_item: i16,
 ) -> i16 {
     let Some(original) = ppc_menu_handle_bytes(memory, handles, menu_handle) else {
@@ -433,11 +433,10 @@ pub(crate) fn ppc_insert_menu_items_with_allocator(
     let Some(mut items) = MenuItems::decode(&original) else {
         return PPC_PARAM_ERR;
     };
-    let data = ppc_read_pascal_string(memory, data_ptr).unwrap_or_default();
     if after_item == i16::MAX {
-        items.append_specs(&data);
+        items.append_specs(data);
     } else {
-        items.insert_specs(&data, after_item);
+        items.insert_specs(data, after_item);
     }
     let Some(bytes) = items.rebuild(&original) else {
         return PPC_PARAM_ERR;
@@ -465,6 +464,7 @@ pub(crate) fn ppc_insert_menu_items(
     after_item: i16,
 ) -> i16 {
     let mut last_mem_error = PPC_NO_ERR;
+    let data = ppc_read_pascal_string(memory, data_ptr).unwrap_or_default();
     ppc_insert_menu_items_with_allocator(
         None,
         memory,
@@ -473,7 +473,7 @@ pub(crate) fn ppc_insert_menu_items(
         &mut last_mem_error,
         handles,
         menu_handle,
-        data_ptr,
+        &data,
         after_item,
     )
 }
@@ -588,10 +588,8 @@ pub(crate) fn ppc_insert_resource_menu(
         names.push(name);
     }
     if requested_type == u32::from_be_bytes(*b"FONT") {
-        for &(id, name) in crate::quickdraw::fonts::FONT_NAMES {
-            if id != crate::quickdraw::fonts::FONT_APPLICATION {
-                names.push(crate::mac_roman::encode_mac_roman_lossy(name));
-            }
+        for (_, name) in crate::quickdraw::fonts::system_font_families() {
+            names.push(crate::mac_roman::encode_mac_roman_lossy(name));
         }
     }
     let mut allocator = PpcProcessAllocatorView {

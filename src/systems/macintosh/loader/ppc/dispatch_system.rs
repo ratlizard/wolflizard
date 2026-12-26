@@ -440,22 +440,16 @@ pub(crate) struct PpcPortTextMetrics {
     pub(crate) font: i16,
     pub(crate) size: i16,
     pub(crate) face: u8,
-    pub(crate) char_extra: i16,
+    pub(crate) extra: PpcTextExtra,
 }
 
 impl PpcPortTextMetrics {
     /// Width QuickDraw gives `bytes` drawn as one run in this port, measured
-    /// as a whole as the run is drawn, the character extra included.
+    /// as a whole as the run is drawn, the port's character and space extra
+    /// included.
     pub(crate) fn width(&self, bytes: &[u8]) -> i32 {
         i32::from(ppc_text_width_bytes(self.font, self.size, self.face, bytes))
-            + ppc_char_extra_width(self.char_extra, self.size, bytes)
-    }
-
-    /// Advance width QuickDraw gives one byte of text in this port.
-    pub(crate) fn byte_width(&self, byte: u8) -> i32 {
-        let bytes = [byte];
-        i32::from(ppc_text_width_bytes(self.font, self.size, self.face, &bytes))
-            + ppc_char_extra_width(self.char_extra, self.size, &bytes)
+            + self.extra.width(self.size, bytes)
     }
 }
 

@@ -11157,13 +11157,14 @@ fn pb_h_rename_sync_moves_both_forks_and_preserves_open_paths() {
             handle: 0,
         });
 
-        // CountTypes sees two distinct types; Count1Types sees only STR in
-        // the current file, even though STR also occurs in another file.
+        // CountTypes sees the two distinct types of the open files and the
+        // System file's font families; Count1Types sees only STR in the
+        // current file, even though STR also occurs in another file.
         loaded.cpu.pc = loaded.entry_pc;
         loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::CountTypes;
         let probe = loaded.run_with_hle_imports(64);
         assert_eq!(probe.unsupported_import_index, None);
-        assert_eq!(loaded.cpu.gpr[3] as i16, 2);
+        assert_eq!(loaded.cpu.gpr[3] as i16, 3);
         assert_eq!(loaded.test_resource_error(), PPC_NO_ERR);
 
         loaded.cpu.pc = loaded.entry_pc;
@@ -11178,7 +11179,7 @@ fn pb_h_rename_sync_moves_both_forks_and_preserves_open_paths() {
         loaded.cpu.pc = loaded.entry_pc;
         loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::GetIndType;
         loaded.cpu.gpr[3] = type_output;
-        loaded.cpu.gpr[4] = 1;
+        loaded.cpu.gpr[4] = 2;
         let probe = loaded.run_with_hle_imports(64);
         assert_eq!(probe.unsupported_import_index, None);
         assert_eq!(
@@ -14059,6 +14060,57 @@ fn pb_get_finfo_by_name_leaves_the_callers_name_unchanged() {
     assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
     assert_eq!(loaded.memory.read_u32_be(pb + 54), Some(4));
     assert_eq!(ppc_read_pstring_bytes(&mut loaded.memory, name_ptr), Some(given.to_vec()));
+}
+
+#[test]
+fn pb_get_finfo_of_an_open_file_leaves_the_callers_pathname_unchanged() {
+    let pef = synthetic_pef_with_import(b"PBGetFInfoSync");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let path = "System Folder/Preferences/Boot Data";
+    loaded.push_test_vfs_file(PpcVfsFileRecord {
+        path: path.to_string(),
+        data: b"boot".to_vec().into(),
+        creator: u32::from_be_bytes(*b"TEST"),
+        file_type: u32::from_be_bytes(*b"DATA"),
+        finder_flags: 0,
+        dirty: false,
+    });
+    loaded.push_test_open_file(PpcFileRecord {
+        ref_num: 7,
+        path: path.to_string(),
+        position: 0,
+    });
+    let pb = PPC_DATA_BASE + 0x1000;
+    let name_ptr = pb + 128;
+    loaded.memory.add_region(pb, vec![0; 256]);
+    // The caller builds a full pathname, asks about the file while it has
+    // the file open, and goes on using the same string for later calls.
+    let given = format!(
+        "{}:System Folder:Preferences:Boot Data",
+        crate::trap::TrapDispatcher::boot_volume_name()
+    );
+    assert!(ppc_write_pstring_bytes(
+        &mut loaded.memory,
+        name_ptr,
+        given.as_bytes()
+    ));
+    loaded.memory.write_u32_be(pb + 18, name_ptr).unwrap();
+    loaded.memory.write_u16_be(pb + 28, 0).unwrap();
+    loaded.cpu.gpr[3] = pb;
+
+    let probe = loaded.run_with_hle_imports(64);
+
+    assert_eq!(probe.unsupported_import_index, None);
+    assert_eq!(loaded.cpu.gpr[3], ppc_i16_result(PPC_NO_ERR));
+    assert_eq!(
+        loaded.memory.read_u16_be(pb + 24),
+        Some(7),
+        "the data fork is open"
+    );
+    assert_eq!(
+        ppc_read_pstring_bytes(&mut loaded.memory, name_ptr),
+        Some(given.into_bytes())
+    );
 }
 
 #[test]

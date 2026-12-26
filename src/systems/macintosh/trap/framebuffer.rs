@@ -411,6 +411,11 @@ impl super::TrapDispatcher {
         if width <= 0 || height <= 0 {
             return true;
         }
+        // Classic selection ink is black, just like the arrow. Reverse the
+        // normal button interior so the glyph stays visible while pressed.
+        let pressed_arrow = self.ui_theme_id() == UiThemeId::ClassicSystem7
+            && min < max
+            && matches!(hilite, 20 | 21);
         let bitmap = render_scrollbar_bitmap(
             self.ui_theme_id(),
             width,
@@ -418,8 +423,29 @@ impl super::TrapDispatcher {
             value,
             min,
             max,
-            hilite,
+            if pressed_arrow { 0 } else { hilite },
         );
+        if pressed_arrow {
+            let palette = self.ui_theme().palette();
+            let black = self.theme_pixel_index(bus, palette.frame_dark);
+            let white = self.theme_pixel_index(bus, palette.frame_light);
+            self.blit_theme_bitmap_with_ink(bus, top, left, &bitmap, |x, y, color, pixel| {
+                let (axis, length, cross, breadth) = if height > width {
+                    (y, bitmap.height(), x, bitmap.width())
+                } else {
+                    (x, bitmap.width(), y, bitmap.height())
+                };
+                let offset = if hilite == 20 { axis } else { length - 1 - axis };
+                if offset == 0 || offset + 1 >= length.min(16) || cross == 0 || cross + 1 >= breadth {
+                    pixel
+                } else if color == palette.frame_dark {
+                    white
+                } else {
+                    black
+                }
+            });
+            return true;
+        }
         // Classic 68K keeps the outer frame black but dims the arrows and
         // dividers when scrolling is unavailable. State 254 has a blank track.
         if self.ui_theme_id() == UiThemeId::ClassicSystem7
@@ -2668,10 +2694,31 @@ impl super::TrapDispatcher {
                 continue;
             };
             saw_owned_surface = true;
+            // The standard document shadow starts at the content left edge,
+            // one pixel to the right of the frame. Keep that exposed corner
+            // only if it was desktop before subtracting this window. Later
+            // windows and overlays can still cover it.
+            let (_, left, bottom, _) = structure;
+            let row = bottom.saturating_sub(1);
+            let exposed_corner = self
+                .window_list
+                .window_proc_id(window)
+                .is_some_and(Self::window_is_document_proc)
+                && !self.window_uses_custom_def_proc(bus, window)
+                && structure
+                    == crate::window_manager::standard_window_structure_bounds(
+                        self.window_global_port_rect(bus, window),
+                    )
+                && desktop
+                    .iter()
+                    .any(|&rect| Self::point_in_rect(row, left, rect));
             desktop = desktop
                 .into_iter()
                 .flat_map(|rect| Self::rect_difference_parts(rect, structure))
                 .collect();
+            if exposed_corner {
+                desktop.push((row, left, bottom, left.saturating_add(1)));
+            }
         }
         for bounds in self.active_host_overlay_rects() {
             saw_owned_surface = true;
@@ -5623,9 +5670,18 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
         // Clamp to menu bar height — the Window Manager never draws
         // chrome into the menu bar area.
         let menu_bar_height = bus.read_word(crate::memory::globals::addr::MBAR_HEIGHT) as i16;
-        let chrome = crate::window_manager::standard_window_chrome(
+        // A dragged window can leave only part of the title visible. Clip
+        // each stroke so neither theme paints the menu bar or guest content.
+        let (box_top, close_left, start, end) =
+            Self::title_box_geometry(wind_top, wind_left, menu_bar_height);
+        let title_top = wind_top.saturating_sub(19);
+        let chrome = crate::window_manager::standard_window_chrome_with_controls(
             self.window_bounds,
-            menu_bar_height,
+            // When the entire title is behind the menu, keep its top stroke
+            // at or above the last title row. The menu guard restores it.
+            // Clamping to the desktop instead would paint over game content.
+            title_top.max(menu_bar_height.min(wind_top.saturating_sub(1))),
+            title_top,
             title_width,
             metrics.ascent,
             metrics.descent,
@@ -5634,6 +5690,7 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
             Self::window_is_document_proc(self.window_proc_id),
             self.go_away_flag,
             matches!(self.window_proc_id, 8 | 12),
+            (box_top, start, end),
         );
         let (tb_top, tb_left, tb_bottom_exclusive, tb_right) = chrome.background;
         let tb_bottom = tb_bottom_exclusive.saturating_sub(1);
@@ -5762,18 +5819,20 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
             // The title bar is part of the standard Window Manager frame and is
             // enclosed by the window outline. Macintosh Toolbox Essentials
             // (1992), Figure 4-2, pp. 4-5--4-6.
-            Self::fb_hline(
-                bus,
-                screen_base,
-                row_bytes,
-                pixel_size,
-                screen_width,
-                screen_height,
-                tb_top,
-                tb_left,
-                tb_right,
-                true,
-            );
+            if title_top == tb_top {
+                Self::fb_hline(
+                    bus,
+                    screen_base,
+                    row_bytes,
+                    pixel_size,
+                    screen_width,
+                    screen_height,
+                    tb_top,
+                    tb_left,
+                    tb_right,
+                    true,
+                );
+            }
             Self::fb_hline(
                 bus,
                 screen_base,
@@ -5816,7 +5875,7 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
                         &self.window_title,
                         font_id,
                         font_size,
-                        (tb_top, tb_left, tb_bottom - 2, tb_right),
+                        chrome.title_clip,
                     );
                 }
             } else {
@@ -5837,55 +5896,15 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
                 // The 1-pixel gap between the two shapes gives the close box its
                 // characteristic 3D-button appearance.
                 // Inside Macintosh Volume V, V-188 figure 5-3.
-                if has_go_away {
-                    let cb_size: i16 = 11;
-                    let interior_top = tb_top + 1;
-                    let interior_height = tb_bottom - interior_top;
-                    let cb_top = interior_top + (interior_height - cb_size) / 2;
-                    let cb_left = tb_left + 9; // 1px border + 8px padding
-
-                    // Top-left L: full 11-wide top edge + full 11-tall left edge
-                    Self::fb_hline(
-                        bus,
-                        screen_base,
-                        row_bytes,
-                        pixel_size,
-                        screen_width,
-                        screen_height,
-                        cb_top,
-                        cb_left,
-                        cb_left + cb_size,
-                        true,
-                    );
-                    Self::fb_vline(bus, screen, cb_left, cb_top, cb_top + cb_size, true);
-
-                    // Bottom-right Γ: 8-tall right edge + 8-wide bottom edge,
-                    // inset 2 from the top-left and 1 from the bottom-right.
-                    let inner_right = cb_left + cb_size - 2; // x=cb_left+9
-                    let inner_bottom = cb_top + cb_size - 2; // y=cb_top+9
-                    Self::fb_vline(
-                        bus,
-                        screen,
-                        inner_right,
-                        cb_top + 2,
-                        cb_top + cb_size - 1,
-                        true,
-                    );
-                    Self::fb_hline(
-                        bus,
-                        screen_base,
-                        row_bytes,
-                        pixel_size,
-                        screen_width,
-                        screen_height,
-                        inner_bottom,
-                        cb_left + 2,
-                        cb_left + cb_size - 1,
-                        true,
-                    );
-                }
-
-                for (top, left, bottom, right) in chrome.zoom_ink.iter().copied() {
+                let close_strokes = has_go_away
+                    .then(|| crate::window_manager::standard_close_ink(box_top, close_left))
+                    .into_iter()
+                    .flatten()
+                    .map(|(t, l, b, r)| (t.max(start), l, b.min(end), r))
+                    .filter(|(top, _, bottom, _)| top < bottom);
+                for (top, left, bottom, right) in
+                    close_strokes.chain(chrome.zoom_ink.iter().copied())
+                {
                     Self::fb_fill_rect(
                         bus,
                         screen_base,
@@ -5936,7 +5955,7 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
                         &self.window_title,
                         font_id,
                         font_size,
-                        (tb_top, tb_left, tb_bottom - 2, tb_right),
+                        chrome.title_clip,
                     );
                 }
             }
@@ -6836,6 +6855,16 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
             self.redraw_retained_modal_dialog_click(bus);
         }
 
+        // Dialog snapshots contain the stationary scrollbar. TrackControl
+        // only draws when the thumb moves, so replay its live outline here.
+        if let Some(rect) = self
+            .scrollbar_thumb_tracking
+            .as_ref()
+            .and_then(|tracking| tracking.outline_rect)
+        {
+            self.draw_drag_outline_pattern(bus, rect, Self::GRAY_DRAG_PATTERN);
+        }
+
         for (bounds, pixels) in file_overlays {
             self.restore_dialog_pixels(bus, bounds, &pixels);
         }
@@ -6916,7 +6945,14 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
                 });
             }
         }
-        if let Some(tracking) = self.window_tracking.as_ref() {
+        if let Some(tracking) = self
+            .window_tracking
+            .as_ref()
+            .filter(|tracking| !tracking.outline_saved_pixels.is_empty())
+        {
+            // Reapply notPatXor to the original pixels on every chrome pass.
+            // Inverting an already visible frame would erase it on alternate passes.
+            self.restore_window_drag_outline_pixels(bus, &tracking.outline_saved_pixels);
             self.draw_window_drag_outline(bus, tracking.outline_rect);
         }
         if let Some(tracking) = self
@@ -6924,9 +6960,13 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
             .as_ref()
             .filter(|tracking| tracking.highlighted)
         {
-            self.toggle_standard_go_away_highlight(bus, tracking.highlight_rect);
+            self.toggle_title_box_highlight(bus, tracking.highlight_rect);
+        }
+        if let Some(tracking) = self.zoom_box_tracking.as_ref().filter(|t| t.highlighted) {
+            self.toggle_title_box_highlight(bus, tracking.highlight_rect);
         }
         if let Some(tracking) = self.region_tracking.as_ref() {
+            self.restore_window_drag_outline_pixels(bus, &tracking.outline_saved_pixels);
             self.draw_region_drag_outline(bus, tracking);
         }
         self.capture_gui_frame(bus, "redraw_chrome");
@@ -7491,6 +7531,39 @@ mod redraw_chrome_tests {
                         .any(|&b| b != 0),
                     "the visible part of the frame must still draw"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn shortened_title_keeps_descenders_inside_the_frame() {
+        use crate::ui_theme::UiThemeId;
+        for theme in [UiThemeId::ClassicSystem7, UiThemeId::SystemlessDefault] {
+            let (mut disp, _cpu, mut bus) = setup_with_port();
+            let base = bus.alloc(128 * 96);
+            disp.screen_mode = (base, 128, 128, 96, 8);
+            bus.write_long(crate::memory::globals::addr::SCRN_BASE, base);
+            bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+            disp.set_ui_theme_id(theme);
+            disp.front_window = PORT_PTR;
+            disp.window_proc_id = 4;
+            disp.window_title = "Flipper".into();
+            disp.window_bounds = (39, 8, 80, 120);
+            disp.draw_window_chrome(&mut bus, true);
+            // Moving up four pixels shifts the anchored title up four rows
+            // while the menu bar clips the top four. Compare all 14 visible
+            // interior rows, including the descenders above the bottom border.
+            let full = bus.read_bytes(base + 24 * 128, 14 * 128);
+            disp.window_bounds.0 = 35;
+            disp.draw_window_chrome(&mut bus, true);
+            for row in 0..14 {
+                for x in 42..86 {
+                    assert_eq!(
+                        bus.read_byte(base + (20 + row) * 128 + x),
+                        full[(row * 128 + x) as usize],
+                        "{theme:?} row {row}, x {x}"
+                    );
+                }
             }
         }
     }

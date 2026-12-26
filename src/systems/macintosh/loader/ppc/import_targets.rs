@@ -184,6 +184,7 @@ pub enum PpcImportDispatcherTarget {
     PlotCIcon,
     PlotCIconHandle,
     PlotIconID,
+    IconIDToRgn,
     PlotIconSuite,
     PtInIconSuite,
     DisposeCIcon,
@@ -251,6 +252,7 @@ pub enum PpcImportDispatcherTarget {
     TextMode,
     TextSize,
     CharExtra,
+    SpaceExtra,
     PaintRect,
     EraseRect,
     InvertRect,
@@ -371,6 +373,7 @@ pub enum PpcImportDispatcherTarget {
     GetPortBounds,
     GetPortBitMapForCopyBits,
     GetWMgrPort,
+    GetCWMgrPort,
     SetPort,
     GetGDevice,
     SetGDevice,
@@ -978,6 +981,12 @@ pub enum PpcImportDispatcherTarget {
     GetFontNameCString,
     /// stringwidth: StringWidth with a C-string argument.
     StringWidthCString,
+    /// getindstring: GetIndString writing a C string.
+    GetIndCString,
+    /// appendmenu: AppendMenu with a C-string item list.
+    AppendMenuCString,
+    /// paramtext: ParamText with C-string arguments.
+    ParamTextCString,
     /// ScreenRes: reports the display resolution in dots per inch.
     ScreenRes,
     RelString,
@@ -2970,8 +2979,6 @@ pub(crate) fn dispatcher_target_for_import(
         }
         ("InterfaceLib", "PPCOpenSync") => PpcImportDispatcherTarget::PPCOpenSync,
         ("InterfaceLib", "PPCCloseSync") => PpcImportDispatcherTarget::PPCCloseSync,
-        // Icon masks are not converted to regions.
-        ("InterfaceLib", "IconIDToRgn") => PpcImportDispatcherTarget::ReturnError(PPC_PARAM_ERR),
         // Multilingual Text Engine ships in CarbonLib, but TXNNewObject is not
         // modelled, so no valid TXNObject can reach these entry points. Leaving
         // the weak imports unbound made Jedi Knight II's event handler (which
@@ -3318,9 +3325,8 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "SetResLoad" | "LMSetResLoad") => PpcImportDispatcherTarget::SetResLoad,
         ("InterfaceLib", "LMGetResLoad") => PpcImportDispatcherTarget::LMGetResLoad,
         ("InterfaceLib", "LoadResource") => PpcImportDispatcherTarget::LoadResource,
-        ("InterfaceLib", "GetIndString") | ("InterfaceLib", "getindstring") => {
-            PpcImportDispatcherTarget::GetIndString
-        }
+        ("InterfaceLib", "GetIndString") => PpcImportDispatcherTarget::GetIndString,
+        ("InterfaceLib", "getindstring") => PpcImportDispatcherTarget::GetIndCString,
         ("InterfaceLib", "GetString") => PpcImportDispatcherTarget::GetString,
         ("InterfaceLib", "GetResource") => PpcImportDispatcherTarget::GetResource,
         ("InterfaceLib", "Get1Resource") => PpcImportDispatcherTarget::Get1Resource,
@@ -3452,6 +3458,7 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "PlotCIcon") => PpcImportDispatcherTarget::PlotCIcon,
         ("InterfaceLib", "PlotCIconHandle") => PpcImportDispatcherTarget::PlotCIconHandle,
         ("InterfaceLib", "PlotIconID") => PpcImportDispatcherTarget::PlotIconID,
+        ("InterfaceLib", "IconIDToRgn") => PpcImportDispatcherTarget::IconIDToRgn,
         ("InterfaceLib", "PlotIconSuite") => PpcImportDispatcherTarget::PlotIconSuite,
         ("InterfaceLib", "PtInIconSuite") => PpcImportDispatcherTarget::PtInIconSuite,
         ("InterfaceLib", "DisposeCIcon") => PpcImportDispatcherTarget::DisposeCIcon,
@@ -3570,8 +3577,11 @@ pub(crate) fn dispatcher_target_for_import(
             "InterfaceLib" | "AppearanceLib" | "CarbonLib",
             "DeleteMenu" | "deletemenu" | "DelMenu" | "delmenu",
         ) => PpcImportDispatcherTarget::DeleteMenu,
-        ("InterfaceLib" | "AppearanceLib" | "CarbonLib", "AppendMenu" | "appendmenu") => {
+        ("InterfaceLib" | "AppearanceLib" | "CarbonLib", "AppendMenu") => {
             PpcImportDispatcherTarget::AppendMenu
+        }
+        ("InterfaceLib" | "AppearanceLib" | "CarbonLib", "appendmenu") => {
+            PpcImportDispatcherTarget::AppendMenuCString
         }
         (
             "InterfaceLib" | "AppearanceLib" | "CarbonLib",
@@ -3798,6 +3808,7 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "TextMode") => PpcImportDispatcherTarget::TextMode,
         ("InterfaceLib", "TextSize") => PpcImportDispatcherTarget::TextSize,
         ("InterfaceLib", "CharExtra") => PpcImportDispatcherTarget::CharExtra,
+        ("InterfaceLib", "SpaceExtra") => PpcImportDispatcherTarget::SpaceExtra,
         ("InterfaceLib", "PaintRect") => PpcImportDispatcherTarget::PaintRect,
         ("InterfaceLib", "EraseRect") => PpcImportDispatcherTarget::EraseRect,
         ("InterfaceLib", "InvertRect") => PpcImportDispatcherTarget::InvertRect,
@@ -3983,9 +3994,8 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib" | "CarbonLib", "GetPortBitMapForCopyBits" | "getportbitmapforcopybits") => {
             PpcImportDispatcherTarget::GetPortBitMapForCopyBits
         }
-        ("InterfaceLib", "GetWMgrPort") | ("InterfaceLib", "GetCWMgrPort") => {
-            PpcImportDispatcherTarget::GetWMgrPort
-        }
+        ("InterfaceLib", "GetWMgrPort") => PpcImportDispatcherTarget::GetWMgrPort,
+        ("InterfaceLib", "GetCWMgrPort") => PpcImportDispatcherTarget::GetCWMgrPort,
         ("InterfaceLib", "SetPort") => PpcImportDispatcherTarget::SetPort,
         ("InterfaceLib", "GetGDevice" | "LMGetTheGDevice") => PpcImportDispatcherTarget::GetGDevice,
         ("InterfaceLib", "SetGDevice") => PpcImportDispatcherTarget::SetGDevice,
@@ -5527,7 +5537,7 @@ pub(crate) fn dispatcher_target_for_import(
         | ("Translation", "GetFileTranslationPaths") => PpcImportDispatcherTarget::ReturnNoErr,
         (
             "InterfaceLib",
-            "PicComment" | "SpaceExtra" | "SysBreakStr" | "DisposeMCInfo" | "ResizePalette"
+            "PicComment" | "SysBreakStr" | "DisposeMCInfo" | "ResizePalette"
             | "ColorBit",
         ) => PpcImportDispatcherTarget::NoOpPreserve,
         // void InitPack(short packID) / void InitAllPacks(void): Inside Macintosh
@@ -5913,10 +5923,12 @@ pub(crate) fn dispatcher_target_for_import(
         ("QuickTimeLib", "ClearMoviesStickyError") => {
             PpcImportDispatcherTarget::QtClearMoviesStickyError
         }
-        (
-            "InterfaceLib" | "AppearanceLib" | "DialogsLib" | "CarbonLib",
-            "ParamText" | "paramtext",
-        ) => PpcImportDispatcherTarget::ParamText,
+        ("InterfaceLib" | "AppearanceLib" | "DialogsLib" | "CarbonLib", "ParamText") => {
+            PpcImportDispatcherTarget::ParamText
+        }
+        ("InterfaceLib" | "AppearanceLib" | "DialogsLib" | "CarbonLib", "paramtext") => {
+            PpcImportDispatcherTarget::ParamTextCString
+        }
         ("InterfaceLib", "X2Fix") => PpcImportDispatcherTarget::X2Fix,
         ("InterfaceLib" | "AppearanceLib" | "DialogsLib" | "CarbonLib", "Alert") => {
             PpcImportDispatcherTarget::AlertReturnDefault(crate::dialog_manager::AlertKind::Alert)

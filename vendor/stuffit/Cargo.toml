@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "stuffit"
-version = "0.3.0"
+version = "0.4.2"
 authors = ["Ben Letchford <ben@letchford.cloud>"]
 build = false
 autolib = false
@@ -53,6 +53,10 @@ required-features = ["cli"]
 [[example]]
 name = "decode_all"
 path = "examples/decode_all.rs"
+
+[[example]]
+name = "generate_windows_icon_fixture"
+path = "examples/generate_windows_icon_fixture.rs"
 
 [[test]]
 name = "integration"

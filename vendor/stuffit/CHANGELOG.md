@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.4.2](https://github.com/benletchford/stuffit-rs/compare/v0.4.1...v0.4.2) (2026-12-18)
+
+
+### Performance Improvements
+
+* accelerate Method 13 decoding and Arsenic symbol selection ([41134c8](https://github.com/benletchford/stuffit-rs/commit/41134c89d4ea0a9b33608f9eda2c0f414f5432d8))
+* **archive:** decompress archive forks in parallel ([4a1de30](https://github.com/benletchford/stuffit-rs/commit/4a1de30aeb6d7a1ef6ac3a16afb98d2108c52c2e))
+* speed up Arsenic arithmetic/BWT and SIT13 Huffman decoding ([#40](https://github.com/benletchford/stuffit-rs/issues/40)) ([78373b7](https://github.com/benletchford/stuffit-rs/commit/78373b74cf822f1cfe53b34be80156123db64d29))
+
+## [0.4.1](https://github.com/benletchford/stuffit-rs/compare/v0.4.0...v0.4.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* explain how to preserve extracted resource forks ([02af89a](https://github.com/benletchford/stuffit-rs/commit/02af89aa8595da083f1e66c4d3f44e613399083e))
+* report resource fork extraction failures ([e948278](https://github.com/benletchford/stuffit-rs/commit/e94827813934ba685f4b14936a75d36b3b75de92))
+
+## [0.4.0](https://github.com/benletchford/stuffit-rs/compare/v0.3.1...v0.4.0) (2026-10-05)
+
+
+### Features
+
+* **stuffit:** decode classic InstallerMaker archives ([#34](https://github.com/benletchford/stuffit-rs/issues/34)) ([726cc1b](https://github.com/benletchford/stuffit-rs/commit/726cc1b782b63e937f7289f94867acbc4535e776))
+
+## [0.3.1](https://github.com/benletchford/stuffit-rs/compare/v0.3.0...v0.3.1) (2026-09-25)
+
+
+### Bug Fixes
+
+* extract classic Icon entries on Windows ([#31](https://github.com/benletchford/stuffit-rs/issues/31)) ([a1a788c](https://github.com/benletchford/stuffit-rs/commit/a1a788c0efee93ee6c2dc3c26e06a2044a3795be))
+
 ## [0.3.0](https://github.com/benletchford/stuffit-rs/compare/v0.2.3...v0.3.0) (2026-09-24)
 
 

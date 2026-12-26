@@ -3597,6 +3597,45 @@ fn showwindow_new_front_window_deactivates_the_previous_front() {
 }
 
 #[test]
+fn showwindow_hidden_dialog_repaints_the_visible_document_as_inactive() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let board = bus.alloc(256);
+    let dialog = bus.alloc(256);
+    let screen = bus.alloc(640 * 480);
+    disp.set_screen_mode_for_test(screen, 640, 640, 480, 8);
+    bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+    disp.init_cgraf_window(
+        &mut bus, &mut cpu, board, screen, 88, 65, 428, 573, "Board", 4, true, true, true, 0,
+    );
+    let stripes = |bus: &crate::memory::MacMemoryBus| {
+        (71..86)
+            .map(|y| bus.read_byte(screen + y * 640 + 100))
+            .collect::<Vec<_>>()
+    };
+    disp.draw_window_chrome(&mut bus, false);
+    let inactive = stripes(&bus);
+    disp.draw_window_chrome(&mut bus, true);
+    assert_ne!(stripes(&bus), inactive);
+
+    // Like Backgammon's GetNewDialog, cache the hidden dialog as front
+    // while the visible document still owns the highlight.
+    disp.init_cgraf_window(
+        &mut bus, &mut cpu, dialog, screen, 86, 228, 238, 411, "", 1, false, false, false, 0,
+    );
+    disp.window_list.replace(vec![dialog, board]);
+    bus.write_byte(board + 111, 0xFF);
+    assert_eq!(disp.front_window, dialog);
+    let sp = TEST_SP - 4;
+    cpu.write_reg(Register::A7, sp);
+    bus.write_long(sp, dialog);
+    dispatch(&mut disp, 0x115, &mut cpu, &mut bus).unwrap().unwrap();
+
+    assert_eq!(stripes(&bus), inactive);
+    assert_eq!(bus.read_byte(board + 111), 0);
+    assert_eq!(bus.read_byte(dialog + 111), 0xFF);
+}
+
+#[test]
 fn showwindow_hidden_window_sets_global_update_region() {
     let (mut disp, mut cpu, mut bus) = setup();
     let window = bus.alloc(256);
@@ -5925,18 +5964,27 @@ fn findwindow_reports_ingoaway_for_active_document_close_box() {
 
     let which_window = bus.alloc(4);
     let sp = TEST_SP - 10;
-    cpu.write_reg(Register::A7, sp);
-    bus.write_long(sp, which_window);
-    bus.write_word(sp + 4, 85); // inside [contentTop-18, contentTop)
-    bus.write_word(sp + 6, 105); // inside [contentLeft, contentLeft+18)
-    bus.write_word(sp + 8, 0);
+    // The close box starts at x=108 and its top stroke ends at x=118.
+    for (h, v, part) in [
+        (105, 85, 6),
+        (118, 85, 6),
+        (119, 85, 4),
+        (118, 84, 4),
+        (118, 96, 4),
+    ] {
+        cpu.write_reg(Register::A7, sp);
+        bus.write_long(sp, which_window);
+        bus.write_word(sp + 4, v);
+        bus.write_word(sp + 6, h);
+        bus.write_word(sp + 8, 0);
 
-    dispatch(&mut disp, 0x12C, &mut cpu, &mut bus)
-        .unwrap()
-        .unwrap();
-    assert_eq!(cpu.read_reg(Register::A7), sp + 8);
-    assert_eq!(bus.read_word(sp + 8), 6);
-    assert_eq!(bus.read_long(which_window), window);
+        dispatch(&mut disp, 0x12C, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cpu.read_reg(Register::A7), sp + 8);
+        assert_eq!(bus.read_word(sp + 8), part, "x={h}, y={v}");
+        assert_eq!(bus.read_long(which_window), window);
+    }
 }
 
 #[test]
@@ -7923,6 +7971,35 @@ fn move_window_reveals_and_invalidates_background_content() {
 }
 
 #[test]
+fn drag_move_preserves_copied_content_and_pending_updates() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let screen = bus.alloc(320 * 240);
+    bus.write_long(0x0824, screen);
+    disp.screen_mode = (screen, 320, 320, 240, 8);
+    let window = bus.alloc(256);
+    disp.init_cgraf_window(
+        &mut bus, &mut cpu, window, screen, 50, 60, 130, 180, "Board", 0, true, false, false, 0,
+    );
+    disp.validate_window_rect(&mut bus, window, (0, 0, 80, 120));
+
+    // DragWindow moves without requesting activation. No pixels are missing.
+    disp.move_window_to_global(&mut bus, &mut cpu, window, 190, 140, false);
+    assert_eq!(disp.window_update_rect(&bus, window), None);
+    assert!(!disp.event_queue.iter().any(|e| e.what == 6 && e.message == window));
+
+    // Moving partly offscreen hides content. Only the return exposes a strip.
+    disp.move_window_to_global(&mut bus, &mut cpu, window, -30, 140, false);
+    assert_eq!(disp.window_update_rect(&bus, window), None);
+    disp.move_window_to_global(&mut bus, &mut cpu, window, 190, 140, false);
+    assert_eq!(disp.window_update_rect(&bus, window), Some((140, 190, 220, 220)));
+    assert!(disp.event_queue.iter().any(|e| e.what == 6 && e.message == window));
+
+    // Pending damage follows the window across a fully visible move.
+    disp.move_window_to_global(&mut bus, &mut cpu, window, 60, 50, false);
+    assert_eq!(disp.window_update_rect(&bus, window), Some((50, 60, 130, 90)));
+}
+
+#[test]
 fn move_window_keeps_exposed_pixels_when_paint_white_is_clear() {
     // With PaintWhite clear, the content a moved window uncovers in the
     // windows behind is left for their update events to redraw.
@@ -8205,6 +8282,54 @@ fn size_window_recalculates_background_occlusion_region() {
     );
 }
 
+#[test]
+fn dragwindow_inverts_only_clear_gray_bits_at_each_screen_depth() {
+    for (depth, mask) in [(1, 0x55), (2, 0x33), (4, 0x0F), (8, 0)] {
+        let (mut disp, _, mut bus) = setup();
+        let screen = 0x0030_0000;
+        disp.set_screen_mode_for_test(screen, 64, 64, 64, depth);
+        bus.fill_bytes(screen, 64 * 64, 0x69);
+        let row = screen + 32 * 64;
+        let saved = disp.save_and_draw_window_outline(&mut bus, (32, 0, 35, 16));
+        assert_eq!(bus.read_byte(row), 0x69 ^ mask, "depth {depth}");
+        assert_eq!(bus.read_byte(row + 64), 0x69 ^ (0xFF << (8 - depth)));
+        disp.restore_window_drag_outline_pixels(&mut bus, &saved);
+        assert_eq!(bus.read_byte(row), 0x69);
+        assert_eq!(bus.read_byte(row + 64), 0x69);
+    }
+}
+
+#[test]
+fn dragwindow_clips_frame_to_visible_desktop_without_moving_its_top_edge() {
+    let (mut disp, _, mut bus) = setup();
+    let screen = 0x0030_0000;
+    disp.set_screen_mode_for_test(screen, 816, 800, 600, 8);
+    bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 24);
+    bus.fill_bytes(screen, 816 * 60, 0x55);
+    let rect = (5, 3, 50, 518);
+    disp.menu_bar_hidden = false;
+    disp.draw_window_drag_outline(&mut bus, rect);
+    let at = |x, y| screen + y * 816u32 + x;
+    assert_eq!(bus.read_byte(at(40, 5)), 0x55);
+    assert_eq!(bus.read_byte(at(3, 23)), 0x55);
+    assert_ne!(bus.read_byte(at(3, 24)), 0x55);
+    assert_eq!(bus.read_byte(at(40, 24)), 0x55);
+    assert_ne!(bus.read_byte(at(40, 49)), 0x55);
+
+    bus.fill_bytes(screen, 816 * 60, 0x55);
+    let saved = disp.save_and_draw_window_outline(&mut bus, rect);
+    assert_eq!(bus.read_byte(at(40, 5)), 0x55);
+    assert_ne!(bus.read_byte(at(3, 24)), 0x55);
+    bus.write_byte(at(40, 5), 0x33);
+    disp.restore_window_drag_outline_pixels(&mut bus, &saved);
+    assert_eq!(bus.read_byte(at(40, 5)), 0x33);
+    assert_eq!(bus.read_byte(at(3, 24)), 0x55);
+
+    disp.menu_bar_hidden = true;
+    disp.draw_window_drag_outline(&mut bus, rect);
+    assert_ne!(bus.read_byte(at(40, 5)), 0x33);
+}
+
 // IM:I p.I-296 (with Rect-by-pointer calling convention on p.I-91):
 // DragWindow moves the window by the release-point delta when the
 // mouse-up location is inside the global boundsRect.
@@ -8480,6 +8605,86 @@ fn dragwindow_latches_command_and_moves_without_activating_window() {
     assert_eq!(disp.window_list, vec![front, target]);
     assert_eq!(bus.read_word(target + 8) as i16, -60);
     assert_eq!(bus.read_word(target + 10) as i16, -70);
+}
+
+#[test]
+fn move_window_keeps_the_full_title_in_the_guest_structure_region() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+    let bounds = bus.alloc(8);
+    for (offset, value) in [(0, 189), (2, 266), (4, 447), (6, 532)] {
+        bus.write_word(bounds + offset, value);
+    }
+    let sp = TEST_SP - 30;
+    cpu.write_reg(Register::A7, sp);
+    bus.write_bytes(sp, &[0; 30]);
+    bus.write_word(sp + 12, 0x0100); // visible
+    bus.write_long(sp + 6, u32::MAX);
+    bus.write_word(sp + 10, 4);
+    bus.write_long(sp + 18, bounds);
+    dispatch(&mut disp, 0x245, &mut cpu, &mut bus).unwrap().unwrap();
+    let window = bus.read_long(cpu.read_reg(Register::A7));
+    let structure = bus.read_long(window + super::super::TrapDispatcher::WINDOW_STRUC_RGN_OFFSET);
+
+    // Six title rows are behind the menu bar. DragGrayRgn must still
+    // receive those rows so a return drag previews the actual drop.
+    let (screen, stride, _, _, _) = disp.screen_mode;
+    let menu = screen + 16 * stride + 150;
+    bus.write_byte(menu, 42);
+    disp.move_window_to_global(&mut bus, &mut cpu, window, 106, 33, false);
+    assert_eq!(bus.read_byte(menu), 42, "title copy overwrote the menu bar");
+    let rect = super::super::TrapDispatcher::region_handle_rect(&bus, structure).unwrap();
+    assert_eq!(rect, (14, 105, 293, 374));
+    disp.move_window_to_global(&mut bus, &mut cpu, window, 266, 189, false);
+    assert_eq!(bus.read_byte(menu), 42, "desktop erase overwrote the menu bar");
+    let restored = super::super::TrapDispatcher::region_handle_rect(&bus, structure).unwrap();
+    assert_eq!(restored.0, rect.0 + 156);
+}
+
+#[test]
+fn dragwindow_hides_outline_outside_bounds_and_redraws_on_reentry() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let screen = bus.alloc(800 * 600);
+    disp.screen_mode = (screen, 800, 800, 600, 8);
+    let window = bus.alloc(256);
+    setup_window_with_regions(&mut bus, window, 40, 20, 140, 220);
+    let structure = bus.read_long(window + 24);
+    bus.write_long(window + super::super::TrapDispatcher::WINDOW_STRUC_RGN_OFFSET, structure);
+    let bounds = bus.alloc(8);
+    for (offset, value) in [(0, 24), (2, 4), (4, 596), (6, 796)] {
+        bus.write_word(bounds + offset, value);
+    }
+    let sp = TEST_SP - 12;
+    cpu.write_reg(Register::A7, sp);
+    bus.write_long(sp, bounds);
+    bus.write_long(sp + 4, 0x0032_001E);
+    bus.write_long(sp + 8, window);
+
+    disp.push_mouse_down(50, 30);
+    let edge_pixel = screen + 40 * 800 + 101;
+    bus.write_byte(edge_pixel, 0x33);
+    bus.write_byte(edge_pixel + 1, 0x66);
+    for h in [30, 4, 3, 2, 4, 796] {
+        disp.set_mouse_position(50, h);
+        dispatch(&mut disp, 0x125, &mut cpu, &mut bus).unwrap().unwrap();
+        let tracking = disp.window_tracking.as_ref().unwrap();
+        assert_eq!(
+            !tracking.outline_saved_pixels.is_empty(),
+            (4..796).contains(&h),
+            "outline visibility at h={h}"
+        );
+        for _ in 0..2 {
+            disp.redraw_chrome(&mut bus);
+            let expected = if (4..796).contains(&h) { !0x33u8 } else { 0x33 };
+            assert_eq!(bus.read_byte(edge_pixel), expected);
+            assert_eq!(bus.read_byte(edge_pixel + 1), 0x66);
+        }
+        assert_eq!(cpu.read_reg(Register::A7), sp);
+    }
+    disp.push_mouse_up(50, 796);
+    dispatch(&mut disp, 0x125, &mut cpu, &mut bus).unwrap().unwrap();
+    assert!(disp.window_tracking.is_none());
+    assert_eq!(cpu.read_reg(Register::A7), TEST_SP);
 }
 
 // IM:I p.I-296 (with Rect-by-pointer calling convention on p.I-91):
@@ -8902,13 +9107,17 @@ fn dragthergn_uses_low_memory_dragpattern_for_retained_outline() {
     write_test_rect(&mut bus, limit_rect, (0, 0, 100, 100));
     write_test_rect(&mut bus, slop_rect, (0, 0, 120, 120));
     write_drag_region_frame(&mut bus, sp, (10, 20), limit_rect, slop_rect, 0);
-    let region = make_region_handle(&mut bus, 0x300000, 0x300020, 10, (5, 10, 45, 70));
+    let region = make_region_handle(&mut bus, 0x300000, 0x300020, 10, (45, 10, 85, 70));
     bus.write_long(sp + 18, region);
     let pattern = [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01];
     for (offset, byte) in pattern.iter().copied().enumerate() {
         bus.write_byte(0x0A34 + offset as u32, byte);
     }
 
+    let screen = 0x0031_0000;
+    disp.set_screen_mode_for_test(screen, 816, 800, 600, 8);
+    let row = screen + 45 * 816;
+    bus.fill_bytes(row, 80, 0x69);
     disp.push_mouse_down(10, 20);
     let result = dispatch(&mut disp, 0x126, &mut cpu, &mut bus);
 
@@ -8918,6 +9127,57 @@ fn dragthergn_uses_low_memory_dragpattern_for_retained_outline() {
         disp.region_tracking.as_ref().unwrap().outline_pattern,
         pattern
     );
+    // Row 45 uses 0x04. Its set bit at x=13 preserves the destination.
+    for _ in 0..2 {
+        assert_eq!(bus.read_byte(row + 12), 0x96);
+        assert_eq!(bus.read_byte(row + 13), 0x69);
+        disp.redraw_chrome(&mut bus);
+    }
+    disp.push_mouse_up(10, 20);
+    dispatch(&mut disp, 0x126, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bus.read_byte(row + 12), 0x69);
+    assert_eq!(bus.read_byte(row + 13), 0x69);
+}
+
+#[test]
+fn region_drag_clips_the_frame_to_both_port_regions_before_saving_pixels() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let sp = TEST_SP - 22;
+    cpu.write_reg(Register::A7, sp);
+    write_test_rect(&mut bus, 0x240000, (0, 0, 100, 100));
+    write_drag_region_frame(&mut bus, sp, (10, 20), 0x240000, 0x240000, 0);
+    let region = make_region_handle(&mut bus, 0x300000, 0x300020, 10, (5, 10, 30, 70));
+    bus.write_long(sp + 18, region);
+    let port = 0x250000;
+    disp.current_port.with_mut(|p| *p = port);
+    write_test_rect(&mut bus, port + 8, (-40, 0, 560, 800));
+    let vis = make_region_handle(&mut bus, 0x300100, 0x300120, 10, (10, 0, 100, 100));
+    let clip = make_region_handle(&mut bus, 0x300200, 0x300220, 10, (0, 0, 100, 60));
+    bus.write_long(port + 24, vis);
+    bus.write_long(port + 28, clip);
+    let screen = 0x0031_0000;
+    disp.set_screen_mode_for_test(screen, 816, 800, 600, 8);
+    bus.fill_bytes(screen, 816 * 80, 0x69);
+    bus.fill_bytes(0x0A34, 8, 0);
+    disp.push_mouse_down(50, 20);
+    dispatch(&mut disp, 0x126, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    let pixel = |x: u32, y: u32| screen + y * 816 + x;
+    assert_eq!(bus.read_byte(pixel(10, 49)), 0x69);
+    assert_eq!(bus.read_byte(pixel(10, 50)), 0x96);
+    assert_eq!(bus.read_byte(pixel(20, 50)), 0x69);
+    assert_eq!(bus.read_byte(pixel(69, 55)), 0x69);
+    bus.write_byte(pixel(10, 49), 0x42);
+    disp.redraw_chrome(&mut bus);
+    disp.push_mouse_up(50, 20);
+    dispatch(&mut disp, 0x126, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bus.read_byte(pixel(10, 49)), 0x42);
+    assert_eq!(bus.read_byte(pixel(10, 50)), 0x69);
 }
 
 #[test]
@@ -9054,6 +9314,22 @@ fn check_inside_close_release(press_again: bool) {
 
 #[test]
 fn trackgoaway_unhighlights_and_returns_false_after_dragging_out() {
+    check_close_drag_out(100, 85, 110, 85..96);
+    check_close_drag_out(100, 85, 118, 85..96);
+}
+
+#[test]
+fn trackgoaway_clips_highlight_to_the_visible_title_interior() {
+    // Trist dragged under the menu leaves three interior rows above the board.
+    check_close_drag_out(24, 20, 110, 20..23);
+}
+
+fn check_close_drag_out(
+    content_top: i16,
+    press_v: i16,
+    press_h: i16,
+    expected_rows: std::ops::Range<usize>,
+) {
     let (mut disp, mut cpu, mut bus) = setup();
     bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
     let window = bus.alloc(256);
@@ -9062,7 +9338,7 @@ fn trackgoaway_unhighlights_and_returns_false_after_dragging_out() {
         &mut cpu,
         window,
         disp.screen_mode.0,
-        100,
+        content_top,
         100,
         260,
         360,
@@ -9080,16 +9356,29 @@ fn trackgoaway_unhighlights_and_returns_false_after_dragging_out() {
         0xFF,
     );
 
+    // Sample a column through the glyph, including the menu and content.
+    let (base, stride, _, _, depth) = disp.screen_mode;
+    assert_eq!(depth, 8);
+    let column = |bus: &crate::memory::MacMemoryBus| {
+        (0..110)
+            .map(|y| bus.read_byte(base + y * stride + 110))
+            .collect::<Vec<_>>()
+    };
+    let before = column(&bus);
     let sp = TEST_SP - 8;
     cpu.write_reg(Register::A7, sp);
-    bus.write_word(sp, 85);
-    bus.write_word(sp + 2, 105);
+    bus.write_word(sp, press_v as u16);
+    bus.write_word(sp + 2, press_h as u16);
     bus.write_long(sp + 4, window);
-    disp.push_mouse_down(85, 105);
+    disp.push_mouse_down(press_v, press_h);
     disp.event_queue.pop_front();
     dispatch(&mut disp, 0x11E, &mut cpu, &mut bus)
         .unwrap()
         .unwrap();
+
+    let held = column(&bus);
+    let changed: Vec<_> = (0..held.len()).filter(|&y| held[y] != before[y]).collect();
+    assert_eq!(changed, expected_rows.collect::<Vec<_>>());
 
     disp.set_mouse_position(130, 200);
     dispatch(&mut disp, 0x11E, &mut cpu, &mut bus)
@@ -9097,8 +9386,9 @@ fn trackgoaway_unhighlights_and_returns_false_after_dragging_out() {
         .unwrap();
     assert!(!disp.go_away_tracking.as_ref().unwrap().highlighted);
 
+    assert_eq!(column(&bus), before);
     disp.push_mouse_up(130, 200);
-    disp.set_mouse_position(85, 105); // Returning after release must not close the window.
+    disp.set_mouse_position(press_v, 110); // Returning after release must not close the window.
     dispatch(&mut disp, 0x11E, &mut cpu, &mut bus)
         .unwrap()
         .unwrap();
@@ -9459,6 +9749,11 @@ fn trackbox_check_release(press_again: bool) {
         bus.write_word(sp + 4, 350);
         bus.write_long(sp + 6, window);
         bus.write_word(TEST_SP, 0xDEAD);
+        let (base, stride, _, _, _) = disp.screen_mode;
+        let center = base + 90 * stride + 352;
+        let margin = base + 90 * stride + 346;
+        let original = bus.read_byte(center);
+        let outside = bus.read_byte(margin);
         disp.push_mouse_down(90, 350);
         disp.event_queue.pop_front(); // application received mouseDown
         dispatch(&mut disp, 0x03B, &mut cpu, &mut bus)
@@ -9467,6 +9762,15 @@ fn trackbox_check_release(press_again: bool) {
         assert_eq!(cpu.read_reg(Register::A7), sp);
         assert!(disp.zoom_box_tracking.is_some());
 
+        assert_ne!(bus.read_byte(center), original);
+        for (h, pressed) in [(350, true), (200, false), (350, true)] {
+            disp.set_mouse_position(90, h);
+            dispatch(&mut disp, 0x03B, &mut cpu, &mut bus)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bus.read_byte(center) != original, pressed);
+            assert_eq!(bus.read_byte(margin), outside);
+        }
         disp.push_mouse_up(90, release_h);
         if press_again {
             disp.push_mouse_down(90, live_h);
@@ -9479,6 +9783,7 @@ fn trackbox_check_release(press_again: bool) {
         assert_eq!(cpu.read_reg(Register::A7), TEST_SP);
         assert_eq!(bus.read_word(TEST_SP), expected);
         assert!(disp.zoom_box_tracking.is_none());
+        assert_eq!(bus.read_byte(center), original);
         assert!(disp.event_queue.iter().all(|event| event.what != 2));
         if press_again {
             let next = disp.event_queue.pop_front().unwrap();
@@ -12327,4 +12632,280 @@ fn basic_window_manager_port_shares_an_existing_color_ports_regions() {
         TrapDispatcher::region_handle_rect(&bus, clip),
         Some((100, i16::MIN, i16::MAX, i16::MAX))
     );
+}
+
+#[test]
+fn themed_close_box_centres_in_the_remaining_title_interior() {
+    let (mut disp, _, mut bus) = setup();
+    disp.set_ui_theme_id(crate::ui_theme::UiThemeId::SystemlessDefault);
+    bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+    disp.window_proc_id = 0;
+    disp.go_away_flag = true;
+    let (base, stride, _, _, depth) = disp.screen_mode;
+    assert_eq!(depth, 8);
+    // Trist dragged under the menu bar, then a fully visible title.
+    for (top, glyph_top) in [(34, 21), (100, 85)] {
+        disp.window_bounds = (top, 100, 260, 360);
+        disp.draw_window_chrome(&mut bus, true);
+        let pixel = |x: u32, y: u32| bus.read_byte(base + stride * y + x);
+        let dark = pixel(99, glyph_top);
+        let light = pixel(107, glyph_top);
+        assert_ne!(dark, light);
+        for y in 0..11 {
+            for x in 0..11 {
+                let stroke = x == 0
+                    || y == 0
+                    || (x == 9 && (2..10).contains(&y))
+                    || (y == 9 && (2..10).contains(&x));
+                assert_eq!(
+                    pixel(108 + x, glyph_top + y),
+                    if stroke { dark } else { light },
+                    "at ({x}, {y}) for top {top}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn classic_close_box_stays_inside_a_shortened_title() {
+    let (mut disp, _, mut bus) = setup();
+    disp.set_ui_theme_id(crate::ui_theme::UiThemeId::ClassicSystem7);
+    bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+    disp.window_proc_id = 0;
+    disp.go_away_flag = true;
+    disp.window_bounds = (24, 100, 260, 360);
+    let (base, stride, _, _, _) = disp.screen_mode;
+    for y in 16..28 {
+        for x in 108..119 {
+            bus.write_byte(base + stride * y + x, 42);
+        }
+    }
+    disp.draw_window_chrome(&mut bus, true);
+    for y in (16..20).chain(24..28) {
+        for x in 108..119 {
+            assert_eq!(bus.read_byte(base + stride * y + x), 42, "at ({x}, {y})");
+        }
+    }
+    for y in 20..23 {
+        let pixel = |x| bus.read_byte(base + stride * y + x);
+        assert_ne!(pixel(108), pixel(109));
+        assert_eq!(pixel(108), pixel(117));
+    }
+}
+
+#[test]
+fn find_window_drag_starts_at_the_visible_title_edge() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let window = 0x310000;
+    setup_full_window_with_regions(&mut bus, window, 129, 144, 480, 656);
+    bus.write_byte(window + 110, 0xFF);
+    disp.window_list.replace(vec![window]);
+    disp.front_window = window;
+
+    let output = bus.alloc(4);
+    for (x, y, part, target) in [
+        (400, 110, 4, window),
+        (400, 109, 0, 0),
+        (143, 118, 4, window),
+        (142, 118, 0, 0),
+        (656, 118, 4, window),
+        (657, 118, 4, window),
+        (658, 118, 0, 0),
+        (657, 129, 0, 0),
+        (143, 129, 0, 0),
+        (144, 129, 3, window),
+    ] {
+        let sp = TEST_SP - 10;
+        cpu.write_reg(Register::A7, sp);
+        bus.write_long(sp, output);
+        bus.write_word(sp + 4, y);
+        bus.write_word(sp + 6, x);
+        dispatch(&mut disp, 0x12C, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.read_word(sp + 8), part, "FindWindow at ({x}, {y})");
+        assert_eq!(bus.read_long(output), target);
+    }
+}
+
+#[test]
+fn zoom_box_fits_the_visible_title_without_painting_the_menu() {
+    use crate::ui_theme::UiThemeId;
+    for theme in [UiThemeId::ClassicSystem7, UiThemeId::SystemlessDefault] {
+        for (top, glyph_top) in [(33, 20), (32, 20), (30, 19), (40, 25)] {
+            let (mut disp, _, mut bus) = setup();
+            disp.set_ui_theme_id(theme);
+            bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+            disp.window_proc_id = 12;
+            disp.window_title = "MaciGame".into();
+            disp.window_bounds = (top, 100, 260, 360);
+            let (base, stride, _, _, _) = disp.screen_mode;
+            let menu = base + stride * 19 + 347;
+            bus.write_byte(menu, 42);
+            disp.draw_window_chrome(&mut bus, true);
+            assert_eq!(bus.read_byte(menu), 42);
+            let pixel = |x: u32, y: u32| bus.read_byte(base + stride * y + x);
+            let dark = pixel(360, 23);
+            let light = pixel(346, 23);
+            assert_ne!(dark, light);
+            let interior_top = (top - 18).max(20) as u32;
+            for row in interior_top..top as u32 - 1 {
+                let y = row.saturating_sub(glyph_top);
+                for x in 0..11 {
+                    let stroke = row >= glyph_top
+                        && y < 11
+                        && (x == 0
+                            || x == 10
+                            || y == 0
+                            || y == 10
+                            || (x == 6 && y < 7)
+                            || (y == 6 && x < 7));
+                    assert_eq!(
+                        pixel(347 + x, row),
+                        if stroke { dark } else { light },
+                        "{theme:?} top {top} at x offset {x}, row {row}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn desktop_reaches_the_unpainted_corner_of_a_document_shadow() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+    let (base, stride, _, _, _) = disp.screen_mode;
+    let window = bus.alloc(256);
+    disp.init_cgraf_window(
+        &mut bus, &mut cpu, window, base, 129, 144, 471, 656, "Board", 4, true, true, true, 0,
+    );
+    let corner = base + 472 * stride + 143;
+    disp.restore_window_manager_desktop(&mut bus, true);
+    let desktop = bus.read_byte(corner - 2);
+    let stale = !desktop;
+    for addr in [corner, corner + 1, corner - stride] {
+        bus.write_byte(addr, stale);
+    }
+    disp.restore_window_manager_desktop(&mut bus, true);
+    assert_eq!(bus.read_byte(corner), desktop);
+    assert_eq!(bus.read_byte(corner + 1), stale);
+    assert_eq!(bus.read_byte(corner - stride), stale);
+
+    let other = bus.alloc(256);
+    disp.init_cgraf_window(
+        &mut bus, &mut cpu, other, base, 400, 100, 500, 200, "Cover", 4, true, true, true, 0,
+    );
+    bus.write_byte(corner, stale);
+    disp.restore_window_manager_desktop(&mut bus, true);
+    assert_eq!(bus.read_byte(corner), stale);
+}
+
+#[test]
+fn hidden_title_does_not_draw_a_border_across_game_content() {
+    use crate::ui_theme::UiThemeId;
+    for theme in [UiThemeId::ClassicSystem7, UiThemeId::SystemlessDefault] {
+        for top in [13, 20, 21] {
+            let (mut disp, _, mut bus) = setup();
+            disp.set_ui_theme_id(theme);
+            bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+            disp.window_proc_id = 12;
+            disp.window_title = "Score".into();
+            disp.window_bounds = (top, 60, 420, 700);
+            let (base, stride, _, _, _) = disp.screen_mode;
+            let row = base + 20 * stride;
+            for x in 59..702 {
+                bus.write_byte(row + x, 42);
+            }
+            disp.draw_window_chrome(&mut bus, true);
+            let border = bus.read_byte(row + 59);
+            assert_ne!(border, 42);
+            assert_eq!(bus.read_byte(row + 700), border);
+            assert_eq!(bus.read_byte(row + 701), border);
+            for x in 60..700 {
+                let expected = if top <= 20 { 42 } else { border };
+                assert_eq!(
+                    bus.read_byte(row + x),
+                    expected,
+                    "{theme:?} top {top} x {x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn border_only_title_does_not_intercept_drags_with_invisible_controls() {
+    for top in [21, 22, 23] {
+        let (mut disp, mut cpu, mut bus) = setup();
+        bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+        let window = bus.alloc(256);
+        disp.init_cgraf_window(
+            &mut bus,
+            &mut cpu,
+            window,
+            disp.screen_mode.0,
+            top,
+            100,
+            260,
+            360,
+            "Document",
+            12,
+            true,
+            false,
+            true,
+            0,
+        );
+        disp.front_window = window;
+        disp.window_list.replace(vec![window]);
+        bus.write_byte(
+            window + super::super::TrapDispatcher::WINDOW_HILITED_OFFSET,
+            0xFF,
+        );
+        // One row shows only the frame. A second exposes one glyph row.
+        for (x, control) in [(110, 6), (352, 8)] {
+            let expected = if top >= 22 { control } else { 4 };
+            assert_eq!(
+                disp.standard_window_part(&bus, window, (top - 2).max(20), x, 20),
+                Some(expected),
+                "top={top}, x={x}"
+            );
+            assert_eq!(disp.standard_window_part(&bus, window, top, x, 20), Some(3));
+        }
+    }
+}
+
+#[test]
+fn menu_clips_title_text_and_stripes_without_repositioning_them() {
+    use crate::ui_theme::UiThemeId;
+    for theme in [UiThemeId::ClassicSystem7, UiThemeId::SystemlessDefault] {
+        let (mut disp, _, mut bus) = setup();
+        disp.set_ui_theme_id(theme);
+        bus.write_word(crate::memory::globals::addr::MBAR_HEIGHT, 20);
+        disp.window_proc_id = 12;
+        disp.window_title = "MaciGame v1.60E".into();
+        let (base, stride, _, _, _) = disp.screen_mode;
+        let mut render = |top: i16| {
+            disp.window_bounds = (top, 100, 260, 360);
+            disp.draw_window_chrome(&mut bus, true);
+            (20..top - 1)
+                .map(|y| {
+                    (130..330)
+                        .map(|x| bus.read_byte(base + stride * y as u32 + x))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let full = render(39);
+        assert!(full.iter().flatten().any(|p| *p != full[0][0]));
+        for top in [38, 33, 31, 30, 26] {
+            let visible = render(top);
+            assert_eq!(
+                visible,
+                full[full.len() - visible.len()..],
+                "{theme:?} top {top}"
+            );
+        }
+    }
 }

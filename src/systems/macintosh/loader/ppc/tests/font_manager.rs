@@ -201,14 +201,8 @@ fn hle_import_runner_handles_get_font_name() {
     assert_eq!(&name, b"Geneva");
 }
 
-#[test]
-fn ppc_vfs_seed_registers_fond_associated_application_font() {
-    let pef = synthetic_pef_with_import(b"WaitNextEvent");
-    let mut loaded = load_pef_application(&pef).unwrap();
-    let family_id = 31001i16;
-    let font_resource_id = 2558i16;
-    let point_size = 17i16;
-
+/// A FOND with one plain association, and the NFNT strike it names.
+fn one_glyph_font(family_id: i16, font_resource_id: i16, point_size: i16) -> (Vec<u8>, Vec<u8>) {
     let mut fond = vec![0u8; 60];
     fond[2..4].copy_from_slice(&(family_id as u16).to_be_bytes());
     fond[52..54].copy_from_slice(&0u16.to_be_bytes());
@@ -229,6 +223,18 @@ fn ppc_vfs_seed_registers_fond_associated_application_font() {
     nfnt[32..34].copy_from_slice(&2u16.to_be_bytes());
     nfnt[34..36].copy_from_slice(&1u16.to_be_bytes());
     nfnt[36..38].copy_from_slice(&1u16.to_be_bytes());
+    (fond, nfnt)
+}
+
+#[test]
+fn ppc_vfs_seed_registers_fond_associated_application_font() {
+    let pef = synthetic_pef_with_import(b"WaitNextEvent");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let family_id = 31001i16;
+    let font_resource_id = 2558i16;
+    let point_size = 17i16;
+
+    let (fond, nfnt) = one_glyph_font(family_id, font_resource_id, point_size);
 
     let record = |res_type: [u8; 4], res_id: i16, data: Vec<u8>| PpcVfsResourceRecord {
         ref_num: 0,
@@ -257,6 +263,79 @@ fn ppc_vfs_seed_registers_fond_associated_application_font() {
     assert_eq!(face.size, point_size);
     assert_eq!(face.metrics.ascent, 1);
 }
+
+#[test]
+fn resource_file_fonts_last_while_the_file_is_open() {
+    let (family_id, point_size) = (31017i16, 16i16);
+    let record = |ref_num: i16, res_type: &[u8; 4], res_id: i16, name: &[u8], data: Vec<u8>| {
+        PpcVfsResourceRecord {
+            ref_num,
+            path: format!("File {ref_num}"),
+            res_type: u32::from_be_bytes(*res_type),
+            res_id,
+            name: name.to_vec(),
+            data: data.into(),
+            raw_data: None,
+            raw_attrs: None,
+            attrs: 0,
+            handle: 0,
+        }
+    };
+    let file = |ref_num: i16| PpcResourceFileRecord {
+        writable: None,
+        ref_num,
+        path: format!("File {ref_num}"),
+    };
+    let ascent = |family: i16| {
+        crate::quickdraw::fonts::get_font_face(family, point_size)
+            .filter(|face| face.font_id == family)
+            .map(|face| face.metrics.ascent)
+    };
+    let (fond, nfnt) = one_glyph_font(family_id, 2600, point_size);
+    let mut taller = nfnt.clone();
+    taller[18..20].copy_from_slice(&2i16.to_be_bytes());
+    let mut resources = vec![
+        record(5, b"FOND", family_id, b".Private", fond.clone()),
+        record(5, b"NFNT", 2600, b"", nfnt.clone()),
+        record(6, b"FOND", family_id, b".Private", fond),
+        record(6, b"NFNT", 2600, b"", taller),
+        // Font number 384 in the original format: sizes 0 (the name) and 16.
+        record(6, b"FONT", -16384, b".Original", Vec::new()),
+        record(6, b"FONT", -16368, b"", nfnt),
+    ];
+    assert_eq!((ascent(family_id), ascent(384)), (None, None));
+
+    ppc_register_opened_file_fonts(&resources, 5);
+    assert_eq!((ascent(family_id), ascent(384)), (Some(1), None));
+    ppc_register_opened_file_fonts(&resources, 6);
+    assert_eq!((ascent(family_id), ascent(384)), (Some(2), Some(1)));
+    assert_eq!(ppc_vfs_font_id_for_name(&resources, ".original"), Some(384));
+    assert_eq!(
+        ppc_vfs_font_name_for_id(&resources, 384).as_deref(),
+        Some(".Original")
+    );
+
+    // A second map of the first file takes precedence only until it closes.
+    ppc_register_opened_file_fonts(&resources, 5);
+    assert_eq!(ascent(family_id), Some(1));
+    ppc_restore_fonts_on_close(&resources, &[file(5), file(6)], 5);
+    assert_eq!(ascent(family_id), Some(2));
+
+    ppc_restore_fonts_on_close(&resources, &[file(5)], 6);
+    for resource in resources.iter_mut().filter(|record| record.ref_num == 6) {
+        resource.ref_num = PPC_CLOSED_RESOURCE_REF_NUM;
+    }
+    assert_eq!((ascent(family_id), ascent(384)), (Some(1), None));
+    assert_eq!(ppc_vfs_font_id_for_name(&resources, ".Original"), None);
+    assert_eq!(
+        ppc_vfs_font_id_for_name(&resources, ".Private"),
+        Some(family_id)
+    );
+
+    ppc_restore_fonts_on_close(&resources, &[], 5);
+    assert_eq!(ascent(family_id), None);
+}
+
 #[test]
 fn font_swap_returns_reusable_output_and_real_outline_resource_metadata() {
     let pef = synthetic_pef_with_import(b"FMSwapFont");
@@ -568,4 +647,293 @@ fn built_in_fond_reports_its_family_through_get_res_info() {
     loaded.cpu.gpr[4] = 1;
     run_test_import(&mut loaded, PpcImportDispatcherTarget::GetResource);
     assert_eq!(loaded.cpu.gpr[3], 0);
+}
+
+const TEST_FOND: u32 = u32::from_be_bytes(*b"FOND");
+
+/// Walks a listing by index the way a font menu builder does, returning each
+/// resource's handle, ID and name.
+fn list_test_fonds(
+    loaded: &mut PpcLoadedApp,
+    count_target: PpcImportDispatcherTarget,
+    index_target: PpcImportDispatcherTarget,
+) -> Vec<(u32, i16, Vec<u8>)> {
+    let scratch = PPC_DATA_BASE + 0x1000;
+    let (id_ptr, type_ptr, name_ptr) = (scratch, scratch + 4, scratch + 8);
+    if loaded.memory.read_u8(scratch).is_none() {
+        loaded.memory.add_region(scratch, vec![0xcc; 0x120]);
+    }
+    loaded.cpu.gpr[3] = TEST_FOND;
+    run_test_import(loaded, count_target);
+    let count = loaded.cpu.gpr[3] as u16;
+    assert_eq!(loaded.test_resource_error(), PPC_NO_ERR);
+    let mut listed = Vec::new();
+    for index in 1..=count {
+        loaded.cpu.gpr[3] = TEST_FOND;
+        loaded.cpu.gpr[4] = u32::from(index);
+        run_test_import(loaded, index_target);
+        let handle = loaded.cpu.gpr[3];
+        assert_ne!(handle, 0, "index {index}");
+        assert_eq!(loaded.test_resource_error(), PPC_NO_ERR);
+        loaded.cpu.gpr[3] = handle;
+        loaded.cpu.gpr[4] = id_ptr;
+        loaded.cpu.gpr[5] = type_ptr;
+        loaded.cpu.gpr[6] = name_ptr;
+        run_test_import(loaded, PpcImportDispatcherTarget::GetResInfo);
+        assert_eq!(loaded.test_resource_error(), PPC_NO_ERR);
+        assert_eq!(loaded.memory.read_u32_be(type_ptr), Some(TEST_FOND));
+        listed.push((
+            handle,
+            loaded.memory.read_u16_be(id_ptr).unwrap() as i16,
+            ppc_read_pascal_string(&mut loaded.memory, name_ptr).unwrap(),
+        ));
+    }
+    loaded.cpu.gpr[3] = TEST_FOND;
+    loaded.cpu.gpr[4] = u32::from(count) + 1;
+    run_test_import(loaded, index_target);
+    assert_eq!(loaded.cpu.gpr[3], 0);
+    assert_eq!(loaded.test_resource_error(), PPC_RES_NOT_FOUND_ERR);
+    listed
+}
+
+fn test_fond_record(ref_num: i16, res_id: i16, name: &[u8]) -> PpcVfsResourceRecord {
+    PpcVfsResourceRecord {
+        ref_num,
+        path: "Fonts".to_string(),
+        res_type: TEST_FOND,
+        res_id,
+        name: name.to_vec(),
+        data: vec![0xab; 60].into(),
+        raw_data: None,
+        raw_attrs: None,
+        attrs: 0,
+        handle: 0,
+    }
+}
+
+#[test]
+fn built_in_font_families_are_listed_as_system_fonds() {
+    use PpcImportDispatcherTarget::{
+        Count1Resources, Count1Types, CountResources, CountTypes, Get1IndResource, Get1IndType,
+        GetFNum, GetIndResource, GetIndType, SetResLoad,
+    };
+    let pef = synthetic_pef_with_import(b"CountResources");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let families = crate::quickdraw::fonts::system_font_families().collect::<Vec<_>>();
+    assert!(families.contains(&(20, "Times")));
+    assert!(families
+        .iter()
+        .all(|(id, name)| *id != 1 && *name != "Application"));
+
+    loaded.cpu.gpr[3] = 0;
+    run_test_import(&mut loaded, SetResLoad);
+    let unloaded = list_test_fonds(&mut loaded, CountResources, GetIndResource);
+    loaded.cpu.gpr[3] = 1;
+    run_test_import(&mut loaded, SetResLoad);
+
+    assert_eq!(
+        unloaded
+            .iter()
+            .map(|(_, id, name)| (*id, name.clone()))
+            .collect::<Vec<_>>(),
+        families
+            .iter()
+            .map(|(id, name)| (*id, name.as_bytes().to_vec()))
+            .collect::<Vec<_>>()
+    );
+    let num_ptr = PPC_DATA_BASE + 0x1000;
+    let name_ptr = num_ptr + 8;
+    for (handle, id, name) in &unloaded {
+        // SetResLoad(FALSE) leaves the master pointer NIL.
+        assert_eq!(loaded.memory.read_u32_be(*handle), Some(0));
+        assert!(ppc_write_pstring_bytes(&mut loaded.memory, name_ptr, name));
+        loaded.cpu.gpr[3] = name_ptr;
+        loaded.cpu.gpr[4] = num_ptr;
+        run_test_import(&mut loaded, GetFNum);
+        assert_eq!(loaded.memory.read_u16_be(num_ptr), Some(*id as u16));
+    }
+
+    // A second walk returns the same handles, now with each family record.
+    let listed = list_test_fonds(&mut loaded, CountResources, GetIndResource);
+    assert_eq!(listed, unloaded);
+    for (handle, id, _) in &listed {
+        let fond =
+            ppc_handle_bytes(&mut loaded.memory, &test_handle_records!(loaded), *handle).unwrap();
+        assert_eq!(fond[2..4], id.to_be_bytes());
+    }
+
+    // The application's own file holds none of them.
+    assert!(list_test_fonds(&mut loaded, Count1Resources, Get1IndResource).is_empty());
+    let type_ptr = num_ptr;
+    let list_types = |loaded: &mut PpcLoadedApp, count_target, index_target| {
+        run_test_import(loaded, count_target);
+        (1..=loaded.cpu.gpr[3] as u16)
+            .map(|index| {
+                loaded.cpu.gpr[3] = type_ptr;
+                loaded.cpu.gpr[4] = u32::from(index);
+                run_test_import(loaded, index_target);
+                loaded.memory.read_u32_be(type_ptr).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(list_types(&mut loaded, CountTypes, GetIndType), [TEST_FOND]);
+    assert!(list_types(&mut loaded, Count1Types, Get1IndType).is_empty());
+
+    // With the System file current, the one-file routines list them too.
+    loaded
+        .memory
+        .write_u16_be(crate::memory::globals::addr::SYS_MAP, 96)
+        .unwrap();
+    loaded.set_current_resource_refnum(96);
+    assert_eq!(
+        list_test_fonds(&mut loaded, Count1Resources, Get1IndResource),
+        listed
+    );
+    assert_eq!(
+        list_types(&mut loaded, Count1Types, Get1IndType),
+        [TEST_FOND]
+    );
+}
+
+#[test]
+fn listed_system_families_can_be_fetched_from_the_system_file_by_id_and_name() {
+    use PpcImportDispatcherTarget::{
+        Get1IndResource, Get1NamedResource, Get1Resource, GetNamedResource, GetResource,
+        HomeResFile,
+    };
+    let name_ptr = PPC_DATA_BASE + 0x1000;
+    for listed_first in [false, true] {
+        let pef = synthetic_pef_with_import(b"Get1Resource");
+        let mut loaded = load_pef_application(&pef).unwrap();
+        loaded.memory.add_region(name_ptr, vec![0; 0x100]);
+        assert!(ppc_write_pstring_bytes(
+            &mut loaded.memory,
+            name_ptr,
+            b"Times"
+        ));
+        let fetch = |loaded: &mut PpcLoadedApp, target, key: u32| {
+            loaded.cpu.gpr[3] = TEST_FOND;
+            loaded.cpu.gpr[4] = key;
+            run_test_import(loaded, target);
+            loaded.cpu.gpr[3]
+        };
+        // The application's own file has no such family.
+        assert_eq!(fetch(&mut loaded, Get1Resource, 20), 0);
+        assert_eq!(fetch(&mut loaded, Get1NamedResource, name_ptr), 0);
+        loaded
+            .memory
+            .write_u16_be(crate::memory::globals::addr::SYS_MAP, 96)
+            .unwrap();
+        loaded.set_current_resource_refnum(96);
+        if listed_first {
+            assert_ne!(fetch(&mut loaded, Get1IndResource, 1), 0);
+        }
+        let times = fetch(&mut loaded, Get1Resource, 20);
+        assert_ne!(times, 0);
+        assert_eq!(loaded.test_resource_error(), PPC_NO_ERR);
+        assert_eq!(fetch(&mut loaded, Get1NamedResource, name_ptr), times);
+        assert_eq!(fetch(&mut loaded, GetNamedResource, name_ptr), times);
+        // applFont is an alias, not a family of its own.
+        assert_eq!(fetch(&mut loaded, Get1Resource, 1), 0);
+        loaded.cpu.gpr[3] = times;
+        run_test_import(&mut loaded, HomeResFile);
+        assert_eq!(loaded.cpu.gpr[3], 96);
+        // Fetching a family does not add it to the application's file.
+        loaded.set_current_resource_refnum(0);
+        assert_eq!(fetch(&mut loaded, Get1Resource, 20), 0);
+        assert_eq!(fetch(&mut loaded, Get1NamedResource, name_ptr), 0);
+        assert_eq!(fetch(&mut loaded, GetResource, 20), times);
+        assert_eq!(fetch(&mut loaded, GetNamedResource, name_ptr), times);
+    }
+}
+
+#[test]
+fn file_fond_replaces_the_system_family_with_its_id_in_listings() {
+    use PpcImportDispatcherTarget::{
+        Count1Resources, CountResources, Get1IndResource, GetIndResource, GetResource,
+    };
+    let pef = synthetic_pef_with_import(b"CountResources");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let current_refnum = *loaded.process_file_system.current_resource_file;
+    let families = crate::quickdraw::fonts::system_font_families().count();
+
+    // A system family already fetched by ID is still listed once.
+    loaded.cpu.gpr[3] = TEST_FOND;
+    loaded.cpu.gpr[4] = 21;
+    run_test_import(&mut loaded, GetResource);
+    let helvetica = loaded.cpu.gpr[3];
+    assert_ne!(helvetica, 0);
+    let listed = list_test_fonds(&mut loaded, CountResources, GetIndResource);
+    assert_eq!(listed.len(), families);
+    assert!(listed.contains(&(helvetica, 21, b"Helvetica".to_vec())));
+    assert!(list_test_fonds(&mut loaded, Count1Resources, Get1IndResource).is_empty());
+
+    loaded
+        .process_file_system
+        .push_vfs_resource(test_fond_record(current_refnum, 20, b"Times"));
+    loaded
+        .process_file_system
+        .push_vfs_resource(test_fond_record(current_refnum, 300, b"Synthetic Sans"));
+
+    let listed = list_test_fonds(&mut loaded, CountResources, GetIndResource);
+    assert_eq!(listed.len(), families + 1);
+    // Open files come before the System file.
+    assert_eq!(
+        listed[..2]
+            .iter()
+            .map(|(_, id, name)| (*id, name.clone()))
+            .collect::<Vec<_>>(),
+        [(20, b"Times".to_vec()), (300, b"Synthetic Sans".to_vec())]
+    );
+    assert_eq!(listed.iter().filter(|(_, id, _)| *id == 20).count(), 1);
+    assert_eq!(
+        ppc_handle_bytes(
+            &mut loaded.memory,
+            &test_handle_records!(loaded),
+            listed[0].0
+        ),
+        Some(vec![0xab; 60])
+    );
+    assert_eq!(
+        list_test_fonds(&mut loaded, Count1Resources, Get1IndResource),
+        listed[..2]
+    );
+}
+
+#[test]
+fn closed_file_resources_are_left_out_of_listings_and_type_lists() {
+    use PpcImportDispatcherTarget::{CountResources, CountTypes, GetIndResource, GetIndType};
+    let pef = synthetic_pef_with_import(b"CountResources");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let families = crate::quickdraw::fonts::system_font_families().count();
+    let closed_only = PpcVfsResourceRecord {
+        res_type: u32::from_be_bytes(*b"CLSD"),
+        ..test_fond_record(PPC_CLOSED_RESOURCE_REF_NUM, 128, b"")
+    };
+    loaded
+        .process_file_system
+        .push_vfs_resource(test_fond_record(PPC_CLOSED_RESOURCE_REF_NUM, 20, b"Times"));
+    loaded.process_file_system.push_vfs_resource(closed_only);
+
+    let listed = list_test_fonds(&mut loaded, CountResources, GetIndResource);
+    assert_eq!(listed.len(), families);
+    let times: Vec<_> = listed.iter().filter(|(_, id, _)| *id == 20).collect();
+    assert_eq!(times.len(), 1);
+    // The one that is left is the System file's, not the closed record.
+    let data = ppc_handle_bytes(
+        &mut loaded.memory,
+        &test_handle_records!(loaded),
+        times[0].0,
+    );
+    assert!(data.is_some_and(|data| data != [0xab; 60]));
+
+    run_test_import(&mut loaded, CountTypes);
+    assert_eq!(loaded.cpu.gpr[3], 1);
+    let type_ptr = PPC_DATA_BASE + 0x1000;
+    for (index, expected) in [(1, TEST_FOND), (2, 0)] {
+        loaded.cpu.gpr[3] = type_ptr;
+        loaded.cpu.gpr[4] = index;
+        run_test_import(&mut loaded, GetIndType);
+        assert_eq!(loaded.memory.read_u32_be(type_ptr), Some(expected));
+    }
 }

@@ -2261,9 +2261,56 @@ fn te_cal_text_takes_the_text_length_from_a_replaced_text_handle() {
 }
 
 #[test]
+fn ppc_te_word_bounds_include_control_symbols_before_nonbreaking_spaces() {
+    // Mac OS 8.1 Find File selects the symbol, Option-Space and letter
+    // together, without including a letter directly before the symbol.
+    for symbol in [0x0B, 0x11] {
+        let text = [b'a', symbol, 0xCA, b'b'];
+        assert_eq!(ppc_te_word_bounds(&text, 0), (0, 1));
+        for offset in 1..4 {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (1, 4));
+        }
+        let bridged = [b'a', 0xCA, symbol, 0xCA, b'b'];
+        for offset in 0..5 {
+            assert_eq!(ppc_te_word_bounds(&bridged, offset), (0, 5));
+        }
+        assert_eq!(ppc_te_word_bounds(&[symbol, b' ', b'b'], 0), (0, 1));
+    }
+    for boundary in [0, b'\t', b'\n', b'\r'] {
+        assert_eq!(ppc_te_word_bounds(&[boundary, 0xCA, b'b'], 0), (0, 1));
+    }
+    assert_eq!(ppc_te_word_bounds_with_lf(b"\n\xCAb", 0, true), (0, 3));
+}
+
+#[test]
+fn ppc_te_word_bounds_include_control_symbols_after_nonbreaking_spaces() {
+    for offset in 0..3 {
+        assert_eq!(ppc_te_word_bounds_with_lf(b"a\xCA\nb", offset, true), (0, 3));
+    }
+    for boundary in [b'\t', b'\n', b'\r'] {
+        assert_eq!(ppc_te_word_bounds(&[b'a', 0xCA, boundary, b'b'], 0), (0, 1));
+    }
+
+    // Mac OS 8.1 Find File includes Home, Control-K and Control-Q with
+    // the preceding word across Option-Space, leaving the next letter out.
+    for symbol in [0x01, 0x0B, 0x11] {
+        let text = [b'a', 0xCA, symbol, b'b'];
+        for offset in 0..3 {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+        }
+        assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+
+        let spaced = [b'a', b' ', symbol, b'b'];
+        assert_eq!(ppc_te_word_bounds(&spaced, 0), (0, 1));
+        assert_eq!(ppc_te_word_bounds(&spaced, 2), (2, 3));
+    }
+}
+
+#[test]
 fn ppc_te_word_bounds_select_an_embedded_control_symbol() {
-    // Mac OS 8.1 Find File selects just the Home or Control-Q glyph.
-    for symbol in [0x01, 0x11] {
+    // Mac OS 8.1 Find File keeps both letters separate across a literal
+    // Forward Delete byte, as it does for Home and Control-Q.
+    for symbol in [0x01, 0x11, 0x7F] {
         let text = [b'a', symbol, b'b'];
         assert_eq!(ppc_te_word_bounds(&text, 1), (1, 2));
         assert_eq!(ppc_te_word_bounds(&text, 0), (0, 1));
@@ -2424,14 +2471,46 @@ fn ppc_te_word_bounds_respect_macroman_quotes_and_apostrophes() {
 }
 
 #[test]
-fn ppc_te_word_bounds_group_macroman_nonbreaking_spaces_with_spaces() {
+fn ppc_te_word_bounds_keep_nonbreaking_spaces_with_words_around_regular_spaces() {
+    // Mac OS 8.1 Find File selects the nonbreaking spaces with their
+    // respective words, leaving the regular space between them.
     let text = b"ab\xCA \xCAcd";
-    assert_eq!(ppc_te_word_bounds(text, 0), (0, 2));
-    for offset in 2..5 {
-        assert_eq!(ppc_te_word_bounds(text, offset), (2, 5));
+    for offset in 0..3 {
+        assert_eq!(ppc_te_word_bounds(text, offset), (0, 3));
     }
-    assert_eq!(ppc_te_word_bounds(text, 6), (5, 7));
+    assert_eq!(ppc_te_word_bounds(text, 3), (3, 4));
+    for offset in 4..7 {
+        assert_eq!(ppc_te_word_bounds(text, offset), (4, 7));
+    }
+    assert_eq!(ppc_te_word_bounds(b"a\xCA\xCA b", 0), (0, 3));
+    assert_eq!(ppc_te_word_bounds(b"a  b", 1), (1, 3));
     assert_eq!(ppc_te_word_bounds(b"a-\xCA", 0), (0, 1));
+}
+
+#[test]
+fn ppc_te_word_bounds_include_leading_nonbreaking_spaces() {
+    // Mac OS 8.1 Find File selects the leading gap with the first word.
+    for text in [b"\xCAab".as_slice(), b"\xCA\xCAab", b"\xCA1"] {
+        for offset in 0..text.len() {
+            assert_eq!(ppc_te_word_bounds(text, offset), (0, text.len()));
+        }
+    }
+    assert_eq!(ppc_te_word_bounds(b"\xCAa b", 0), (0, 2));
+    assert_eq!(ppc_te_word_bounds(b" ab", 0), (0, 1));
+    assert_eq!(ppc_te_word_bounds(b"\xCA b", 0), (0, 2));
+}
+
+#[test]
+fn ppc_te_word_bounds_include_trailing_nonbreaking_spaces() {
+    for text in [b"ab\xCA".as_slice(), b"ab\xCA\xCA", b"!\xCA"] {
+        for offset in 0..text.len() {
+            assert_eq!(ppc_te_word_bounds(text, offset), (0, text.len()));
+        }
+    }
+    assert_eq!(ppc_te_word_bounds(b"x ab\xCA", 4), (2, 5));
+    assert_eq!(ppc_te_word_bounds(b"ab ", 2), (2, 3));
+    assert_eq!(ppc_te_word_bounds(b"ab\xCA ", 0), (0, 3));
+    assert_eq!(ppc_te_word_bounds(b"ab \xCA", 3), (2, 4));
 }
 
 #[test]
@@ -2442,13 +2521,12 @@ fn ppc_te_word_bounds_join_words_across_embedded_nonbreaking_spaces() {
         }
     }
     assert_eq!(ppc_te_word_bounds(b"a c", 1), (1, 2));
-    assert_eq!(ppc_te_word_bounds(b"a\xCA", 1), (1, 2));
-    assert_eq!(ppc_te_word_bounds(b"\xCAc", 0), (0, 1));
+    assert_eq!(ppc_te_word_bounds(b"a\xCA", 1), (0, 2));
 }
 
 #[test]
 fn ppc_te_word_bounds_include_ascii_punctuation_after_a_nonbreaking_space() {
-    for mark in *br#":;!?&*@=#()+"_[]{}<>^|\"# {
+    for mark in *br#"`~:;!?&*@=#()+"_[]{}<>^|\"# {
         for (left, right) in [(b'a', b'b'), (b'1', b'2')] {
             let text = [left, 0xCA, mark, right];
             for offset in 0..3 {
@@ -2541,6 +2619,46 @@ fn ppc_te_word_bounds_include_a_connector_after_a_nonbreaking_space() {
 }
 
 #[test]
+fn ppc_te_word_bounds_start_a_new_word_at_punctuation_before_a_nonbreaking_space() {
+    for text in [b"a.\xCAb".as_slice(), b"a-\xCAb", b"a!\xCA\xCAb"] {
+        assert_eq!(ppc_te_word_bounds(text, 0), (0, 1));
+        for offset in 1..text.len() {
+            assert_eq!(ppc_te_word_bounds(text, offset), (1, text.len()));
+        }
+    }
+    assert_eq!(ppc_te_word_bounds(b"a. b", 3), (3, 4));
+}
+
+#[test]
+fn ppc_te_word_bounds_join_leading_punctuation_across_nonbreaking_spaces() {
+    for text in [b"!\xCAb".as_slice(), b"!\xCA\xCAb", b"-\xCAb"] {
+        for offset in 0..text.len() {
+            assert_eq!(ppc_te_word_bounds(text, offset), (0, text.len()));
+        }
+    }
+    assert_eq!(ppc_te_word_bounds(b"a !\xCAb", 4), (2, 5));
+    assert_eq!(ppc_te_word_bounds(b"! b", 0), (0, 1));
+    assert_eq!(ppc_te_word_bounds(b"!\xCA", 0), (0, 2));
+    assert_eq!(ppc_te_word_bounds(b"a!\xCAb", 0), (0, 1));
+}
+
+#[test]
+fn ppc_te_word_bounds_join_punctuation_between_nonbreaking_spaces() {
+    for text in [
+        b"a\xCA!\xCAb".as_slice(),
+        b"a\xCA-\xCAb",
+        b"a\xCA.\xCAb",
+        b"a\xCA\xCA!\xCA\xCAb",
+    ] {
+        for offset in 0..text.len() {
+            assert_eq!(ppc_te_word_bounds(text, offset), (0, text.len()));
+        }
+    }
+    assert_eq!(ppc_te_word_bounds(b"a\xCA! b", 0), (0, 3));
+    assert_eq!(ppc_te_word_bounds(b"a ! b", 2), (2, 3));
+}
+
+#[test]
 fn ppc_te_word_bounds_join_runs_of_embedded_nonbreaking_spaces() {
     for text in [b"a\xCA\xCAb".as_slice(), b"1\xCA\xCA\xCA2", b"1%\xCA\xCA$2"] {
         for offset in 0..text.len() {
@@ -2582,6 +2700,23 @@ fn ppc_te_word_bounds_include_spaced_numeric_signs() {
 }
 
 #[test]
+fn ppc_te_word_bounds_join_punctuation_after_spaced_numeric_suffixes() {
+    for suffix in [b'%', 0xA2, 0xE4] {
+        for mark in [b'!', b','] {
+            let text = [b'1', suffix, 0xCA, mark, b'2'];
+            for offset in 0..4 {
+                assert_eq!(ppc_te_word_bounds(&text, offset), (0, 4));
+            }
+            assert_eq!(ppc_te_word_bounds(&text, 4), (4, 5));
+
+            let spaced = [b'1', suffix, b' ', mark, b'2'];
+            assert_eq!(ppc_te_word_bounds(&spaced, 0), (0, 2));
+            assert_eq!(ppc_te_word_bounds(&spaced, 3), (3, 4));
+        }
+    }
+}
+
+#[test]
 fn ppc_te_word_bounds_join_numeric_suffixes_across_nonbreaking_spaces() {
     for suffix in [b'%', 0xA2, 0xE4] {
         let amount = [b'1', suffix, 0xCA, b'2'];
@@ -2591,7 +2726,7 @@ fn ppc_te_word_bounds_join_numeric_suffixes_across_nonbreaking_spaces() {
         let spaced = [b'1', suffix, b' ', b'2'];
         assert_eq!(ppc_te_word_bounds(&spaced, 0), (0, 2));
         assert_eq!(ppc_te_word_bounds(&spaced, 2), (2, 3));
-        assert_eq!(ppc_te_word_bounds(&[b'1', suffix, 0xCA], 1), (0, 2));
+        assert_eq!(ppc_te_word_bounds(&[b'1', suffix, 0xCA], 1), (0, 3));
         assert_eq!(ppc_te_word_bounds(&[b'a', suffix, 0xCA, b'2'], 0), (0, 1));
     }
 }
@@ -2606,19 +2741,52 @@ fn ppc_te_word_bounds_join_numeric_prefixes_across_nonbreaking_spaces() {
         let spaced = [b'1', b' ', prefix, b'2'];
         assert_eq!(ppc_te_word_bounds(&spaced, 0), (0, 1));
         assert_eq!(ppc_te_word_bounds(&spaced, 2), (2, 4));
-        assert_eq!(ppc_te_word_bounds(&[0xCA, prefix, b'2'], 2), (1, 3));
-        assert_eq!(ppc_te_word_bounds(&[b'1', 0xCA, prefix, b'a'], 0), (0, 1));
+        let leading = [0xCA, prefix, b'2'];
+        for offset in 0..leading.len() {
+            assert_eq!(ppc_te_word_bounds(&leading, offset), (0, 3));
+        }
     }
 }
 
 #[test]
-fn ppc_te_word_bounds_attach_a_spaced_dollar_unless_it_prefixes_an_amount() {
-    for offset in 0..3 {
-        assert_eq!(ppc_te_word_bounds(b"a\xCA$b", offset), (0, 3));
+fn ppc_te_word_bounds_attach_spaced_prefix_marks_unless_they_start_a_number() {
+    // Mac OS 8.1 Find File selects through the sign, leaving the next letter.
+    for sign in [b'.', b'$', 0xA3, 0xB4, 0xDB] {
+        for first in [b'a', b'1'] {
+            let text = [first, 0xCA, sign, b'b'];
+            for offset in 0..3 {
+                assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+                assert_eq!(ppc_te_word_bounds(&text[..3], offset), (0, 3));
+            }
+            assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+        }
+        for offset in 0..4 {
+            assert_eq!(
+                ppc_te_word_bounds(&[b'a', 0xCA, sign, b'2'], offset),
+                (0, 4)
+            );
+        }
+        assert_eq!(ppc_te_word_bounds(&[b'a', b' ', sign, b'b'], 2), (2, 3));
     }
-    assert_eq!(ppc_te_word_bounds(b"a\xCA$b", 3), (3, 4));
-    for offset in 0..4 {
-        assert_eq!(ppc_te_word_bounds(b"a\xCA$2", offset), (0, 4));
+}
+
+#[test]
+fn ppc_te_word_bounds_include_symbols_after_nonbreaking_space() {
+    // Mac OS 8.1 Find File selects through the symbol but stops before b.
+    // Cover spacing accents, degree, florin, single guillemets and the Apple
+    // symbol alongside the other non-prefix MacRoman separators.
+    for mark in [
+        0xA0, 0xA1, 0xA4, 0xA5, 0xA6, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xB0, 0xB1, 0xB2, 0xB3,
+        0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5,
+        0xC6, 0xC7, 0xC8, 0xC9, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD6, 0xD7, 0xDA, 0xDC, 0xDD, 0xE0,
+        0xE1, 0xE2, 0xE3, 0xF0,
+    ] {
+        let text = [b'a', 0xCA, mark, b'b'];
+        for offset in 0..3 {
+            assert_eq!(ppc_te_word_bounds(&text, offset), (0, 3));
+        }
+        assert_eq!(ppc_te_word_bounds(&text, 3), (3, 4));
+        assert_eq!(ppc_te_word_bounds(&[b'a', b' ', mark, b'b'], 0), (0, 1));
+        assert_eq!(ppc_te_word_bounds(&[b'a', mark, b'b'], 1), (1, 2));
     }
-    assert_eq!(ppc_te_word_bounds(b"a $b", 2), (2, 3));
 }

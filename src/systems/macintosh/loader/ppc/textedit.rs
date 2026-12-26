@@ -1303,14 +1303,14 @@ pub(super) fn ppc_measure_text(
     text_font: i16,
     text_size: i16,
     text_face: u8,
-    char_extra: i16,
+    extra: PpcTextExtra,
 ) {
     if count < 0 || char_locs_ptr == 0 {
         return;
     }
     let count = count as u32;
     let mut width = 0i16;
-    let mut nonspaces = 0i32;
+    let (mut spaces, mut nonspaces) = (0i32, 0i32);
     let mut previous_extra = 0i32;
     let _ = memory.write_u16_be(char_locs_ptr, 0);
     for index in 0..count {
@@ -1321,12 +1321,13 @@ pub(super) fn ppc_measure_text(
             text_face,
             &[byte],
         ));
+        spaces += i32::from(byte == b' ');
         nonspaces += i32::from(byte != b' ');
-        let extra = ppc_char_extra_pixels(char_extra, text_size, nonspaces);
+        let extra_width = extra.pixels(text_size, spaces, nonspaces);
         width = width.saturating_add(
-            (extra - previous_extra).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            (extra_width - previous_extra).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
         );
-        previous_extra = extra;
+        previous_extra = extra_width;
         let _ = memory.write_u16_be(
             char_locs_ptr.saturating_add((index + 1).saturating_mul(2)),
             width as u16,
@@ -1405,6 +1406,11 @@ pub(super) fn ppc_te_replace_selection(
     let Some(mut buffer) = ppc_te_edit_buffer(memory, handles, te_handle) else {
         return PPC_NIL_HANDLE_ERR;
     };
+    // An empty paste at the caret must preserve the previous click time.
+    // With a selection, the same paste still deletes the selected text.
+    if inserted.is_empty() && buffer.selection().is_empty() {
+        return PPC_NO_ERR;
+    }
     buffer.replace_selection(inserted);
     ppc_te_commit_edit_buffer(
         allocator,
@@ -1560,6 +1566,15 @@ pub(super) fn ppc_te_key(
     let Some(mut buffer) = ppc_te_edit_buffer(memory, handles, te_handle) else {
         return PPC_NIL_HANDLE_ERR;
     };
+    // A deletion at the corresponding boundary leaves the text unchanged.
+    // Reinstalling it would discard the first click of a double-click.
+    let selection = buffer.selection();
+    if selection.is_empty()
+        && ((key == 0x08 && selection.start == 0)
+            || (key == 0x7f && selection.end == buffer.text().len()))
+    {
+        return PPC_NO_ERR;
+    }
     if key == 0x7f {
         buffer.delete_forward();
     } else {
@@ -1725,17 +1740,37 @@ pub(super) fn ppc_te_hit_test(
     Some((visible_end, visible_end))
 }
 
+pub(super) fn ppc_te_record_word_bounds(
+    memory: &mut PpcSectionMem,
+    handle: u32,
+    ptr: u32,
+    text: &[u8],
+    offset: usize,
+) -> (usize, usize) {
+    let literal_lf = ppc_te_literal_lf(memory, handle, ptr, text);
+    ppc_te_word_bounds_with_lf(text, offset, literal_lf)
+}
+
+#[cfg(test)]
 pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
+    ppc_te_word_bounds_with_lf(text, offset, false)
+}
+
+pub(super) fn ppc_te_word_bounds_with_lf(
+    text: &[u8],
+    offset: usize,
+    literal_lf: bool,
+) -> (usize, usize) {
     let mut word_start = offset.min(text.len().saturating_sub(1));
     let mut word_end = word_start;
     let is_space = |b: u8| matches!(b, b' ' | 0xCA); // MacRoman nonbreaking space
     // Roman TextEdit joins hyphenated letters, but splits numeric ranges
     // and repeated hyphens. Keep accented MacRoman letters eligible.
-    // Spacing acute and diaeresis (0xAB, 0xAC) also split words.
+    // A literal Forward Delete byte in stored text splits words like punctuation.
     let macroman_separator = |b: u8| {
         matches!(
             b,
-            0xA0..=0xA6 | 0xA8..=0xAD | 0xB0..=0xBD | 0xC0..=0xC9
+            0x7F | 0xA0..=0xA6 | 0xA8..=0xAD | 0xB0..=0xBD | 0xC0..=0xC9
                 | 0xD0..=0xD7 | 0xDA..=0xDD | 0xE0..=0xE4 | 0xF0
         )
     };
@@ -1743,29 +1778,27 @@ pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
         b.is_ascii_alphabetic() || (!b.is_ascii() && !is_space(b) && !macroman_separator(b))
     };
     // MacRoman £, ¥ and the currency sign (0xDB) prefix amounts like $.
+    let prefix_mark = |b: u8| matches!(b, b'.' | b'$' | 0xA3 | 0xB4 | 0xDB);
     let prefix = |i: usize| {
-        matches!(text.get(i), Some(b'.' | b'$' | 0xA3 | 0xB4 | 0xDB))
+        text.get(i).copied().is_some_and(prefix_mark)
             && text.get(i + 1).is_some_and(u8::is_ascii_digit)
     };
     let numeric_sign = |b: u8| matches!(b, b'%' | 0xA2 | 0xE4);
-    let spaced_mark = |b: u8| {
-        numeric_sign(b)
-            || matches!(b, 0xD5 | 0xDA)
-            || br#",/-':;!?&*@=#()+"_[]{}<>^|\"#.contains(&b)
-    };
     let suffix = |i: usize| {
         i > 0 && text.get(i).copied().is_some_and(numeric_sign) && text[i - 1].is_ascii_digit()
     };
-    // A nonbreaking space can bind punctuation to the word on its left.
-    // The gap classifier checks the character before the run of spaces.
+    // Visible control glyphs bind like punctuation on either side of
+    // Option-Space. Control-J is a glyph only in single-line fields.
+    let punctuation = |b: u8| {
+        b.is_ascii_punctuation()
+            || macroman_separator(b)
+            || (matches!(b, 0x01..=0x08 | 0x0A..=0x1F) && !is_break(b, literal_lf))
+    };
     let trailing_mark = |i: usize| {
         i > 0
             && text[i - 1] == 0xCA
-            && match text.get(i) {
-                Some(&b) if spaced_mark(b) => true,
-                Some(b'.' | b'$') => text.get(i + 1).copied().is_some_and(letter),
-                _ => false,
-            }
+            && text.get(i).copied().is_some_and(punctuation)
+            && !prefix(i)
     };
     // Roman TextEdit keeps an embedded nonbreaking space inside a word.
     // Use the same boundary for clicks on the gap and scans from either side.
@@ -1788,18 +1821,21 @@ pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
             while text.get(end) == Some(&0xCA) {
                 end += 1;
             }
-            let binds_mark = start > 0
-                && trailing_mark(end)
-                && if spaced_mark(text[end]) {
-                    word_char(text[start - 1])
-                } else {
-                    letter(text[start - 1])
-                };
-            let breaks = start == 0
-                || !(word_char(text[start - 1]) || suffix(start - 1))
-                || !(text.get(end).copied().is_some_and(word_char)
-                    || prefix(end)
-                    || binds_mark);
+            // Beside a regular space, keep the run with the word on
+            // its other side. Standalone whitespace still groups together.
+            let left_space = start > 0 && text[start - 1] == b' ';
+            let right_space = text.get(end) == Some(&b' ');
+            let joins_left =
+                start > 0 && (word_char(text[start - 1]) || punctuation(text[start - 1]));
+            let joins_right =
+                text.get(end).copied().is_some_and(word_char) || prefix(end) || trailing_mark(end);
+            let breaks = if left_space {
+                !joins_right
+            } else if right_space {
+                !joins_left
+            } else {
+                (start > 0 && !joins_left) || (end < text.len() && !joins_right)
+            };
             last_gap = (start, end, breaks);
             breaks
         }
@@ -1818,12 +1854,12 @@ pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
         word_start -= 1;
     }
     let mut is_separator = |i: usize| match text[i] {
-        // A direct hit on a control glyph selects that byte, just as
-        // scans from adjacent words stop at it.
-        0x00..=0x1F => true,
         // A numeric prefix following an embedded nonbreaking space
         // belongs to the same word even when scanning from the left.
         _ if i > 0 && text[i - 1] == 0xCA && prefix(i) => space_break(i - 1),
+        // A mark already attached to the left can join the next word.
+        _ if trailing_mark(i) && text.get(i + 1) == Some(&0xCA) => space_break(i + 1),
+        0x00..=0x20 => true,
         // Periods and both forms of apostrophe join like neighbors only.
         b'.' | b'\'' | 0xD5 => {
             if i == 0 || i + 1 == text.len() {
@@ -1850,7 +1886,16 @@ pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
     // Roman TextEdit attaches these marks on one side only. Start a
     // click on the mark at its digit, then include the mark after scanning
     // so it still separates adjacent words ("a$12", "12%34").
-    if prefix(word_start) {
+    // In "a.<NBSP>b" the period starts the second word. Keep it a
+    // separator when scanning from the left, just like a numeric prefix.
+    let starts_word = |i: usize| {
+        prefix(i)
+            || (text.get(i + 1) == Some(&0xCA)
+                && punctuation(text[i])
+                && !suffix(i)
+                && !trailing_mark(i))
+    };
+    if starts_word(word_start) {
         word_start += 1;
     } else if suffix(word_start) {
         word_start -= 1;
@@ -1858,13 +1903,13 @@ pub(super) fn ppc_te_word_bounds(text: &[u8], offset: usize) -> (usize, usize) {
         return (word_start, word_start + 1);
     }
     word_end = word_start;
-    while word_start > 0 && text[word_start - 1] > b' ' && !is_separator(word_start - 1) {
+    while word_start > 0 && !is_separator(word_start - 1) {
         word_start -= 1;
     }
-    if word_start > 0 && prefix(word_start - 1) {
+    if word_start > 0 && starts_word(word_start - 1) {
         word_start -= 1;
     }
-    while word_end < text.len() && text[word_end] > b' ' && !is_separator(word_end) {
+    while word_end < text.len() && !is_separator(word_end) {
         word_end += 1;
     }
     if suffix(word_end) || trailing_mark(word_end) {
@@ -1898,13 +1943,32 @@ pub(super) fn ppc_te_click(
     let double_time = memory
         .read_u32_be(crate::memory::globals::addr::DOUBLE_TIME)
         .unwrap_or(PPC_DEFAULT_DOUBLE_TIME_TICKS);
-    // Shift extends from the anchor even on a rapid second press.
-    let is_double = !extend
-        && previous_time != 0
+    let repeated = previous_time != 0
         && previous_offset == offset as u16
         && tick_count.wrapping_sub(previous_time) <= double_time;
-    let (selection_start, selection_end, anchor) = if is_double && !text.is_empty() {
-        let (start, end) = ppc_te_word_bounds(&text, glyph);
+    // A prompt Shift-click can continue a whole-word selection, but
+    // must not turn a lone insertion point into a selected word.
+    let word = (repeated && !text.is_empty())
+        .then(|| ppc_te_record_word_bounds(memory, te_handle, te_ptr, &text, glyph))
+        .and_then(|(start, end)| {
+            if !extend {
+                return Some((start, end));
+            }
+            if !matches!(mode, PpcCaretMode::Dialog) {
+                return None;
+            }
+            // A word drag can extend past the clicked word in either direction.
+            // Keep the selection's left edge and snap back to the word end.
+            let left = usize::from(memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET)?);
+            let right = usize::from(memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET)?);
+            // At the first caret, only an exact word selection can resume
+            // word tracking. A wider selection uses ordinary Shift-click.
+            if offset == start {
+                return ((left, right) == (start, end)).then_some((start, end));
+            }
+            (left <= start && start < end && end <= right).then_some((left, end))
+        });
+    let (selection_start, selection_end, anchor) = if let Some((start, end)) = word {
         (start, end, (start, end))
     } else if extend {
         let old_start = usize::from(
@@ -1917,15 +1981,22 @@ pub(super) fn ppc_te_click(
                 .read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET)
                 .unwrap_or(0),
         );
-        // A repeated Shift-click moves the same edge as Shift-arrows.
-        // Ignore stale direction if the guest changed the field or selection.
+        // Mac OS 8.1 single-line dialogs anchor each new Shift-click
+        // from the sorted selection, even after a right-to-left drag.
+        // Multiline fields keep the moving edge used by Shift-arrows.
+        let previous = previous.filter(|_| {
+            !matches!(mode, PpcCaretMode::Dialog)
+                || memory.read_u16_be(te_ptr + PPC_TE_N_LINES_OFFSET).is_some_and(|n| n > 1)
+        });
         let fixed = match previous {
             Some((handle, a, f)) if handle == te_handle
                 && (usize::from(a.min(f)), usize::from(a.max(f))) == (old_start, old_end) =>
             {
                 usize::from(a)
             }
-            _ if offset < old_start => old_end,
+            // With no tracked direction, Shift-clicking the start of a
+            // selected word keeps its far edge anchored (Mac OS 8.1).
+            _ if offset <= old_start => old_end,
             _ => old_start,
         };
         (fixed.min(offset), fixed.max(offset), (fixed, fixed))
@@ -1933,7 +2004,7 @@ pub(super) fn ppc_te_click(
         (offset, offset, (offset, offset))
     };
     if let Some(direction) = direction {
-        *direction = extend.then_some((te_handle, anchor.0 as u16, offset as u16));
+        *direction = (extend && word.is_none()).then_some((te_handle, anchor.0 as u16, offset as u16));
     }
     let _ = memory.write_u16_be(
         te_ptr + PPC_TE_SEL_START_OFFSET,
@@ -1947,6 +2018,10 @@ pub(super) fn ppc_te_click(
     let _ = memory.write_u16_be(te_ptr + PPC_TE_SEL_POINT_OFFSET + 2, h as u16);
     let _ = memory.write_u16_be(te_ptr + PPC_TE_CLICK_LOC_OFFSET, offset as u16);
     let _ = memory.write_u32_be(te_ptr + PPC_TE_CLICK_TIME_OFFSET, tick_count);
+    if matches!(mode, PpcCaretMode::Dialog) {
+        let (_, state) = crate::text_edit::restarted_caret(tick_count);
+        let _ = memory.write_u16_be(te_ptr + PPC_TE_CARET_STATE_OFFSET, state);
+    }
     let _ = memory.write_u32_be(te_ptr + PPC_TE_CARET_TIME_OFFSET, tick_count);
     Some((
         anchor.0.min(i16::MAX as usize) as u16,
@@ -2606,7 +2681,7 @@ pub(super) fn ppc_te_draw(
     };
     let port = memory
         .read_u32_be(te_ptr + PPC_TE_IN_PORT_OFFSET)
-        .filter(|port| *port != 0 && gworlds.iter().any(|g| g.port == *port))
+        .filter(|port| *port != 0 && ppc_port_is_open(gworlds, *port))
         .unwrap_or(fallback_port);
     let explicit_index = (!styled)
         .then(|| fore_indices.get(&port).copied())

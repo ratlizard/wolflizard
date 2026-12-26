@@ -5207,6 +5207,10 @@ impl super::TrapDispatcher {
             (0, text.len())
         };
         let caret = match (command, key) {
+            // Mac OS 8.1 ModalDialog steps past the selected edge.
+            // The shared TEKey handler only collapses to that edge.
+            (false, 0x1C) => start.min(end).min(text.len()).saturating_sub(1),
+            (false, 0x1D) => start.max(end).saturating_add(1).min(text.len()),
             (false, 0x1E) => 0,
             (false, 0x1F) => text.len(),
             _ => {
@@ -5429,11 +5433,20 @@ impl super::TrapDispatcher {
         );
     }
 
+    fn modal_literal_control(byte: u8) -> bool {
+        matches!(byte, 0x01 | 0x02 | 0x04..=0x07 | 0x0A..=0x0C | 0x0E..=0x1A)
+    }
+
     fn modal_word_bounds(&self, bus: &MacMemoryBus, handle: u32, pos: usize) -> (u16, u16) {
         let text = Self::te_text_bytes(bus, handle);
         // A click past the text hits the end caret. For a double-click,
         // Roman TextEdit selects the word containing the last character.
         let pos = pos.min(text.len().saturating_sub(1));
+        // Roman ModalDialog displays literal control bytes as individual
+        // glyphs. The shared word finder returns an empty range at a break.
+        if text.get(pos).copied().is_some_and(Self::modal_literal_control) {
+            return (pos as u16, (pos + 1) as u16);
+        }
         // Classic TextEdit selects a contiguous run of spaces as one word.
         if text.get(pos) == Some(&b' ') {
             let mut start = pos;
@@ -5548,7 +5561,7 @@ impl super::TrapDispatcher {
         is_double
     }
 
-    /// Return the drag anchor and, for word selection, the original word end.
+    /// Return the drag anchor and, for word selection, the opposite word boundary.
     fn activate_dialog_edit_item<C: CpuOps>(
         &mut self,
         bus: &mut MacMemoryBus,
@@ -5591,15 +5604,33 @@ impl super::TrapDispatcher {
             // time still count toward the next ordinary double-click.
             let (when, extend, allow_word) = match selection {
                 EditSelection::Click(when) => (when, false, true),
-                EditSelection::Extend(when) => (when, true, false),
+                EditSelection::Extend(when) => (when, true, true),
                 EditSelection::Caret(when) => (when, false, false),
             };
-            let word = self.modal_edit_click_is_double(bus, ModalEditClick {
+            let repeated = self.modal_edit_click_is_double(bus, ModalEditClick {
                 dialog: dialog_ptr,
                 item: edit_item,
                 caret,
                 when,
-            }) && allow_word;
+            });
+            // A rapid Shift-click continues a selected word on Mac OS 8.1,
+            // but must not promote a lone caret or partial selection to a word.
+            let word = (repeated && allow_word).then(|| {
+                let glyph = self.te_hit_test(bus, text_handle, point, TextHit::Glyph);
+                self.modal_word_bounds(bus, text_handle, glyph as usize)
+            }).and_then(|(start, end)| {
+                if !extend {
+                    return Some((start, end));
+                }
+                let left = bus.read_word(te_ptr + Self::TE_SEL_START_OFFSET);
+                let right = bus.read_word(te_ptr + Self::TE_SEL_END_OFFSET);
+                // Mac OS 8.1 Find File keeps word tracking at the first
+                // caret only when the selection is exactly this word.
+                if caret == start as i16 && (left, right) != (start, end) {
+                    return None;
+                }
+                (left <= start && start < end && end <= right).then_some((left, end))
+            });
             // As in TEClick, Shift keeps the opposite end of the selection fixed.
             let anchor = if extend {
                 let start = bus.read_word(te_ptr + Self::TE_SEL_START_OFFSET) as i16;
@@ -5612,12 +5643,14 @@ impl super::TrapDispatcher {
             } else {
                 caret
             };
-            if word {
-                let glyph = self.te_hit_test(bus, text_handle, point, TextHit::Glyph);
-                let (start, end) = self.modal_word_bounds(bus, text_handle, glyph as usize);
+            if let Some((start, end)) = word {
                 item.sel_start = start as i16;
                 item.sel_end = end as i16;
-                drag_anchor = Some((item.sel_start, Some(item.sel_end)));
+                drag_anchor = if extend && anchor == item.sel_end {
+                    Some((item.sel_end, Some(item.sel_start)))
+                } else {
+                    Some((item.sel_start, Some(item.sel_end)))
+                };
             } else {
                 item.sel_start = caret.min(anchor);
                 item.sel_end = caret.max(anchor);
@@ -11885,18 +11918,21 @@ impl super::TrapDispatcher {
                 }
             }
             let end = self.te_hit_test(bus, handle, point, TextHit::DialogCaret);
-            // Keep the original word selected even when reversing direction.
-            let (start, end) = if let Some(word_end) = drag.word_end {
-                // The moving caret is exclusive on the right. Expand the
-                // character inside the drag, including a run of spaces.
-                if end > word_end {
+            let (start, end) = if let Some(other) = drag.other_word_edge {
+                let start = drag.anchor.min(other);
+                let stop = drag.anchor.max(other);
+                // Shift fixes one edge. Ordinary double-click drags retain
+                // the entire original word on either side.
+                if drag.extend && end == drag.anchor {
+                    (end, end)
+                } else if end > stop {
                     let (_, right) = self.modal_word_bounds(bus, handle, (end - 1) as usize);
                     (drag.anchor, end.max(right as i16))
-                } else if end < drag.anchor {
+                } else if end < start {
                     let (left, _) = self.modal_word_bounds(bus, handle, end as usize);
-                    (left as i16, word_end)
+                    (left as i16, if drag.extend { drag.anchor } else { stop })
                 } else {
-                    (drag.anchor, word_end)
+                    (start, stop)
                 }
             } else {
                 (drag.anchor.min(end), drag.anchor.max(end))
@@ -11914,6 +11950,78 @@ impl super::TrapDispatcher {
         }
         if drag.release.is_none() {
             self.modal_edit_drag = Some(drag);
+        }
+    }
+
+    // None retains the trap. A completed click returns whether it was accepted.
+    fn track_dialog_select_control(
+        &mut self,
+        bus: &mut MacMemoryBus,
+        dialog_ptr: u32,
+        item_no: i16,
+        item: &DialogItem,
+        bounds: (i16, i16, i16, i16),
+        start: (i16, i16),
+    ) -> Option<bool> {
+        let kind = dialog_item_base_type(item.item_type);
+        self.cancel_app_owned_modal_dialog_button_tracking(bus, dialog_ptr);
+        if !self.dialog_control_visible(bus, dialog_ptr, item_no)
+            || self.dialog_control_inactive(bus, dialog_ptr, item_no)
+        {
+            return Some(false);
+        }
+        let rect = self
+            .dialog_control_handle_for_item(dialog_ptr, item_no)
+            .map(|handle| bus.read_long(handle))
+            .filter(|ptr| *ptr != 0)
+            .map(|ptr| {
+                (
+                    bus.read_word(ptr + 8) as i16,
+                    bus.read_word(ptr + 10) as i16,
+                    bus.read_word(ptr + 12) as i16,
+                    bus.read_word(ptr + 14) as i16,
+                )
+            })
+            .unwrap_or(item.rect);
+        let screen = Self::dialog_item_screen_rect(bounds, rect);
+        let (pressed, (v, h)) = self.dialog_press_sample(start);
+        let inside = v >= screen.0 && v < screen.2 && h >= screen.1 && h < screen.3;
+        let armed = pressed && inside;
+        if self.dialog_select_highlight.unwrap_or(false) != armed {
+            if kind == DIALOG_ITEM_BUTTON {
+                self.draw_dialog_button_highlight_state(bus, screen, &item.text, false, armed);
+            } else {
+                self.draw_dialog_choice_tracking(
+                    bus,
+                    screen,
+                    kind == DIALOG_ITEM_RADIO,
+                    (dialog_ptr, item_no),
+                    armed,
+                );
+            }
+        }
+        if pressed {
+            self.dialog_select_highlight = Some(armed);
+            return None;
+        }
+        self.consume_dialog_mouse_up();
+        Some(inside)
+    }
+
+    fn dialog_press_sample(&self, start: (i16, i16)) -> (bool, (i16, i16)) {
+        // A queued release wins over subsequent movement or a second press.
+        if let Some(up) = self.event_queue.iter()
+            .find(|event| matches!(event.what, 1 | 2))
+            .filter(|event| event.what == 2)
+        {
+            return (false, (up.where_v, up.where_h));
+        }
+        let down = self.input_state.mouse_button_pressed();
+        if down || self.dialog_select_highlight.is_some() {
+            (down, self.input_state.mouse_position())
+        } else {
+            // A synthesized mouseDown may have no physical input stream.
+            (false, start)
         }
     }
 
@@ -12062,25 +12170,15 @@ impl super::TrapDispatcher {
         else {
             return 0;
         };
-        let (top, left, bottom, right) = popup.dropdown_rect;
-        if mouse_x < left || mouse_x >= right || mouse_y < top || mouse_y >= bottom {
-            return 0;
-        }
         let Some(menu) = self.menus.get(popup.active_menu) else {
             return 0;
         };
-        let mut item_top = top + 1;
-        for (item_idx, item) in menu.items.iter().enumerate() {
-            let item_bottom = item_top + self.menu_item_height(bus, item);
-            if mouse_y >= item_top && mouse_y < item_bottom {
-                if item.text == "-" || !item.enabled {
-                    return 0;
-                }
-                return item_idx as i16 + 1;
-            }
-            item_top = item_bottom;
-        }
-        0
+        // draw_menu_dropdown starts the first dialog row at the dropdown top.
+        self.menu_rows(bus, &menu.items).tracking_item_at_point(
+            popup.dropdown_rect,
+            popup.dropdown_rect.0,
+            (mouse_y, mouse_x),
+        )
     }
 
     fn handle_dialog_popup_tracking<C: CpuOps>(&mut self, cpu: &mut C, bus: &mut MacMemoryBus) {
@@ -12974,7 +13072,7 @@ impl super::TrapDispatcher {
                             }
                         };
 
-                        let action = crate::dialog_manager::evaluate_dialog_select(
+                        let mut action = crate::dialog_manager::evaluate_dialog_select(
                             what,
                             message,
                             where_v,
@@ -13000,6 +13098,21 @@ impl super::TrapDispatcher {
                             },
                         );
 
+                        // MTE 6-139..6-141. Retain the Pascal frame until TrackControl
+                        // finishes. The application owns the value of a checkbox or radio.
+                        if let crate::dialog_manager::DialogSelectAction::ItemHit { item_no, .. } = action {
+                            let item = &items[(item_no - 1) as usize];
+                            let kind = dialog_item_base_type(item.item_type);
+                            if matches!(kind, DIALOG_ITEM_BUTTON | DIALOG_ITEM_CHECKBOX | DIALOG_ITEM_RADIO) {
+                                match self.track_dialog_select_control(
+                                    bus, dialog_ptr, item_no, item, bounds, (where_v, where_h),
+                                ) {
+                                    None => return Some(Ok(())),
+                                    Some(false) => action = crate::dialog_manager::DialogSelectAction::NoAction,
+                                    Some(true) => {}
+                                }
+                            }
+                        }
                         if action.should_set_dialog_ptr() && params.has_dialog_out() {
                             bus.write_long(params.dialog_out_ptr(), dialog_ptr);
                         }
@@ -13212,6 +13325,7 @@ impl super::TrapDispatcher {
                         what, message, where_v, where_h, self.front_window
                     );
                 }
+                self.dialog_select_highlight = None;
                 self.record_dialog_input_trace(
                     "A980",
                     event_ptr,
@@ -14222,11 +14336,6 @@ impl super::TrapDispatcher {
                             e.where_v = self.input_state.mouse_position().0;
                             e.where_h = self.input_state.mouse_position().1;
                         }
-                        // Roman TextEdit compares mouseDown offsets and times even
-                        // when a key edits the text or moves the caret in between.
-                        if e.what == 1 && e.modifiers & 0x0200 != 0 {
-                            self.modal_edit_click = None;
-                        }
                         match e.what {
                             // updateEvt — re-snapshot rendered_pixels.
                             // Redraw HLE popup controls first, since the game
@@ -14436,12 +14545,13 @@ impl super::TrapDispatcher {
                                                 self.dialog_saved_pixels
                                                     .insert(saved_dialog_ptr, saved.saved_pixels);
                                                 self.consume_or_retain_dialog_mouse_up(&e);
-                                                if let Some((anchor, word_end)) = drag_anchor.filter(|_| self.pending_modal_dialog_mouse_up) {
+                                                if let Some((anchor, other_word_edge)) = drag_anchor.filter(|_| self.pending_modal_dialog_mouse_up) {
                                                     self.modal_edit_drag = Some(super::dispatch::ModalEditDrag {
                                                         dialog: dialog_ptr,
                                                         item: hit,
                                                         anchor,
-                                                        word_end,
+                                                        other_word_edge,
+                                                        extend,
                                                         last: (e.where_v, e.where_h),
                                                         release: None,
                                                     });
@@ -14507,7 +14617,7 @@ impl super::TrapDispatcher {
                                                         tracking, hit, item,
                                                     )
                                                 },
-                                            ) && self.input_state.mouse_button_pressed() =>
+                                            ) =>
                                             {
                                                 self.flush_and_persist_modal_dialog_tracking(bus);
                                                 if item_hit_ptr != 0 {
@@ -14641,9 +14751,10 @@ impl super::TrapDispatcher {
                                     crate::dialog_manager::DialogFilterDecision::Unhandled => {
                                         let char_code = (e.message & 0xFF) as u8;
                                         let key_code = ((e.message >> 8) & 0xFF) as u8;
-                                        // Mac OS 8.1 inserts literal control bytes, including Control-J (0x0A).
-                                        // Keep function-key events (0x10) out of the field.
-                                        if matches!(char_code, 0x01 | 0x02 | 0x04..=0x08 | 0x0A..=0x0C | 0x0E | 0x0F | 0x11..=0x1A | 0x1C | 0x1D)
+                                        // Mac OS 8.1 inserts 0x10 from Control-P or an
+                                        // unhandled function key as a down arrow.
+                                        if Self::modal_literal_control(char_code)
+                                            || matches!(char_code, 0x08 | 0x1C | 0x1D)
                                             || (matches!(char_code, 0x1E | 0x1F)
                                                 && self.modal_edit_is_single_line())
                                             || char_code >= 0x20

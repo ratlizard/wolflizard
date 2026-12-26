@@ -327,10 +327,30 @@ impl super::TrapDispatcher {
         tracking.outline_saved_pixels.clear();
         tracking.outline_rect = next_outline;
         if next_outline.is_some() {
-            tracking.outline_saved_pixels = Self::region_drag_outline_strips(tracking)
-                .into_iter()
-                .filter_map(|strip| self.save_screen_rect_pixels(bus, strip))
-                .collect();
+            // System 7 WindowMgr.a DrawDraggedRgn uses PaintRgn in the
+            // caller's port. Clip the finished frame, not its bounding box.
+            let (_, _, width, height, _) = self.get_screen_params();
+            let (top, left) = tracking.port_bounds_origin;
+            let clip = Self::drawpicture_current_port_pixel_clip(
+                bus,
+                *self.current_port,
+                top,
+                left,
+                width as u16,
+                height as u16,
+            );
+            for (t, l, b, r) in Self::region_drag_outline_strips(tracking) {
+                for y in t.max(0)..b.min(height) {
+                    for (start, end) in
+                        super::pict::dst_clip_row_spans(clip.as_ref(), y.into(), l.into(), r.into())
+                    {
+                        let span = (y, start as i16, y + 1, end as i16);
+                        if let Some(saved) = self.save_screen_rect_pixels(bus, span) {
+                            tracking.outline_saved_pixels.push(saved);
+                        }
+                    }
+                }
+            }
             self.draw_region_drag_outline(bus, tracking);
         }
     }
@@ -366,33 +386,15 @@ impl super::TrapDispatcher {
         bus: &mut MacMemoryBus,
         tracking: &super::dispatch::RegionTrackingState,
     ) {
-        let Some(rect) = tracking.outline_rect else {
-            return;
-        };
-        if tracking.outline_runs.is_none() {
-            self.draw_drag_outline_pattern(bus, rect, tracking.outline_pattern);
-            return;
-        }
-        let (screen_base, row_bytes, screen_width, screen_height, pixel_size) =
-            self.get_screen_params();
-        let pattern = tracking.outline_pattern;
-        for (top, left, _, right) in Self::region_drag_outline_strips(tracking) {
-            for x in left..right {
-                Self::fb_set_pixel(
-                    bus,
-                    screen_base,
-                    row_bytes,
-                    pixel_size,
-                    screen_width,
-                    screen_height,
-                    x,
-                    top,
-                    (pattern[(top as i32).rem_euclid(8) as usize]
-                        & (0x80 >> (x as i32).rem_euclid(8)))
-                        != 0,
-                );
-            }
-        }
+        self.invert_drag_strips(
+            bus,
+            tracking
+                .outline_saved_pixels
+                .iter()
+                .map(|&(y, x, w, h, _)| (y, x, y + h, x + w))
+                .collect(),
+            tracking.outline_pattern,
+        );
     }
 
     /// The frame DragTheRgn drags for a non-rectangular region.
@@ -2112,6 +2114,13 @@ impl super::TrapDispatcher {
         self.window_manager_port_geometry = Some(geometry);
         bus.write_long(port + 2, geometry.0); // portBits.baseAddr
         bus.write_word(port + 6, geometry.1); // portBits.rowBytes
+        let size = |rect: [u16; 4]| (rect[2].wrapping_sub(rect[0]), rect[3].wrapping_sub(rect[1]));
+        let current = [0, 2, 4, 6].map(|offset| bus.read_word(port + 8 + offset));
+        // A change of depth alone leaves the screen's size, and so the
+        // port's bounds and an origin its owner set, as they are.
+        if size(current) == size(bounds) {
+            return;
+        }
         for offset in [8, 16] {
             // portBits.bounds, then portRect.
             for (index, value) in bounds.iter().enumerate() {
@@ -2344,6 +2353,10 @@ impl super::TrapDispatcher {
                 content_rect.2.saturating_add(3),
                 content_rect.3.saturating_add(3),
             ),
+            // strucRgn describes the complete window, including the part
+            // behind the menu bar (IM:I, I-278). Applications can translate
+            // this region directly with DragGrayRgn before calling MoveWindow.
+            0 | 4 | 5 | 8 | 12 => crate::window_manager::standard_window_structure_bounds(content_rect),
             _ => self.window_structure_global_rect_for_content(bus, content_rect),
         }
     }
@@ -2726,12 +2739,65 @@ impl super::TrapDispatcher {
         }
     }
 
+    // Clip the frame strips to the desktop after computing the outline.
+    // Clamping the rectangle first would invent an edge below the menu bar.
+    fn desktop_drag_strips(
+        &self,
+        bus: &MacMemoryBus,
+        rect: (i16, i16, i16, i16),
+    ) -> Vec<(i16, i16, i16, i16)> {
+        let mut strips = Self::window_drag_outline_strips(rect);
+        if !self.menu_bar_hidden {
+            let desktop_top = self.desktop_gray_region_rect(bus).0;
+            strips.retain_mut(|strip| {
+                strip.0 = strip.0.max(desktop_top);
+                strip.0 < strip.2
+            });
+        }
+        strips
+    }
+
+    fn save_and_draw_window_outline(
+        &self,
+        bus: &mut MacMemoryBus,
+        rect: (i16, i16, i16, i16),
+    ) -> Vec<(i16, i16, i16, i16, SavedPixels)> {
+        let strips = self.desktop_drag_strips(bus, rect);
+        let saved = strips
+            .iter()
+            .filter_map(|&strip| self.save_screen_rect_pixels(bus, strip))
+            .collect();
+        self.invert_drag_strips(bus, strips, Self::GRAY_DRAG_PATTERN);
+        saved
+    }
+
+    // System 7 WindowMgr.a, DragTheRgn: notPatXor inverts the destination
+    // only at clear pattern bits. DragGrayRgn supplies gray before falling
+    // through to the same code. Keep the pattern anchored to the screen.
+    fn invert_drag_strips(
+        &self,
+        bus: &mut MacMemoryBus,
+        strips: Vec<(i16, i16, i16, i16)>,
+        pattern: [u8; 8],
+    ) {
+        for (top, left, bottom, right) in strips {
+            for y in top..bottom {
+                for x in left..right {
+                    if pattern[y.rem_euclid(8) as usize] & (0x80 >> x.rem_euclid(8)) == 0 {
+                        self.invert_rect_exact(bus, y, x, y + 1, x + 1);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn draw_window_drag_outline(
         &self,
         bus: &mut MacMemoryBus,
         rect: (i16, i16, i16, i16),
     ) {
-        self.draw_drag_outline_pattern(bus, rect, Self::GRAY_DRAG_PATTERN);
+        let strips = self.desktop_drag_strips(bus, rect);
+        self.invert_drag_strips(bus, strips, Self::GRAY_DRAG_PATTERN);
     }
 
     pub(crate) fn draw_drag_outline_pattern(
@@ -2740,11 +2806,6 @@ impl super::TrapDispatcher {
         rect: (i16, i16, i16, i16),
         pattern: [u8; 8],
     ) {
-        // DragWindow tracks a gray outline of the structure region rather
-        // than moving live window pixels. DragTheRgn uses the eight-byte
-        // DragPattern global at $0A34; DragWindow and DragGrayRgn use gray.
-        // Macintosh Toolbox Essentials (1992), pp. 4-94 to 4-98;
-        // Inside Macintosh Volume III (1985), Appendix D.
         let (screen_base, row_bytes, screen_width, screen_height, pixel_size) =
             self.get_screen_params();
         let (top, left, bottom, right) = rect;
@@ -2793,6 +2854,13 @@ impl super::TrapDispatcher {
         tracking: &mut super::dispatch::WindowTrackingState,
         mouse: (i16, i16),
     ) {
+        // Only preview a move where mouse-up would commit it. Clearing the
+        // saved strips also forces a redraw on return to the same position.
+        if !Self::point_in_rect(mouse.0, mouse.1, tracking.bounds_rect) {
+            self.restore_window_drag_outline_pixels(bus, &tracking.outline_saved_pixels);
+            tracking.outline_saved_pixels.clear();
+            return;
+        }
         let delta_v = mouse.0.wrapping_sub(tracking.start_mouse.0);
         let delta_h = mouse.1.wrapping_sub(tracking.start_mouse.1);
         let (top, left, bottom, right) = tracking.original_outline_rect;
@@ -2812,9 +2880,7 @@ impl super::TrapDispatcher {
         }
         self.restore_window_drag_outline_pixels(bus, &tracking.outline_saved_pixels);
         tracking.outline_rect = outline_rect;
-        tracking.outline_saved_pixels =
-            self.save_window_drag_outline_pixels(bus, tracking.outline_rect);
-        self.draw_window_drag_outline(bus, tracking.outline_rect);
+        tracking.outline_saved_pixels = self.save_and_draw_window_outline(bus, outline_rect);
     }
 
     fn refresh_window_grow_outline(
@@ -2854,13 +2920,23 @@ impl super::TrapDispatcher {
         }
         self.restore_window_drag_outline_pixels(bus, &tracking.outline_saved_pixels);
         tracking.outline_rect = outline_rect;
-        tracking.outline_saved_pixels =
-            self.save_window_drag_outline_pixels(bus, tracking.outline_rect);
-        self.draw_window_drag_outline(bus, tracking.outline_rect);
+        tracking.outline_saved_pixels = self.save_and_draw_window_outline(bus, outline_rect);
     }
 
     pub(crate) fn window_is_document_proc(proc_id: i16) -> bool {
         matches!(proc_id, 0 | 4 | 8 | 12 | 16)
+    }
+
+    // The 11-pixel close box begins eight pixels into the 18-pixel
+    // hit cell. Include its last column without extending the drag
+    // boundary above or below the visible glyph.
+    fn in_standard_go_away(
+        point: (i16, i16),
+        hit_rect: (i16, i16, i16, i16),
+        highlight_rect: (i16, i16, i16, i16),
+    ) -> bool {
+        Self::point_in_rect(point.0, point.1, hit_rect)
+            || Self::point_in_rect(point.0, point.1, highlight_rect)
     }
 
     /// Standard document WDEF close-box regions in global coordinates.
@@ -2890,22 +2966,38 @@ impl super::TrapDispatcher {
         let title_top = top.saturating_sub(18).max(menu_bar_height);
         let hit_rect = (title_top, left, top, left.saturating_add(18));
 
-        // Keep this geometry identical to draw_window_chrome's standard
-        // document close box: title top is contentTop-19, followed by one
-        // interior pixel and vertical centering of an 11-pixel glyph.
-        let chrome_top = top.saturating_sub(19).max(menu_bar_height);
-        let chrome_bottom = top.saturating_sub(1);
-        let interior_top = chrome_top.saturating_add(1);
-        let interior_height = chrome_bottom.saturating_sub(interior_top);
-        let glyph_top = interior_top.saturating_add((interior_height - 11) / 2);
-        let glyph_left = left.saturating_add(8);
+        let (glyph_top, glyph_left, interior_top, chrome_bottom) =
+            Self::title_box_geometry(top, left, menu_bar_height);
+        // With only frame rows left below the menu, the entire visible
+        // title is draggable. There is no control to draw or highlight.
+        if interior_top >= chrome_bottom {
+            return None;
+        }
+        // Dragging under the menu bar can leave less than a full glyph.
+        // Keep the hit cell intact but invert only the visible title interior.
         let highlight_rect = (
-            glyph_top,
+            glyph_top.max(interior_top),
             glyph_left,
-            glyph_top.saturating_add(11),
+            glyph_top.saturating_add(11).min(chrome_bottom),
             glyph_left.saturating_add(11),
         );
         Some((hit_rect, highlight_rect))
+    }
+
+    // Both 68k themes and TrackGoAway centre the box in the visible title.
+    pub(super) fn title_box_geometry(
+        top: i16,
+        left: i16,
+        menu_bar_height: i16,
+    ) -> (i16, i16, i16, i16) {
+        // Inset the actual frame before clipping. When its top border is
+        // behind the menu, the first exposed row belongs to the controls.
+        let interior_top = top.saturating_sub(18).max(menu_bar_height);
+        let chrome_bottom = top.saturating_sub(1);
+        let interior_height = chrome_bottom.saturating_sub(interior_top);
+        let glyph_top = interior_top.saturating_add((interior_height - 11) / 2);
+        let glyph_left = left.saturating_add(8);
+        (glyph_top, glyph_left, interior_top, chrome_bottom)
     }
 
     fn standard_grow_rect(
@@ -2949,8 +3041,12 @@ impl super::TrapDispatcher {
             return None;
         }
 
-        let (top, _, _, right) = self.window_global_port_rect(bus, window_ptr);
+        let (top, left, _, right) = self.window_global_port_rect(bus, window_ptr);
         let menu_bar_height = bus.read_word(crate::memory::globals::addr::MBAR_HEIGHT) as i16;
+        let (_, _, start, end) = Self::title_box_geometry(top, left, menu_bar_height);
+        if start >= end {
+            return None;
+        }
         let title_top = top.saturating_sub(18).max(menu_bar_height);
         // The zoom box occupies the same rightmost 15-pixel control column as
         // the vertical scroll bar and grow box. Macintosh Toolbox Essentials
@@ -2974,7 +3070,7 @@ impl super::TrapDispatcher {
         false
     }
 
-    pub(super) fn toggle_standard_go_away_highlight(
+    pub(super) fn toggle_title_box_highlight(
         &self,
         bus: &mut MacMemoryBus,
         rect: (i16, i16, i16, i16),
@@ -3523,7 +3619,20 @@ impl super::TrapDispatcher {
             .window_content_rect(bus, the_window)
             .unwrap_or_else(|| self.window_port_rect(bus, the_window));
         let old_update_rect = self.window_update_rect(bus, the_window);
-        let moved_pixels = old_structure.and_then(|rect| self.save_screen_rect_pixels(bus, rect));
+        let delta_v = v_global.wrapping_sub(old_port_rect.0);
+        // The structure region includes title rows behind the menu bar.
+        // Clip both the vacated area and the copy to the desktop without
+        // changing the guest region used for the next drag.
+        let desktop_top = if self.menu_bar_hidden {
+            0
+        } else {
+            self.desktop_gray_region_rect(bus).0
+        };
+        let moved_pixels = old_structure.and_then(|mut rect| {
+            // On upward moves also skip rows whose destination is covered.
+            rect.0 = rect.0.max(desktop_top).max(desktop_top.saturating_sub(delta_v));
+            self.save_screen_rect_pixels(bus, rect)
+        });
         // A dialog's saved background belongs to screen coordinates, not
         // to its movable contents. Expose a visible front dialog's old
         // background before capturing its destination. A hidden dialog
@@ -3541,7 +3650,6 @@ impl super::TrapDispatcher {
                 self.restore_dialog_pixels(bus, old_port_rect, background);
             }
         }
-        let delta_v = v_global.wrapping_sub(old_port_rect.0);
         let delta_h = h_global.wrapping_sub(old_port_rect.1);
         if delta_v != 0 || delta_h != 0 {
             // The save-under snapshot holds the screen beneath the window's
@@ -3623,11 +3731,11 @@ impl super::TrapDispatcher {
             }
         }
 
-        // The screen copy preserves the pixels that were visible before the
-        // move. Queue a content update as well so portions entering from
-        // offscreen, or formerly covered by another window, are supplied by
-        // the owning application rather than left as stale copied pixels.
-        if self.window_visible(bus, the_window) {
+        // MoveGuts preserves the copied content. paint_newly_exposed_window
+        // below adds the visibility difference to the translated update region
+        // (Inside Macintosh I, I-289, I-296). Only request a full repaint
+        // when there was no screen copy to preserve.
+        if moved_pixels.is_none() && self.window_visible(bus, the_window) {
             if let Some(content_rect) = self.window_content_rect(bus, the_window) {
                 self.invalidate_window_rect(bus, the_window, content_rect);
             }
@@ -3647,7 +3755,9 @@ impl super::TrapDispatcher {
                 // structure would overwrite a background window with the
                 // desktop pattern. The windows behind are repainted below.
                 // Inside Macintosh Volume I (1985), I-296--I-297.
-                let mut desktop = vec![old_structure];
+                let mut exposed = old_structure;
+                exposed.0 = exposed.0.max(desktop_top);
+                let mut desktop = vec![exposed];
                 for window in self.window_list.windows() {
                     if !self.window_visible(bus, window) {
                         continue;
@@ -3739,7 +3849,7 @@ impl super::TrapDispatcher {
         // Pixels entering from offscreen or previously obscured have no valid
         // source in the screen copy. Paint their port background before the
         // update event unless the caller suppressed PaintOne's content erase.
-        // The full-window update above is still queued when PaintWhite is clear.
+        // Newly visible content still needs an update when PaintWhite is clear.
         // Inside Macintosh Volume I, I-289, I-296--I-297.
         if let Some(old_visible) = old_visible {
             let erase_content = bus.read_word(crate::memory::globals::addr::PAINT_WHITE) != 0;
@@ -3849,8 +3959,8 @@ impl super::TrapDispatcher {
             return Some(5);
         }
 
-        let (top, left, bottom, right) = self.window_global_port_rect(bus, window_ptr);
-        if Self::point_in_rect(pt_v, pt_h, (top, left, bottom, right)) {
+        let content = self.window_global_port_rect(bus, window_ptr);
+        if Self::point_in_rect(pt_v, pt_h, content) {
             return Some(3);
         }
 
@@ -3861,7 +3971,9 @@ impl super::TrapDispatcher {
         // Macintosh Toolbox Essentials (1992), pp. 4-43 to 4-46.
         if self
             .standard_go_away_rects(bus, window_ptr)
-            .is_some_and(|(hit_rect, _)| Self::point_in_rect(pt_v, pt_h, hit_rect))
+            .is_some_and(|(hit_rect, highlight_rect)| {
+                Self::in_standard_go_away((pt_v, pt_h), hit_rect, highlight_rect)
+            })
         {
             return Some(6);
         }
@@ -3899,8 +4011,11 @@ impl super::TrapDispatcher {
         if !Self::window_is_document_proc(proc_id) {
             return None;
         }
-        let title_top = top.saturating_sub(20).max(mbar_h);
-        if pt_v >= title_top && pt_v < top && pt_h >= left && pt_h <= right {
+        let (top, _, _, _) = content;
+        let (title_top, title_left, _, title_right) =
+            crate::window_manager::standard_window_structure_bounds(content);
+        let title_top = title_top.max(mbar_h);
+        if Self::point_in_rect(pt_v, pt_h, (title_top, title_left, top, title_right)) {
             return Some(4);
         }
         None
@@ -4483,14 +4598,18 @@ impl super::TrapDispatcher {
     /// ShowWindow calls SelectWindow, which unhighlights the previously
     /// active window and posts its deactivate event before activating the
     /// new one (boot3 WindowMgr.a ShowWindow/SelectWindow; IM:I I-285).
-    fn activate_shown_front_window(&mut self, bus: &mut MacMemoryBus, the_window: u32) {
-        if the_window == 0 {
-            return;
-        }
-        let old_front = self.front_window;
+    fn activate_shown_front_window(
+        &mut self,
+        bus: &mut MacMemoryBus,
+        the_window: u32,
+        old_front: u32,
+    ) {
         if old_front != 0 && old_front != the_window {
             bus.write_byte(old_front + Self::WINDOW_HILITED_OFFSET, 0x00);
             self.queue_window_activation_event(bus, old_front, false);
+            if Self::window_is_document_proc(self.window_proc_id(old_front)) {
+                self.draw_single_window_chrome_inline(bus, old_front, false);
+            }
         }
         self.front_window = the_window;
         self.sync_cached_front_window_render_state(bus);
@@ -6169,6 +6288,13 @@ impl super::TrapDispatcher {
                 if the_window != 0 {
                     let was_visible = self.window_visible(bus, the_window);
                     let was_front = self.frontmost_tracked_window(bus) == the_window;
+                    // GetNewDialog can cache a hidden dialog as front. Resolve
+                    // its visible predecessor before changing the visible byte.
+                    let old_front = if was_front && self.front_window == the_window {
+                        self.frontmost_visible_window_in_list(bus)
+                    } else {
+                        self.front_window
+                    };
                     // A hidden window may have had its portRect edited directly.
                     // The Window Manager derives its content region from the
                     // current port rectangle when revealing it (IM:I I-284, I-289).
@@ -6190,7 +6316,7 @@ impl super::TrapDispatcher {
                             // Inside Macintosh Volume I, I-285: ShowWindow
                             // of an invisible frontmost window highlights it
                             // and generates an activate event.
-                            self.activate_shown_front_window(bus, the_window);
+                            self.activate_shown_front_window(bus, the_window, old_front);
                         }
                         if let Some(content_rect) = self.window_content_global_rect(bus, the_window)
                         {
@@ -6946,10 +7072,14 @@ impl super::TrapDispatcher {
                 }
                 if let Some(mut tracking) = self.go_away_tracking.take() {
                     let (down, mouse) = self.go_away_tracking_state(bus);
-                    let inside = Self::point_in_rect(mouse.0, mouse.1, tracking.hit_rect);
+                    let inside = Self::in_standard_go_away(
+                        mouse,
+                        tracking.hit_rect,
+                        tracking.highlight_rect,
+                    );
                     if down {
                         if inside != tracking.highlighted {
-                            self.toggle_standard_go_away_highlight(bus, tracking.highlight_rect);
+                            self.toggle_title_box_highlight(bus, tracking.highlight_rect);
                             tracking.highlighted = inside;
                         }
                         cpu.write_reg(Register::A7, tracking.stack_ptr);
@@ -6958,7 +7088,7 @@ impl super::TrapDispatcher {
                     }
 
                     if tracking.highlighted {
-                        self.toggle_standard_go_away_highlight(bus, tracking.highlight_rect);
+                        self.toggle_title_box_highlight(bus, tracking.highlight_rect);
                     }
                     // Mouse-up belongs to TrackGoAway's private loop rather
                     // than the application's next Event Manager call.
@@ -6994,7 +7124,7 @@ impl super::TrapDispatcher {
                     return Some(Ok(()));
                 };
 
-                if !Self::point_in_rect(initial_point.0, initial_point.1, hit_rect)
+                if !Self::in_standard_go_away(initial_point, hit_rect, highlight_rect)
                     || !self.window_tracking_button_down(bus)
                 {
                     bus.write_word(sp + 8, 0);
@@ -7003,9 +7133,9 @@ impl super::TrapDispatcher {
                 }
 
                 let mouse = self.window_tracking_mouse_pos(bus);
-                let highlighted = Self::point_in_rect(mouse.0, mouse.1, hit_rect);
+                let highlighted = Self::in_standard_go_away(mouse, hit_rect, highlight_rect);
                 if highlighted {
-                    self.toggle_standard_go_away_highlight(bus, highlight_rect);
+                    self.toggle_title_box_highlight(bus, highlight_rect);
                 }
                 self.go_away_tracking = Some(super::dispatch::GoAwayTrackingState {
                     window_ptr: the_window,
@@ -7956,14 +8086,18 @@ impl super::TrapDispatcher {
             // Inside Macintosh Volume IV, IV-66
             // Stack: SP+0: partCode(2), SP+2: thePt(4), SP+6: theWindow(4). Result at SP+10. Pop 10.
             (true, 0x03B) => {
-                if let Some(tracking) = self.zoom_box_tracking.take() {
+                if let Some(mut tracking) = self.zoom_box_tracking.take() {
                     let (down, mouse) = self.poll_window_tracking(bus);
+                    let inside = Self::point_in_rect(mouse.0, mouse.1, tracking.hit_rect);
+                    if tracking.highlighted != (down && inside) {
+                        self.toggle_title_box_highlight(bus, tracking.highlight_rect);
+                        tracking.highlighted = down && inside;
+                    }
                     if down {
                         cpu.write_reg(Register::A7, tracking.stack_ptr);
                         self.zoom_box_tracking = Some(tracking);
                         return Some(Ok(()));
                     }
-                    let inside = Self::point_in_rect(mouse.0, mouse.1, tracking.hit_rect);
                     bus.write_word(tracking.stack_ptr + 10, if inside { 0x0100 } else { 0 });
                     cpu.write_reg(Register::A7, tracking.stack_ptr + 10);
                     return Some(Ok(()));
@@ -7993,7 +8127,24 @@ impl super::TrapDispatcher {
                     return Some(Ok(()));
                 }
 
+                // Track the full control column, but invert only the visible glyph.
+                let (top, left, _, right) = self.window_global_port_rect(bus, the_window);
+                let menu = bus.read_word(crate::memory::globals::addr::MBAR_HEIGHT) as i16;
+                let (y, _, start, end) = Self::title_box_geometry(top, left, menu);
+                let highlight_rect = (
+                    y.max(start),
+                    right.saturating_sub(13).max(left),
+                    y.saturating_add(11).min(end),
+                    right.saturating_sub(2),
+                );
+                let mouse = self.window_tracking_mouse_pos(bus);
+                let highlighted = Self::point_in_rect(mouse.0, mouse.1, hit_rect);
+                if highlighted {
+                    self.toggle_title_box_highlight(bus, highlight_rect);
+                }
                 self.zoom_box_tracking = Some(super::dispatch::ZoomBoxTrackingState {
+                    highlight_rect,
+                    highlighted,
                     _window_ptr: the_window,
                     stack_ptr: sp,
                     hit_rect,

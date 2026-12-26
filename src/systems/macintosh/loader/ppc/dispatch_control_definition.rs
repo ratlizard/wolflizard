@@ -19,6 +19,129 @@ pub(super) enum PpcDefinitionTarget {
 /// A port, its own clip region handle and the clip region lent to it.
 type PpcLentClip = (u32, u32, u32);
 
+/// testCntl and autoTrack. Macintosh Toolbox Essentials (1992), p. 5-109.
+const PPC_CONTROL_TEST_MSG: u16 = 1;
+const PPC_CONTROL_AUTO_TRACK_MSG: u16 = 8;
+
+/// A control tracked by its application definition on behalf of an import
+/// that runs again after each message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PpcControlDefinitionTracking {
+    /// The import's first two arguments, stack pointer and link register.
+    call: (u32, u32, u32, u32),
+    control: u32,
+    /// The dialog item and the mouse-down on it, `None` outside a dialog.
+    item: Option<(u16, PpcQueuedEvent)>,
+    /// The part testCntl reported, once autoTrack has been queued.
+    part: Option<u16>,
+    /// The definition's answer to the last message, `None` until it returns.
+    answer: Option<u32>,
+}
+
+/// The state of a tracked control when its import runs again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PpcControlTrackingStep {
+    /// Another message is queued; the import must run again.
+    Continue,
+    /// Tracking ended in `part`: zero when testCntl reported no part, `None`
+    /// when the definition could not be called.
+    Finished {
+        item: Option<(u16, PpcQueuedEvent)>,
+        part: Option<u16>,
+    },
+}
+
+fn ppc_control_tracking_call(cpu: &PpcCpu) -> (u32, u32, u32, u32) {
+    (cpu.gpr[3], cpu.gpr[4], cpu.gpr[1], cpu.lr)
+}
+
+/// Starts tracking `handle` through its application definition when the
+/// control's action procedure is -1, which asks for the definition's own
+/// (autoTrack). `point` is local to the control's window. Returns false, with
+/// nothing queued, for every other control. Macintosh Toolbox Essentials
+/// (1992), pp. 5-79--5-80 and 5-109.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ppc_begin_control_definition_tracking(
+    cpu: &PpcCpu,
+    memory: &mut PpcSectionMem,
+    controls: &[PpcControlRecord],
+    resources: &[PpcVfsResourceRecord],
+    resource_file: i16,
+    startup: &mut PpcToolboxStartupState,
+    handle: u32,
+    item: Option<(u16, PpcQueuedEvent)>,
+    point: (i16, i16),
+) -> bool {
+    let Some(record) = controls.iter().find(|record| record.handle == handle) else {
+        return false;
+    };
+    let action = ppc_control_ptr(memory, handle)
+        .and_then(|control| memory.read_u32_be(control + PPC_CONTROL_ACTION_OFFSET));
+    if action != Some(u32::MAX)
+        || ppc_control_part_at_point(memory, controls, handle, point.0, point.1).is_none()
+        || ppc_control_definition_resource(memory, resources, resource_file, record).is_none()
+    {
+        return false;
+    }
+    let call = ppc_control_tracking_call(cpu);
+    startup
+        .control_definition_tracking
+        .push(PpcControlDefinitionTracking {
+            call,
+            control: handle,
+            item,
+            part: None,
+            answer: None,
+        });
+    startup.control_definition_messages.push_back((
+        handle,
+        PPC_CONTROL_TEST_MSG,
+        (u32::from(point.0 as u16) << 16) | u32::from(point.1 as u16),
+    ));
+    true
+}
+
+/// Advances the tracking this import started, or returns `None` when it
+/// started none.
+pub(super) fn ppc_step_control_definition_tracking(
+    cpu: &PpcCpu,
+    startup: &mut PpcToolboxStartupState,
+) -> Option<PpcControlTrackingStep> {
+    let call = ppc_control_tracking_call(cpu);
+    let index = startup
+        .control_definition_tracking
+        .iter()
+        .rposition(|tracking| tracking.call == call)?;
+    let mut tracking = startup.control_definition_tracking.remove(index);
+    let item = tracking.item;
+    // An unanswered message means the definition could not be called.
+    let Some(answer) = tracking.answer.take() else {
+        return Some(PpcControlTrackingStep::Finished { item, part: None });
+    };
+    // No result is defined for autoTrack, so the part testCntl reported stands.
+    if let Some(part) = tracking.part {
+        return Some(PpcControlTrackingStep::Finished {
+            item,
+            part: Some(part),
+        });
+    }
+    let part = answer as u16;
+    if part == 0 {
+        return Some(PpcControlTrackingStep::Finished {
+            item,
+            part: Some(0),
+        });
+    }
+    tracking.part = Some(part);
+    startup.control_definition_messages.push_back((
+        tracking.control,
+        PPC_CONTROL_AUTO_TRACK_MSG,
+        u32::from(part),
+    ));
+    startup.control_definition_tracking.push(tracking);
+    Some(PpcControlTrackingStep::Continue)
+}
+
 /// The List Manager's lDrawMsg. More Macintosh Toolbox (1993), p. 4-102.
 pub(super) const PPC_LIST_DRAW_MSG: u16 = 1;
 /// The List Manager's lInitMsg, sent when LNew creates the list.
@@ -48,6 +171,8 @@ pub(super) struct PpcDefinitionFrame {
     lent_bounds: Option<(u32, [u32; 2])>,
     /// The definition and message running while this frame waits for it.
     in_flight: Option<(PpcDefinitionTarget, u16)>,
+    /// The definition fragment whose initialization routine is running.
+    preparing: Option<super::dispatch_mixed_mode::PpcDefinitionFragmentInit>,
     /// The port whose clip region handle a window definition borrows, the
     /// handle to put back, and the lent handle to return to the pool.
     lent_clip: Option<(u32, u32, u32)>,
@@ -56,6 +181,8 @@ pub(super) struct PpcDefinitionFrame {
     /// FindControl's theControl, cleared when the CDEF's testCntl finds no
     /// part (0 for none, or for TestControl).
     test_out: u32,
+    /// The window whose definition last calculated its regions in this frame.
+    calculated: Option<u32>,
 }
 
 /// testCntl (Macintosh Toolbox Essentials (1992), pp. 5-110 and 5-112).
@@ -161,6 +288,11 @@ fn ppc_lend_definition_clip(
     Some((own, clip))
 }
 
+/// Queued after the messages that show a window, in place of a definition
+/// message: PaintOne erases the content region the definition calculated once
+/// its frame is drawn (Macintosh Toolbox Essentials (1992), p. 4-115).
+const PPC_WINDOW_ERASE_CONTENT: i16 = -1;
+
 /// Queue the messages the Window Manager sends an application window
 /// definition for `event`; the definition continuation sends them once the
 /// import that queued them completes. Standard definitions are drawn natively.
@@ -195,6 +327,14 @@ pub(super) fn ppc_queue_window_definition(
             .iter()
             .map(|&(message, parameter)| (window, message, parameter)),
     );
+    if matches!(
+        event,
+        WindowDefinitionEvent::Create { draws_frame: true } | WindowDefinitionEvent::Reveal
+    ) {
+        startup
+            .window_definition_messages
+            .push_back((window, PPC_WINDOW_ERASE_CONTENT, 0));
+    }
 }
 
 /// The VFS resource of an application window definition the guest can call.
@@ -258,6 +398,33 @@ pub(super) fn ppc_application_list_definition(
         false,
     )?;
     ppc_definition_resource_is_callable(memory, &resources[index]).then_some(index)
+}
+
+/// Whether an application definition draws the cells of `record`: the one LNew
+/// loaded, or one the application stored in listDefProc afterwards. Native
+/// applications store a 68K jump to a universal procedure pointer there.
+pub(super) fn ppc_list_has_application_definition(
+    memory: &mut PpcSectionMem,
+    record: &PpcListRecord,
+) -> bool {
+    const JMP_ABSOLUTE_LONG: u16 = 0x4EF9;
+    if record.definition != 0 {
+        return true;
+    }
+    let mut follow = |address: u32| memory.read_u32_be(address).filter(|&next| next != 0);
+    let Some(mut entry) = follow(record.handle)
+        .and_then(|list_ptr| follow(list_ptr.wrapping_add(PPC_LIST_DEF_PROC_OFFSET)))
+        .and_then(&mut follow)
+    else {
+        return false;
+    };
+    if memory.read_u16_be(entry) == Some(JMP_ABSOLUTE_LONG) {
+        entry = memory.read_u32_be(entry.wrapping_add(2)).unwrap_or(0);
+    }
+    memory.read_u16_be(entry).is_some_and(|word| {
+        word == PPC_MIXED_MODE_TRAP
+            || crate::guest_procedure::m68k_definition_entry_is_callable(word)
+    })
 }
 
 fn ppc_definition_resource_is_callable(
@@ -332,13 +499,31 @@ pub(super) fn ppc_definition_continuation(
     lists: &crate::list_manager::ProcessListManagerState,
     port: &mut u32,
     device: &mut u32,
+    connections: &mut Vec<PpcCfmConnection>,
+    next_connection_id: &mut u32,
+    import_run_state: &mut PpcImportRunState,
     completion: Option<PpcImportAction>,
 ) -> Option<PpcImportAction> {
     let resumed = ppc_definition_resume_pending(startup, cpu);
     let mut frame = if resumed && completion.is_none() {
         let mut frame = startup.definition_stack.pop().unwrap();
+        // A fragment's RoutineDescriptor becomes callable once its
+        // initialization routine has returned noErr.
+        if let Some(init) = frame.preparing.take() {
+            manager.release_native_scratch(init.block);
+            let record = init.operation.preparation.record;
+            let result = u32::from(cpu.gpr[3] as u16);
+            if init
+                .operation
+                .complete(result, connections, memory)
+                .is_err()
+            {
+                manager.note_unprepared_fragment(record);
+            }
+        }
+        // A definition returns its wHit or testCntl answer in r3. autoTrack
+        // has no result; its return is recorded to show that it ran.
         match frame.in_flight.take() {
-            // A window definition returns its wHit answer in r3.
             Some((PpcDefinitionTarget::Window(window), message))
                 if message == window_definition::WHIT as u16 =>
             {
@@ -350,14 +535,30 @@ pub(super) fn ppc_definition_continuation(
                     hit.answer = Some(cpu.gpr[3]);
                 }
             }
-            // A control definition's testCntl answer, in r3, is the result of
-            // the FindControl or TestControl that asked for it.
-            Some((PpcDefinitionTarget::Control(_), CDEF_TEST_CNTL)) => {
-                let part = cpu.gpr[3] as u16 as i16;
-                if part == 0 && frame.test_out != 0 {
-                    let _ = memory.write_u32_be(frame.test_out, 0);
+            Some((PpcDefinitionTarget::Window(window), message))
+                if message == window_definition::WCALC_RGNS as u16 =>
+            {
+                frame.calculated = Some(window);
+            }
+            Some((
+                PpcDefinitionTarget::Control(control),
+                message @ (CDEF_TEST_CNTL | PPC_CONTROL_AUTO_TRACK_MSG),
+            )) => {
+                if let Some(tracking) = startup
+                    .control_definition_tracking
+                    .last_mut()
+                    .filter(|tracking| tracking.control == control && tracking.answer.is_none())
+                {
+                    tracking.answer = Some(cpu.gpr[3]);
+                } else if message == CDEF_TEST_CNTL {
+                    // The answer to a FindControl or TestControl is that
+                    // call's result.
+                    let part = cpu.gpr[3] as u16 as i16;
+                    if part == 0 && frame.test_out != 0 {
+                        let _ = memory.write_u32_be(frame.test_out, 0);
+                    }
+                    frame.completion = Some(PpcImportAction::Return(u32::from(part as u16)));
                 }
-                frame.completion = Some(PpcImportAction::Return(u32::from(part as u16)));
             }
             _ => {}
         }
@@ -387,6 +588,7 @@ pub(super) fn ppc_definition_continuation(
         let testing = startup.control_definition_test.is_some();
         if !testing
             && startup.window_definition_messages.is_empty()
+            && startup.control_definition_messages.is_empty()
             && !lists.has_definition_messages()
             && !controls.iter().any(|control| {
                 control.native_definition_pending_init
@@ -423,7 +625,12 @@ pub(super) fn ppc_definition_continuation(
             let index = ppc_control_definition_resource(memory, resources, resource_file, control);
             let initializing = control.native_definition_pending_init;
             control.native_definition_pending_init = false;
+            let tracking = startup
+                .control_definition_messages
+                .iter()
+                .any(|&(handle, ..)| handle == control.handle);
             if initializing
+                || tracking
                 || !control.native_definition_draws.borrow().is_empty()
                 || control.handle == test_handle
             {
@@ -458,6 +665,11 @@ pub(super) fn ppc_definition_continuation(
                 .into_iter()
                 .map(|(_, handle)| (PpcDefinitionTarget::Control(handle), 0, 0)),
         );
+        pending.extend(startup.control_definition_messages.drain(..).map(
+            |(control, message, parameter)| {
+                (PpcDefinitionTarget::Control(control), message, parameter)
+            },
+        ));
         pending.extend(lists.take_definition_messages().into_iter().map(
             |(list, message, (row, column))| {
                 (
@@ -491,9 +703,11 @@ pub(super) fn ppc_definition_continuation(
             pending,
             lent_bounds: None,
             in_flight: None,
+            preparing: None,
             lent_clip: None,
             clip_above,
             test_out,
+            calculated: None,
         }
     } else {
         let closes_window = matches!(
@@ -566,9 +780,11 @@ pub(super) fn ppc_definition_continuation(
             pending,
             lent_bounds: None,
             in_flight: None,
+            preparing: None,
             lent_clip: None,
             clip_above: Vec::new(),
             test_out: 0,
+            calculated: None,
         }
     };
 
@@ -591,6 +807,22 @@ pub(super) fn ppc_definition_continuation(
                 )
             }
             PpcDefinitionTarget::Window(window) => {
+                if message == PPC_WINDOW_ERASE_CONTENT as u16 {
+                    // Without a definition to calculate it, the content
+                    // region is unknown.
+                    if frame.calculated == Some(window) {
+                        let handles = manager.native_handle_records().to_vec();
+                        ppc_erase_calculated_window_content(
+                            memory,
+                            gworlds,
+                            window_list,
+                            &handles,
+                            window,
+                            None,
+                        );
+                    }
+                    continue;
+                }
                 if message == window_definition::WDISPOSE as u16 {
                     let mut handles = manager.native_handle_records().to_vec();
                     let mut allocator = PpcProcessAllocatorView { memory_manager: manager };
@@ -714,6 +946,89 @@ pub(super) fn ppc_definition_continuation(
             let jump = memory.read_u32_be(entry.wrapping_add(2)).unwrap_or(0);
             if jump != 0 && memory.read_u16_be(jump) == Some(PPC_MIXED_MODE_TRAP) {
                 entry = jump;
+            }
+        }
+        // A definition resource can hold its native code as a fragment that
+        // is prepared on its first call.
+        if let Some(crate::guest_procedure::GuestProcedureResolution::Prepare(request)) =
+            crate::guest_procedure::inspect_guest_procedure(
+                memory,
+                entry,
+                frame.gpr[2],
+                None,
+                GuestIsa::PowerPc,
+                GuestIsa::M68k,
+            )
+        {
+            // The initialization routine can call the Toolbox, which can
+            // reach this definition again. Its messages have no code to run
+            // until the routine returns.
+            let initializing = startup.definition_stack.iter().any(|waiting| {
+                waiting
+                    .preparing
+                    .is_some_and(|init| init.operation.preparation.record == request.record)
+            });
+            if initializing || manager.is_unprepared_fragment(request.record) {
+                continue;
+            }
+            let prepared = super::dispatch_mixed_mode::ppc_prepare_definition_fragment(
+                memory,
+                manager,
+                startup.execution.calls(),
+                heap_cursor,
+                heap_limit,
+                connections,
+                next_connection_id,
+                import_run_state,
+                request,
+            );
+            match prepared {
+                Ok(None) => {}
+                Ok(Some(init)) => {
+                    // Run the initialization routine, then send this message
+                    // again.
+                    let action = crate::cfm::initialization_invocation(
+                        memory,
+                        init.operation.task,
+                        init.init_addr,
+                        init.block,
+                    )
+                    .ok()
+                    .filter(|_| {
+                        install_powerpc_call_arguments(cpu, memory, &[init.block]).is_some()
+                    })
+                    .and_then(|invocation| {
+                        GuestCallEffect::call_guest(
+                            GuestCallRequest::new(GuestCallTarget {
+                                isa: invocation.procedure.isa,
+                                entry: invocation.procedure.entry,
+                                rtoc: invocation.procedure.rtoc,
+                            }),
+                            GuestCallContinuation::to_powerpc(
+                                PPC_GUEST_CALL_RETURN_PC,
+                                frame.import_pc,
+                                frame.gpr[2],
+                                PpcNativeReturnGpr3::Preserve,
+                            ),
+                        )
+                        .into_ppc_import_action()
+                    });
+                    let Some(action) = action else {
+                        manager.release_native_scratch(init.block);
+                        connections.retain(|connection| connection.id != init.operation.id.0);
+                        manager.note_unprepared_fragment(request.record);
+                        continue;
+                    };
+                    frame.pending.push_front((definition, message, parameter));
+                    frame.preparing = Some(init);
+                    cpu.lr = frame.import_pc;
+                    startup.definition_stack.push(frame);
+                    return Some(action);
+                }
+                Err(_) => {
+                    manager.note_unprepared_fragment(request.record);
+                    continue;
+                }
             }
         }
         let Some(target) = resolve_guest_procedure(

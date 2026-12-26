@@ -38,6 +38,28 @@ pub(super) fn ppc_te_idle_blink_due(
     )
 }
 
+/// Advance the blink timer for both TEIdle and the modal dialog loop.
+/// Each caller repaints with its own background and text style.
+pub(super) fn ppc_te_blink_if_due(
+    memory: &mut PpcSectionMem,
+    handle: u32,
+    now: u32,
+) -> bool {
+    if !ppc_te_idle_blink_due(memory, handle, now) {
+        return false;
+    }
+    let Some(ptr) = ppc_te_record_ptr(memory, handle) else {
+        return false;
+    };
+    let state = memory.read_u16_be(ptr + PPC_TE_CARET_STATE_OFFSET).unwrap_or(0);
+    let _ = memory.write_u16_be(
+        ptr + PPC_TE_CARET_STATE_OFFSET,
+        crate::text_edit::toggled_caret_state(state),
+    );
+    let _ = memory.write_u32_be(ptr + PPC_TE_CARET_TIME_OFFSET, now);
+    true
+}
+
 /// TEIdle on the run loop's fast path, which the run loop takes only when no
 /// blink is due (`ppc_te_idle_blink_due`): there is nothing to change or draw.
 /// A due blink goes through the full dispatcher, which redraws the caret.
@@ -702,28 +724,18 @@ pub(super) fn dispatch_textedit_import(
             // caret's line, as the 68K TEIdle does (TeRepaint::CaretLine), so
             // a hidden caret's pixels are erased without painting the port
             // background over the rest of the view rectangle.
-            if ppc_te_idle_blink_due(memory, cpu.gpr[3], tick_count) {
-                if let Some(te_ptr) = ppc_te_record_ptr(memory, cpu.gpr[3]) {
-                    let state = memory
-                        .read_u16_be(te_ptr + PPC_TE_CARET_STATE_OFFSET)
-                        .unwrap_or(0);
-                    let _ = memory.write_u16_be(
-                        te_ptr + PPC_TE_CARET_STATE_OFFSET,
-                        crate::text_edit::toggled_caret_state(state),
-                    );
-                    let _ = memory.write_u32_be(te_ptr + PPC_TE_CARET_TIME_OFFSET, tick_count);
-                    ppc_te_redraw_caret_line(
-                        memory,
-                        handles,
-                        gworlds,
-                        toolbox_startup,
-                        cpu.gpr[3],
-                        current_gworld,
-                        *quickdraw_fore_color,
-                        *quickdraw_back_color,
-                        quickdraw_fore_indices,
-                    );
-                }
+            if ppc_te_blink_if_due(memory, cpu.gpr[3], tick_count) {
+                ppc_te_redraw_caret_line(
+                    memory,
+                    handles,
+                    gworlds,
+                    toolbox_startup,
+                    cpu.gpr[3],
+                    current_gworld,
+                    *quickdraw_fore_color,
+                    *quickdraw_back_color,
+                    quickdraw_fore_indices,
+                );
             }
             Some(PpcImportAction::ReturnPreserve)
         }
@@ -871,7 +883,7 @@ pub(super) fn dispatch_textedit_import(
             if let Some(te_ptr) = ppc_te_record_ptr(memory, te_handle).filter(|_| moved) {
                 let port = memory
                     .read_u32_be(te_ptr + PPC_TE_IN_PORT_OFFSET)
-                    .filter(|port| *port != 0 && gworlds.iter().any(|g| g.port == *port))
+                    .filter(|port| *port != 0 && ppc_port_is_open(gworlds, *port))
                     .unwrap_or(current_gworld);
                 if let Some(view) = ppc_read_rect(memory, te_ptr + PPC_TE_VIEW_RECT_OFFSET) {
                     let _ = ppc_paint_rect_bounds(
@@ -1431,7 +1443,7 @@ fn ppc_te_erase_update_lines(
         .unwrap_or(0);
     let port = memory
         .read_u32_be(te_ptr + PPC_TE_IN_PORT_OFFSET)
-        .filter(|port| *port != 0 && gworlds.iter().any(|g| g.port == *port))
+        .filter(|port| *port != 0 && ppc_port_is_open(gworlds, *port))
         .unwrap_or(current_gworld);
     // That EraseRect runs through the port's grafProcs.rectProc; a
     // replacement proc owns the erase (Imperialism draws its sales text over
@@ -1504,7 +1516,7 @@ fn ppc_te_erase_update_lines(
 /// (selStart), clipped to the view rectangle: the only area a caret blink
 /// changes. Falls back to the last visible line, as the 68K
 /// `TeRepaint::CaretLine` path does. An empty record still has one line.
-fn ppc_te_caret_line_strip(
+pub(super) fn ppc_te_caret_line_strip(
     memory: &mut PpcSectionMem,
     handles: &[PpcHandleRecord],
     te_handle: u32,
@@ -1580,7 +1592,7 @@ fn ppc_te_redraw_caret_line(
     if let Some(strip) = ppc_te_caret_line_strip(memory, handles, te_handle) {
         let port = ppc_te_record_ptr(memory, te_handle)
             .and_then(|te_ptr| memory.read_u32_be(te_ptr + PPC_TE_IN_PORT_OFFSET))
-            .filter(|port| *port != 0 && gworlds.iter().any(|g| g.port == *port))
+            .filter(|port| *port != 0 && ppc_port_is_open(gworlds, *port))
             .unwrap_or(current_gworld);
         super::dispatch_quickdraw::ppc_fill_port_background(
             memory,
@@ -1624,7 +1636,7 @@ fn ppc_te_redraw(
     if let Some(te_ptr) = ppc_te_record_ptr(memory, te_handle) {
         let port = memory
             .read_u32_be(te_ptr + PPC_TE_IN_PORT_OFFSET)
-            .filter(|port| *port != 0 && gworlds.iter().any(|g| g.port == *port))
+            .filter(|port| *port != 0 && ppc_port_is_open(gworlds, *port))
             .unwrap_or(current_gworld);
         if let Some(view) = ppc_read_rect(memory, te_ptr + PPC_TE_VIEW_RECT_OFFSET) {
             super::dispatch_quickdraw::ppc_fill_port_background(

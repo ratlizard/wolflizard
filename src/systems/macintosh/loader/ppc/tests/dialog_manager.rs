@@ -1915,6 +1915,99 @@ fn draw_dialog_uses_live_checkbox_control_instead_of_button_fallback() {
 }
 
 #[test]
+fn dialog_control_item_uses_the_loaded_control_resource() {
+    // An application may load a 'CNTL' resource and change it in memory
+    // before it opens the dialog that uses it, for example to give a pop-up
+    // control another menu. The Dialog Manager makes the control from the
+    // loaded resource, as GetNewControl does.
+    let pef = synthetic_pef_with_import(b"GetResource");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let mut dlog = vec![0; 22];
+    dlog[4..6].copy_from_slice(&180i16.to_be_bytes());
+    dlog[6..8].copy_from_slice(&320i16.to_be_bytes());
+    dlog[10] = 1;
+    dlog[18..20].copy_from_slice(&128i16.to_be_bytes());
+    let mut ditl = vec![0; 18];
+    ditl[6..8].copy_from_slice(&38i16.to_be_bytes());
+    ditl[8..10].copy_from_slice(&226i16.to_be_bytes());
+    ditl[10..12].copy_from_slice(&58i16.to_be_bytes());
+    ditl[12..14].copy_from_slice(&326i16.to_be_bytes());
+    ditl[14] = PPC_DIALOG_ITEM_RESOURCE_CONTROL;
+    ditl[15] = 2;
+    ditl[16..18].copy_from_slice(&200i16.to_be_bytes());
+    // The resource file names no menu for the pop-up control.
+    let mut cntl = vec![0; 23];
+    cntl[4..6].copy_from_slice(&20i16.to_be_bytes());
+    cntl[6..8].copy_from_slice(&100i16.to_be_bytes());
+    cntl[10] = 1;
+    cntl[16..18].copy_from_slice(&1008i16.to_be_bytes());
+    let mut menu = vec![0; 15];
+    menu[0..2].copy_from_slice(&300i16.to_be_bytes());
+    menu[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
+    for title in [b"Red".as_slice(), b"Orange".as_slice()] {
+        menu.push(title.len() as u8);
+        menu.extend_from_slice(title);
+        menu.extend_from_slice(&[0; 4]);
+    }
+    menu.push(0);
+    for (res_type, res_id, data) in [
+        (*b"DLOG", 128, dlog),
+        (*b"DITL", 128, ditl),
+        (*b"CNTL", 200, cntl),
+        (*b"MENU", 300, menu),
+    ] {
+        let current_resource_refnum = *loaded.process_file_system.current_resource_file;
+        loaded
+            .process_file_system
+            .push_vfs_resource(PpcVfsResourceRecord {
+                ref_num: current_resource_refnum,
+                path: String::new(),
+                res_type: u32::from_be_bytes(res_type),
+                res_id,
+                name: Vec::new(),
+                data: data.into(),
+                raw_data: None,
+                raw_attrs: None,
+                attrs: 0,
+                handle: 0,
+            });
+    }
+    loaded.cpu.gpr[3] = u32::from_be_bytes(*b"CNTL");
+    loaded.cpu.gpr[4] = 200;
+    let probe = loaded.run_with_hle_imports(64);
+    assert_eq!(probe.unsupported_import_index, None);
+    let cntl_handle = loaded.cpu.gpr[3];
+    let cntl_ptr = loaded.memory.read_u32_be(cntl_handle).unwrap();
+    // contrlMin holds the menu ID of a pop-up control.
+    loaded.memory.write_u16_be(cntl_ptr + 14, 300).unwrap();
+
+    loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::GetNewDialog;
+    loaded.cpu.pc = loaded.entry_pc;
+    loaded.cpu.lr = PPC_HALT_PC;
+    loaded.cpu.gpr[3] = 128;
+    loaded.cpu.gpr[4] = 0;
+    loaded.cpu.gpr[5] = u32::MAX;
+    let probe = loaded.run_with_hle_imports(128);
+
+    assert_eq!(probe.unsupported_import_index, None);
+    let dialog = loaded.cpu.gpr[3];
+    assert_ne!(dialog, 0);
+    assert_eq!(loaded.controls.records()[0].popup_menu_id, 300);
+    let items_handle = loaded
+        .memory
+        .read_u32_be(dialog + PPC_DIALOG_ITEMS_OFFSET)
+        .unwrap();
+    let items_ptr = loaded.memory.read_u32_be(items_handle).unwrap();
+    let control_handle = loaded.memory.read_u32_be(items_ptr + 2).unwrap();
+    let control = loaded.memory.read_u32_be(control_handle).unwrap();
+    // The control ranges over the two items of the menu it was given.
+    assert_eq!(
+        loaded.memory.read_u16_be(control + PPC_CONTROL_MAX_OFFSET),
+        Some(2)
+    );
+}
+
+#[test]
 fn dialog_popup_controls_use_ditl_bounds_and_menu_resource_items() {
     let pef = synthetic_pef_with_import(b"GetNewDialog");
     let mut loaded = load_pef_application(&pef).unwrap();
@@ -2372,6 +2465,158 @@ fn modal_edit_fixture() -> (PpcLoadedApp, u32, u32, [u32; 2]) {
 }
 
 #[test]
+fn modal_idle_blinks_the_insertion_point_and_typing_restarts_it() {
+    let (mut loaded, dialog, hit, _) = modal_edit_fixture();
+    loaded.set_clock_cycle_timing(1_000_000, 0);
+    loaded.memory.write_u32_be(crate::memory::globals::addr::CARET_TIME, 30).unwrap();
+    let handle = loaded.memory.read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET).unwrap();
+    let ptr = loaded.memory.read_u32_be(handle).unwrap();
+    let mut step = |when, key: Option<u32>, expected| {
+        loaded.set_tick_count(when);
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = 0;
+        loaded.cpu.gpr[4] = hit;
+        loaded.set_event_queue(key.into_iter().map(|message| PpcQueuedEvent {
+            what: 3, message, when, where_v: 0, where_h: 0, modifiers: 0,
+        }));
+        let probe = loaded.run_with_hle_imports(64);
+        assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
+        assert_eq!(loaded.memory.read_u16_be(ptr + PPC_TE_CARET_STATE_OFFSET), Some(expected), "tick {when}");
+        let front = ppc_front_buffer_for_gworld(&loaded.gworlds, PPC_MAIN_GWORLD).unwrap();
+        (12..32)
+            .flat_map(|y| (20..220).map(move |x| front.base_addr + y * front.row_bytes + x))
+            .map(|addr| loaded.memory.read_u8(addr).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let visible = step(100, Some(0x0061), 0);
+    assert_eq!(step(129, None, 0), visible);
+    let hidden = step(130, None, 1);
+    assert_ne!(visible, hidden);
+    assert_eq!(step(160, None, 0), visible);
+    assert_eq!(step(190, None, 1), hidden);
+    let edited = step(195, Some(0x0b62), 0);
+    assert_eq!(step(224, None, 0), edited);
+    assert_ne!(step(225, None, 1), edited);
+}
+
+#[test]
+fn modal_tab_clips_single_line_text_without_hiding_the_last_word() {
+    crate::quickdraw::fonts::set_text_smoothing(None);
+    fn inactive_field(count: usize) -> Vec<u8> {
+        let (mut loaded, _, hit, _) = modal_edit_fixture();
+        for message in [0x0061, 0x3120].into_iter()
+            .chain(std::iter::repeat_n(0x0d77, count))
+            .chain([0x3009])
+        {
+            loaded.cpu.pc = loaded.entry_pc;
+            loaded.cpu.lr = PPC_HALT_PC;
+            loaded.cpu.gpr[3] = 0;
+            loaded.cpu.gpr[4] = hit;
+            loaded.set_event_queue([PpcQueuedEvent {
+                what: 3, message, when: 0, where_v: 0, where_h: 0, modifiers: 0,
+            }]);
+            let probe = loaded.run_with_hle_imports(64);
+            assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
+        }
+        let front = ppc_front_buffer_for_gworld(&loaded.gworlds, PPC_MAIN_GWORLD).unwrap();
+        (0..100)
+            .flat_map(|y| (0..260).map(move |x| front.base_addr + y * front.row_bytes + x))
+            .map(|addr| loaded.memory.read_u8(addr).unwrap())
+            .collect()
+    }
+
+    // Extending the second word past the right edge must preserve its prefix.
+    let short = inactive_field(5);
+    let long = inactive_field(32);
+    let empty = inactive_field(0);
+    let mut ink = 0;
+    for (i, pixel) in short.iter().enumerate() {
+        if *pixel != empty[i] {
+            ink += 1;
+            assert_eq!(long[i], *pixel, "lost visible glyph at byte {i}");
+        }
+    }
+    assert!(ink > 0);
+}
+
+#[test]
+fn modal_tab_back_keeps_overflowing_text_on_one_line() {
+    let (mut loaded, dialog, hit, _) = modal_edit_fixture();
+    let mut press = |message| {
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = 0;
+        loaded.cpu.gpr[4] = hit;
+        loaded.set_event_queue([PpcQueuedEvent {
+            what: 3, message, when: 0, where_v: 0, where_h: 0, modifiers: 0,
+        }]);
+        let probe = loaded.run_with_hle_imports(64);
+        assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
+        let handle = loaded.memory.read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET).unwrap();
+        let ptr = loaded.memory.read_u32_be(handle).unwrap();
+        (
+            loaded.memory.read_u16_be(ptr + PPC_TE_N_LINES_OFFSET).unwrap(),
+            loaded.memory.read_u16_be(ptr + PPC_TE_SEL_START_OFFSET).unwrap(),
+            loaded.memory.read_u16_be(ptr + PPC_TE_SEL_END_OFFSET).unwrap(),
+            loaded.memory.read_u16_be(ptr + PPC_TE_LENGTH_OFFSET).unwrap(),
+        )
+    };
+    for _ in 0..24 {
+        press(0x0d77); // w
+    }
+    assert_eq!(press(0x3009), (1, 0, 5, 5)); // Tab to Alias
+    assert_eq!(press(0x3009), (1, 0, 24, 24)); // Tab back
+    assert_eq!(press(0x7d1f), (1, 24, 24, 24)); // Down to end
+    assert_eq!(press(0x067a), (1, 25, 25, 25)); // append z
+}
+
+#[test]
+fn modal_drag_reveals_both_ends_of_overflowing_text() {
+    let (mut loaded, dialog, hit, _) = modal_edit_fixture();
+    let handle = loaded.memory.read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET).unwrap();
+    let mut step = |what, h, mouse_button| {
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = 0;
+        loaded.cpu.gpr[4] = hit;
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button, mouse_v: 18, mouse_h: h, ..PpcInputSnapshot::default()
+        });
+        loaded.set_event_queue([PpcQueuedEvent {
+            what, message: if what == 3 { 0x0d77 } else { 0 },
+            when: 70, where_v: 18, where_h: h, modifiers: 0,
+        }]);
+        let probe = loaded.run_with_hle_imports(64);
+        assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
+        let ptr = loaded.memory.read_u32_be(handle).unwrap();
+        (
+            ppc_read_rect(&mut loaded.memory, ptr + PPC_TE_DEST_RECT_OFFSET).unwrap().1,
+            loaded.memory.read_u16_be(ptr + PPC_TE_SEL_START_OFFSET).unwrap(),
+            loaded.memory.read_u16_be(ptr + PPC_TE_SEL_END_OFFSET).unwrap(),
+        )
+    };
+    let mut tail = 20;
+    for _ in 0..40 {
+        tail = step(3, 100, false).0;
+    }
+    assert!(tail < 0);
+    let (_, anchor, end) = step(1, 120, true);
+    assert_eq!(anchor, end);
+    assert!(anchor > 0 && anchor < 40);
+    assert_eq!(step(0, 80, true).0, tail);
+    // Hold just outside each edge for up to one pass per character.
+    for _ in 0..40 {
+        step(0, 19, true);
+    }
+    assert_eq!(step(0, 19, true), (20, 0, anchor));
+    for _ in 0..40 {
+        step(0, 220, true);
+    }
+    assert_eq!(step(2, 220, false), (tail, anchor, 40));
+}
+
+#[test]
 fn modal_dialog_scrolls_single_line_text_with_the_caret() {
     let (mut loaded, dialog, hit, _) = modal_edit_fixture();
     let handle = loaded.memory.read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET).unwrap();
@@ -2431,6 +2676,200 @@ fn modal_home_uses_the_chicago_missing_character_box() {
 }
 
 #[test]
+fn dialog_select_tab_arrows_and_typing_edit_the_active_field_and_redraw() {
+    // A filter function that passes key-down events to DialogSelect gets
+    // the editing ModalDialog itself would do: Tab moves to the next
+    // editText item and selects its text, the arrow keys move the
+    // insertion point, and typed characters are drawn at once.
+    // Macintosh Toolbox Essentials (1992), Dialog Manager, "DialogSelect".
+    let (mut loaded, dialog, _, item_text_handles) = modal_edit_fixture();
+    loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::DialogCompatibility(
+        PpcDialogCompatibilityOperation::DialogSelect,
+    );
+    let scratch = PPC_DATA_BASE + 0x2000;
+    let dialog_out_ptr = scratch + 16;
+    let item_hit_ptr = scratch + 20;
+    loaded.memory.add_region(scratch, vec![0; 32]);
+    let bounds = ppc_dialog_global_bounds(&mut loaded.memory, &loaded.gworlds, dialog).unwrap();
+    let dialog_pixels = |loaded: &mut PpcLoadedApp| {
+        let surface =
+            ppc_live_quickdraw_surface(&mut loaded.memory, &loaded.gworlds, dialog).unwrap();
+        let mut pixels = Vec::new();
+        for y in bounds.0..bounds.2 {
+            for x in bounds.1..bounds.3 {
+                pixels.push(ppc_quickdraw_read_pixel(
+                    &mut loaded.memory,
+                    surface.front_buffer,
+                    (i32::from(x), i32::from(y)),
+                ));
+            }
+        }
+        pixels
+    };
+    let tab = (0x30 << 8) | 0x09;
+    let left = (0x7b << 8) | 0x1c;
+    let right = (0x7c << 8) | 0x1d;
+    for (message, field, start, end, text) in [
+        (tab, 1u16, 0, 5, &b"Alias"[..]),
+        (right, 1, 5, 5, b"Alias"),
+        (left, 1, 4, 4, b"Alias"),
+        (0x0778, 1, 5, 5, b"Aliaxs"),
+        (0x3308, 1, 4, 4, b"Alias"),
+        (tab, 0, 0, 5, b"Pilot"),
+        (0x0679, 0, 1, 1, b"y"),
+    ] {
+        let before = dialog_pixels(&mut loaded);
+        // Every key shows the insertion point again, even when it arrives in
+        // the hidden half of the blink.
+        let te_handle = loaded
+            .memory
+            .read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET)
+            .unwrap();
+        let te_ptr = loaded.memory.read_u32_be(te_handle).unwrap();
+        loaded
+            .memory
+            .write_u16_be(te_ptr + PPC_TE_CARET_STATE_OFFSET, 1)
+            .unwrap();
+        ppc_write_event_record(&mut loaded.memory, scratch, 3, message, 0, 0, 0, 0);
+        loaded.memory.write_u32_be(dialog_out_ptr, 0).unwrap();
+        loaded.memory.write_u16_be(item_hit_ptr, 0).unwrap();
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = scratch;
+        loaded.cpu.gpr[4] = dialog_out_ptr;
+        loaded.cpu.gpr[5] = item_hit_ptr;
+
+        let probe = loaded.run_with_hle_imports(64);
+
+        assert_eq!(probe.unsupported_import_index, None);
+        assert_eq!(loaded.cpu.gpr[3], 1, "message {message:#06x}");
+        assert_eq!(loaded.memory.read_u32_be(dialog_out_ptr), Some(dialog));
+        assert_eq!(loaded.memory.read_u16_be(item_hit_ptr), Some(field + 1));
+        assert_eq!(
+            loaded
+                .memory
+                .read_u16_be(dialog + PPC_DIALOG_EDIT_FIELD_OFFSET),
+            Some(field),
+            "message {message:#06x}"
+        );
+        let te_handle = loaded
+            .memory
+            .read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET)
+            .unwrap();
+        let te_ptr = loaded.memory.read_u32_be(te_handle).unwrap();
+        assert_eq!(
+            loaded.memory.read_u32_be(te_ptr + PPC_TE_HTEXT_OFFSET),
+            Some(item_text_handles[usize::from(field)])
+        );
+        assert_eq!(
+            ppc_te_text_bytes(&mut loaded.memory, &test_handle_records!(loaded), te_handle),
+            Some(text.to_vec()),
+            "message {message:#06x}"
+        );
+        assert_eq!(
+            (
+                loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET),
+                loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET),
+            ),
+            (Some(start), Some(end)),
+            "message {message:#06x}"
+        );
+        assert_eq!(
+            loaded
+                .memory
+                .read_u16_be(te_ptr + PPC_TE_CARET_STATE_OFFSET),
+            Some(0),
+            "message {message:#06x}"
+        );
+        assert_ne!(
+            dialog_pixels(&mut loaded),
+            before,
+            "message {message:#06x} is drawn"
+        );
+    }
+
+    // Return is not an editing key, and a key TextEdit cannot apply is not
+    // handled: neither reports an item.
+    let text_handle = loaded
+        .memory
+        .read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET)
+        .unwrap();
+    for (message, handle) in [(0x240d, text_handle), (0x0778, 0)] {
+        loaded
+            .memory
+            .write_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET, handle)
+            .unwrap();
+        ppc_write_event_record(&mut loaded.memory, scratch, 3, message, 0, 0, 0, 0);
+        loaded.memory.write_u16_be(item_hit_ptr, 0).unwrap();
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = scratch;
+        loaded.cpu.gpr[4] = dialog_out_ptr;
+        loaded.cpu.gpr[5] = item_hit_ptr;
+        loaded.run_with_hle_imports(64);
+        assert_eq!(loaded.cpu.gpr[3], 0, "message {message:#06x}");
+        assert_eq!(loaded.memory.read_u16_be(item_hit_ptr), Some(0));
+    }
+}
+
+#[test]
+fn modal_help_toggles_balloons_once_per_press_without_replacing_selected_text() {
+    let (mut loaded, dialog, item_hit_ptr, _) = modal_edit_fixture();
+    let handle = loaded
+        .memory
+        .read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET)
+        .unwrap();
+    let ptr = loaded.memory.read_u32_be(handle).unwrap();
+    let original =
+        ppc_te_text_bytes(&mut loaded.memory, &test_handle_records!(loaded), handle).unwrap();
+    loaded
+        .memory
+        .write_u16_be(ptr + PPC_TE_SEL_START_OFFSET, 1)
+        .unwrap();
+    loaded
+        .memory
+        .write_u16_be(ptr + PPC_TE_SEL_END_OFFSET, 3)
+        .unwrap();
+
+    for (what, message, modifiers, enabled) in [
+        (3, 0x0e05, 0x1000, true), // Control-E
+        (5, 0x0e05, 0x1000, true), // auto-key
+        (3, 0x7205, 0x0100, true), // Command-Help
+        (3, 0x7205, 0, false),     // Help
+        (5, 0x7205, 0, false),
+    ] {
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = 0;
+        loaded.cpu.gpr[4] = item_hit_ptr;
+        loaded.set_event_queue([PpcQueuedEvent {
+            what,
+            message,
+            modifiers,
+            when: 0,
+            where_v: 0,
+            where_h: 0,
+        }]);
+        let probe = loaded.run_with_hle_imports(64);
+        assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
+        assert_eq!(loaded.toolbox_startup.help_balloons_enabled, enabled);
+        assert_eq!(loaded.memory.read_u16_be(item_hit_ptr), Some(0));
+        assert_eq!(
+            loaded.memory.read_u16_be(ptr + PPC_TE_SEL_START_OFFSET),
+            Some(1)
+        );
+        assert_eq!(
+            loaded.memory.read_u16_be(ptr + PPC_TE_SEL_END_OFFSET),
+            Some(3)
+        );
+        assert_eq!(
+            ppc_te_text_bytes(&mut loaded.memory, &test_handle_records!(loaded), handle).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
 fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
     let (mut loaded, dialog, item_hit_ptr, item_text_handles) = modal_edit_fixture();
     // Macintosh Toolbox Essentials (1992), p. 6-88: Tab selects the whole
@@ -2441,49 +2880,54 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
     let left = (0x7b << 8) | 0x1c;
     let right = (0x7c << 8) | 0x1d;
     let shift = 0x0200;
+    const SELECT: u32 = u32::MAX;
     for (message, modifiers, expected_field, start, end) in [
         (tab, 0, 1usize, 0, 5),
         (right, 0, 1, 5, 5),
+        // Shift-arrows step from the corresponding selection edge.
+        (0x0061, 0x0100, 1, 0, 5),
+        (left, shift, 1, 0, 0),
+        (0x0061, 0x0100, 1, 0, 5),
+        (right, shift, 1, 5, 5),
         // Paste the initially empty scrap over the last letter, then retype it.
-        (left, shift, 1, 4, 5),
+        (SELECT, 0, 1, 4, 5),
         (0x0956, 0x0100, 1, 4, 4),
         (0x0173, 0, 1, 5, 5),
         (left, 0, 1, 4, 4),
-        (left, shift, 1, 3, 4),
-        (left, shift, 1, 2, 4),
-        // Copy "ia" from Alias without losing the moving edge.
+        (left, shift, 1, 3, 3),
+        (SELECT, 0, 1, 2, 4),
+        // Copy "ia" from Alias.
         (0x0863, 0x0100, 1, 2, 4),
-        // An ignored Command-S leaves the left edge active for Shift-Right.
+        // Command-S leaves the selected text intact.
         (0x0173, 0x0100, 1, 2, 4),
-        // Command-arrows preserve the range and its active left edge.
+        // Command-arrows preserve the range.
         (left, 0x0100, 1, 2, 4),
         (right, 0x0100, 1, 2, 4),
         (0x7e1e, 0x0100, 1, 2, 4),
         (0x7d1f, 0x0100, 1, 2, 4),
         (right, 0x0100 | shift, 1, 2, 4),
-        (right, shift, 1, 3, 4),
-        (right, shift, 1, 4, 4),
-        (right, shift, 1, 4, 5),
-        (right, shift, 1, 4, 5),
-        (right, 0, 1, 5, 5),
+        (right, shift, 1, 5, 5),
         (tab, 0, 0, 0, 5),
         (left, 0, 0, 0, 0),
         (left, shift, 0, 0, 0),
-        (right, shift, 0, 0, 1),
+        (right, shift, 0, 1, 1),
         (left, shift, 0, 0, 0),
-        (right, shift, 0, 0, 1),
+        (SELECT, 0, 0, 0, 1),
         // Replace P with "ia", then cut and paste just the "a".
         (0x0976, 0x0100, 0, 2, 2),
-        (left, shift, 0, 1, 2),
+        (SELECT, 0, 0, 1, 2),
         (0x0758, 0x0100, 0, 1, 1),
         (0x0976, 0x0100, 0, 2, 2),
         // At a caret, Copy and Cut both clear the scrap. Reselect and
         // copy "i" between them so each starts with nonempty scrap.
         (0x0843, 0x0100, 0, 2, 2),
         (left, 0, 0, 1, 1),
-        (left, shift, 0, 0, 1),
+        (SELECT, 0, 0, 0, 1),
         (0x0843, 0x0100, 0, 0, 1),
-        (right, 0, 0, 1, 1),
+        // Right steps past the selected "i" and the adjacent "a".
+        // Return between the letters for the empty Cut.
+        (right, 0, 0, 2, 2),
+        (left, 0, 0, 1, 1),
         (0x0778, 0x0100, 0, 1, 1),
         // Command-Backspace and Command-Forward Delete leave both
         // neighbors of the insertion point intact.
@@ -2492,8 +2936,14 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
         // Control-J inserts the Chicago forward-delete symbol, not a line break.
         (0x260a, 0x1000, 0, 2, 2),
         (0x3308, 0, 0, 1, 1),
-        // Control-B/F/G/N/O insert symbols. Control-P is ignored.
-        (0x2310, 0x1000, 0, 1, 1),
+        // Mac OS 8.1 displays both Control-P and an unhandled F5 as a down arrow.
+        (0x2310, 0x1100, 0, 1, 1),
+        (0x2310, 0x1000, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        (0x6010, 0x0100, 0, 1, 1),
+        (0x6010, 0, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
+        // Control-B/F/G/N/O insert symbols.
         (0x0b02, 0x1000, 0, 2, 2),
         (0x3308, 0, 0, 1, 1),
         (0x0306, 0x1000, 0, 2, 2),
@@ -2516,11 +2966,6 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
         (0x7704, 0x0100, 0, 1, 1),
         (0x7704, 0, 0, 2, 2),
         (0x3308, 0, 0, 1, 1),
-        (0x0e05, 0x1000, 0, 2, 2),
-        (0x3308, 0, 0, 1, 1),
-        (0x7205, 0x0100, 0, 1, 1),
-        (0x7205, 0, 0, 2, 2),
-        (0x3308, 0, 0, 1, 1),
         (0x280b, 0x1000, 0, 2, 2),
         (0x3308, 0, 0, 1, 1),
         (0x250c, 0x1000, 0, 2, 2),
@@ -2539,6 +2984,14 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
         .into_iter()
         .flat_map(|key| [(key, 0x1000, 0, 2, 2), (0x3308, 0, 0, 1, 1)]))
     {
+        // Set up clipboard ranges explicitly, independent of arrow handling.
+        if message == SELECT {
+            let handle = loaded.memory.read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET).unwrap();
+            let ptr = loaded.memory.read_u32_be(handle).unwrap();
+            loaded.memory.write_u16_be(ptr + PPC_TE_SEL_START_OFFSET, start).unwrap();
+            loaded.memory.write_u16_be(ptr + PPC_TE_SEL_END_OFFSET, end).unwrap();
+            continue;
+        }
         loaded.cpu.pc = loaded.entry_pc;
         loaded.cpu.lr = PPC_HALT_PC;
         loaded.cpu.gpr[3] = 0; // no filter proc
@@ -2595,17 +3048,17 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
                 | 0x2d0e
                 | 0x1f0f
                 | 0x2310
+                | 0x6010
                 | 0x0001
                 | 0x0204
                 | 0x7704
-                | 0x0e05
-                | 0x7205
                 | 0x280b
                 | 0x250c
                 | 0x740b
                 | 0x790c
         ) {
             let expected = match message {
+                0x2310 | 0x6010 if modifiers & 0x0100 == 0 => &b"i\x10ailot"[..],
                 0x0b02 => &b"i\x02ailot"[..],
                 0x0306 => &b"i\x06ailot"[..],
                 0x0507 => &b"i\x07ailot"[..],
@@ -2613,7 +3066,6 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
                 0x1f0f => &b"i\x0failot"[..],
                 0x0001 | 0x7301 if modifiers & 0x0100 == 0 => &b"i\x01ailot"[..],
                 0x0204 | 0x7704 if modifiers & 0x0100 == 0 => &b"i\x04ailot"[..],
-                0x0e05 | 0x7205 if modifiers & 0x0100 == 0 => &b"i\x05ailot"[..],
                 0x280b | 0x740b if modifiers & 0x0100 == 0 => &b"i\x0bailot"[..],
                 0x250c => &b"i\x0cailot"[..],
                 0x790c if modifiers == 0 => &b"i\x0b\x0cailot"[..],
@@ -2878,53 +3330,36 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
     assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET), Some(7));
     assert_eq!(edge_probe(&mut loaded), white);
 
-    // Up and Down take the caret to the boundaries of a one-line field.
-    for (message, caret) in [(0x7e1e, 0), (0x7d1f, 7)] {
-        modal(
-            &mut loaded,
-            PpcQueuedEvent {
-                what: 3,
-                message,
-                when: 0,
-                where_v: 0,
-                where_h: 0,
-                modifiers: 0,
-            },
-        );
+    // Mac OS 8.1 Find File moves to a single-line boundary even with Shift
+    // held. Start in the middle so either unintended selection is visible.
+    let arrow = |message, modifiers| PpcQueuedEvent {
+        what: 3, message, when: 0, where_v: 0, where_h: 0, modifiers,
+    };
+    let shift = 0x0200;
+    for (message, modifiers, caret) in [
+        (0x7e1e, 0, 0),
+        (0x7d1f, 0, 7),
+        (0x7e1e, shift, 0),
+        (0x7d1f, shift, 7),
+    ] {
+        let _ = loaded.memory.write_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET, 3);
+        let _ = loaded.memory.write_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET, 3);
+        modal(&mut loaded, arrow(message, modifiers));
         assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET), Some(caret));
         assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET), Some(caret));
         let text = ppc_te_text_bytes(&mut loaded.memory, &test_handle_records!(loaded), te_handle);
         assert_eq!(text.as_deref(), Some(&b"Pilotx\x8e"[..]));
+        assert_eq!(edge_probe(&mut loaded), white);
     }
 
-    // Shift extends from the insertion point and redraws before typing.
-    let _ = loaded.memory.write_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET, 3);
-    let _ = loaded.memory.write_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET, 3);
-    for (message, start, end) in [
-        (0x7e1e, 0, 3),
-        (0x7e1e, 0, 3),
-        (0x7d1f, 3, 7),
-        (0x7e1e, 0, 3),
-    ] {
-        modal(
-            &mut loaded,
-            PpcQueuedEvent {
-                what: 3,
-                message,
-                when: 0,
-                where_v: 0,
-                where_h: 0,
-                modifiers: 0x0200,
-            },
-        );
-        assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET), Some(start));
-        assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET), Some(end));
-        assert_eq!(edge_probe(&mut loaded) != white, end == 7);
-    }
-    modal(
-        &mut loaded,
-        PpcQueuedEvent { what: 3, message: 0x7d1f, when: 0, where_v: 0, where_h: 0, modifiers: 0 },
-    );
+    // In a single-line field Shift-Left moves without selecting the last letter.
+    modal(&mut loaded, arrow(0x7b1c, shift));
+    assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET), Some(6));
+    assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET), Some(6));
+    assert_eq!(edge_probe(&mut loaded), white);
+    modal(&mut loaded, arrow(0x7e1e, shift));
+    assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET), Some(0));
+    assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET), Some(0));
 
     // Command-A must show the selection before a replacement key arrives.
     assert_eq!(edge_probe(&mut loaded), white);
@@ -3022,6 +3457,22 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         modal(&mut loaded, PpcQueuedEvent { when, ..pointer(what, h) });
         assert_eq!(selection(&mut loaded), expected, "h={h}");
     }
+    // Leaving the field vertically selects to an endpoint even if the
+    // pointer stays in the same column. Re-entering restores the caret.
+    let h = middle + 1;
+    for (when, what, v, expected) in [
+        (20, 1, 62, (1, 1)),
+        (22, 0, field.0 - 1, (0, 1)),
+        (24, 0, 62, (1, 1)),
+        (26, 0, field.2, (1, 11)),
+        (28, 2, field.2, (1, 11)),
+    ] {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: what != 2, mouse_v: v, mouse_h: h, ..PpcInputSnapshot::default()
+        });
+        modal(&mut loaded, PpcQueuedEvent { when, where_v: v, ..pointer(what, h) });
+        assert_eq!(selection(&mut loaded), expected, "v={v}, event={what}");
+    }
     // Returning to the drag origin is a fresh click, even within DoubleTime.
     for (when, button, what, h, expected) in [
         (40, true, 1, 81, (0, 0)),
@@ -3036,14 +3487,14 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         assert_eq!(selection(&mut loaded), expected);
     }
 
-    // Down moves to the end of the single line. A quick return to
-    // the original position must place the caret, not select a word.
+    // Mac OS 8.1 Find File keeps the first click across arrow navigation.
+    // Down moves the caret, but the second click still selects "Pilot".
     modal(&mut loaded, PpcQueuedEvent {
         when: 52, message: (0x7d << 8) | 0x1f, ..pointer(3, 81)
     });
     assert_eq!(selection(&mut loaded), (11, 11));
     modal(&mut loaded, PpcQueuedEvent { when: 55, ..pointer(1, 81) });
-    assert_eq!(selection(&mut loaded), (0, 0));
+    assert_eq!(selection(&mut loaded), (0, 5));
 
     // A background press interrupts the pair even if the caret stays put.
     modal(&mut loaded, PpcQueuedEvent { when: 58, ..pointer(1, 5) });
@@ -3055,9 +3506,17 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
     assert_eq!(selection(&mut loaded), (0, 0));
 
     // A genuine double-click still extends and reverses by whole words.
+    let edge = text_left + b"Pilot".iter()
+        .map(|&byte| ppc_text_byte_advance_for_font(byte, 3, 9))
+        .sum::<i16>();
+    let next_middle = edge + ppc_text_byte_advance_for_font(b' ', 3, 9)
+        + ppc_text_byte_advance_for_font(b'P', 3, 9) / 2;
     modal(&mut loaded, PpcQueuedEvent { when: 100, ..pointer(1, 86) });
     for (button, what, h, expected) in [
         (true, 1, 86, (0, 5)),
+        // Mac OS 8.1 keeps the second word out until the caret enters it.
+        (true, 0, next_middle, (0, 6)),
+        (true, 0, next_middle + 1, (0, 11)),
         (true, 0, 200, (0, 11)),
         (true, 0, 86, (0, 5)),
         (false, 2, 200, (0, 11)),
@@ -3070,12 +3529,105 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         assert_eq!(edge_probe(&mut loaded) != white, expected.1 == 11);
     }
 
+    // A rapid Shift-click back on the original word snaps to its end.
+    modal(&mut loaded, PpcQueuedEvent {
+        when: 110, modifiers: 0x0200, ..pointer(1, 86)
+    });
+    assert_eq!(selection(&mut loaded), (0, 5));
+
+    // Drag back from the second Pilot. The trailing half of the first
+    // word's final letter still leaves that word outside the selection.
+    let last_width = ppc_text_byte_advance_for_font(b't', 3, 9);
+    let last_middle = edge - last_width + last_width / 2;
+    modal(&mut loaded, PpcQueuedEvent { when: 150, ..pointer(1, next_middle) });
+    for (button, what, h, expected) in [
+        (true, 1, next_middle, (6, 11)),
+        (true, 0, last_middle, (0, 11)),
+        (false, 2, last_middle + 1, (5, 11)),
+    ] {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: button, mouse_v: 62, mouse_h: h, ..PpcInputSnapshot::default()
+        });
+        modal(&mut loaded, PpcQueuedEvent { when: 155, ..pointer(what, h) });
+        assert_eq!(selection(&mut loaded), expected);
+    }
+
+    // At the first caret of the word, keep the ordinary Shift anchor.
+    modal(&mut loaded, PpcQueuedEvent {
+        when: 160, modifiers: 0x0200, ..pointer(1, next_middle)
+    });
+    assert_eq!(selection(&mut loaded), (5, 6));
+
+    // Find File on Mac OS 8.1 anchors a new Shift-click at the left
+    // endpoint even after selecting whole words from right to left.
+    modal(&mut loaded, PpcQueuedEvent {
+        when: 195, modifiers: 0x0200, ..pointer(1, next_middle + 1)
+    });
+    assert_eq!(selection(&mut loaded), (5, 7));
+
+    // A rapid Shift-drag after a double-click fixes the word start.
+    // Crossing it releases the original word, unlike the second press.
+    let inside = next_middle + 1;
+    for (when, button, what, h, expected) in [
+        (220, false, 1, inside, (7, 7)),
+        (225, false, 1, inside, (6, 11)),
+        (230, true, 1, inside, (6, 11)),
+        (231, true, 0, next_middle, (6, 6)),
+        (232, true, 0, 86, (0, 6)),
+        (233, true, 0, inside, (6, 11)),
+        (234, false, 2, 86, (0, 6)),
+    ] {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: button, mouse_v: 62, mouse_h: h, ..PpcInputSnapshot::default()
+        });
+        modal(&mut loaded, PpcQueuedEvent {
+            when, modifiers: if when >= 230 { 0x0200 } else { 0 }, ..pointer(what, h)
+        });
+        assert_eq!(selection(&mut loaded), expected, "tick {when}");
+    }
+
+    // Repeating at the first caret of exactly the selected word fixes
+    // its end and still tracks whole words (Mac OS 8.1 Find File).
+    for (when, button, what, h, expected) in [
+        (250, false, 1, next_middle, (6, 6)),
+        (255, false, 1, next_middle, (6, 11)),
+        (260, true, 1, next_middle, (6, 11)),
+        (261, true, 0, inside, (6, 11)),
+        (262, true, 0, 86, (0, 11)),
+        (263, true, 0, next_middle, (6, 11)),
+        (264, false, 2, 200, (11, 11)),
+    ] {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: button, mouse_v: 62, mouse_h: h, ..PpcInputSnapshot::default()
+        });
+        modal(&mut loaded, PpcQueuedEvent {
+            when, modifiers: if when >= 260 { 0x0200 } else { 0 }, ..pointer(what, h)
+        });
+        assert_eq!(selection(&mut loaded), expected, "tick {when}");
+    }
+
+    // After dragging back over both words, a rapid Shift-drag from
+    // inside the second word can shrink the selection to the first.
+    for (when, button, what, h, expected) in [
+        (275, false, 1, inside, (7, 7)),
+        (280, true, 1, inside, (6, 11)),
+        (281, false, 2, 86, (0, 11)),
+        (285, true, 1, inside, (0, 11)),
+        (286, true, 0, 86, (0, 5)),
+        (287, false, 2, 86, (0, 5)),
+    ] {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: button, mouse_v: 62, mouse_h: h, ..PpcInputSnapshot::default()
+        });
+        modal(&mut loaded, PpcQueuedEvent {
+            when, modifiers: if when >= 285 { 0x0200 } else { 0 }, ..pointer(what, h)
+        });
+        assert_eq!(selection(&mut loaded), expected, "tick {when}");
+    }
+
     // At the right edge of Pilot, a single click places the caret after
     // the word. A double-click still selects it until the next pixel.
-    let edge = text_left + b"Pilot".iter()
-        .map(|&byte| ppc_text_byte_advance_for_font(byte, 3, 9))
-        .sum::<i16>();
-    for (when, h, expected) in [(200, edge, (0, 5)), (300, edge + 1, (5, 6))] {
+    for (when, h, expected) in [(300, edge, (0, 5)), (400, edge + 1, (5, 6))] {
         modal(&mut loaded, PpcQueuedEvent { when, ..pointer(1, h) });
         assert_eq!(selection(&mut loaded), (5, 5));
         modal(&mut loaded, PpcQueuedEvent { when: when + 5, ..pointer(1, h) });
@@ -3094,6 +3646,115 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
     }
     assert_eq!(selection(&mut loaded), (5, 6));
     assert_eq!(edge_probe(&mut loaded), white);
+
+    // Mac OS 8.1 Find File keeps a double-clicked word intact on a
+    // prompt Shift-click at the same position. A lone click has no word
+    // to preserve, and after DoubleTime the same press selects a prefix.
+    for (when, clicks, delay, expected) in [
+        (5000, 1, 5, (1, 1)),
+        (5100, 2, 5, (0, 5)),
+        (5200, 2, 60, (0, 1)),
+    ] {
+        for step in 0..clicks {
+            modal(&mut loaded, PpcQueuedEvent {
+                when: when + step * 5, ..pointer(1, middle + 1)
+            });
+        }
+        modal(&mut loaded, PpcQueuedEvent {
+            when: when + (clicks - 1) * 5 + delay, modifiers: 0x0200,
+            ..pointer(1, middle + 1)
+        });
+        assert_eq!(selection(&mut loaded), expected, "clicks={clicks} delay={delay}");
+    }
+
+    // Shift-clicking the start of a double-clicked word keeps it selected.
+    // Clicking inside a fresh word selection still selects its prefix.
+    for (when, h, expected) in [(5300, middle, (0, 5)), (5400, middle + 1, (0, 1))] {
+        modal(&mut loaded, PpcQueuedEvent { when, ..pointer(1, 86) });
+        modal(&mut loaded, PpcQueuedEvent { when: when + 5, ..pointer(1, 86) });
+        assert_eq!(selection(&mut loaded), (0, 5));
+        modal(&mut loaded, PpcQueuedEvent {
+            when: when + 45, modifiers: 0x0200, ..pointer(1, h)
+        });
+        assert_eq!(selection(&mut loaded), expected);
+    }
+
+    // Find File on Mac OS 8.1 steps past a double-clicked word.
+    // Up and Down clear the selection even with Shift held.
+    for (when, message, modifiers, edge) in [
+        (5424, 0x7e1e, 0x0200, 0),
+        (5436, 0x7d1f, 0x0200, 11),
+        (5448, 0x7b1c, 0, 0),
+        (5460, 0x7c1d, 0, 6),
+        (5472, 0x7b1c, 0x0200, 0),
+        (5484, 0x7c1d, 0x0200, 6),
+    ] {
+        modal(&mut loaded, PpcQueuedEvent { when, ..pointer(1, 86) });
+        modal(&mut loaded, PpcQueuedEvent { when: when + 5, ..pointer(1, 86) });
+        assert_eq!(selection(&mut loaded), (0, 5));
+        modal(&mut loaded, PpcQueuedEvent {
+            when: when + 10, modifiers, message, ..pointer(3, 86)
+        });
+        assert_eq!(selection(&mut loaded), (edge, edge));
+    }
+
+    // A stationary Shift-click from the end selects the entire field.
+    // A prompt plain click at the same point selects just the first word.
+    modal(&mut loaded, PpcQueuedEvent { when: 5500, ..pointer(1, 200) });
+    for (when, button, what) in [(5510, true, 1), (5512, true, 0), (5514, false, 2)] {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: button, mouse_v: 62, mouse_h: 81, ..PpcInputSnapshot::default()
+        });
+        modal(&mut loaded, PpcQueuedEvent {
+            when, modifiers: 0x0200, ..pointer(what, 81)
+        });
+        assert_eq!(selection(&mut loaded), (0, 11));
+    }
+    modal(&mut loaded, PpcQueuedEvent { when: 5520, ..pointer(1, 81) });
+    assert_eq!(selection(&mut loaded), (0, 5));
+
+    // Horizontal arrows move the caret without cancelling the pair
+    // or restarting DoubleTime when the key is pressed.
+    for (when, key_time, second, expected) in [
+        (5600, 5603, 5606, (0, 5)),
+        (5700, 5758, 5760, (0, 0)),
+    ] {
+        modal(&mut loaded, PpcQueuedEvent { when, ..pointer(1, 81) });
+        assert_eq!(selection(&mut loaded), (0, 0));
+        modal(&mut loaded, PpcQueuedEvent {
+            when: key_time, message: (0x7c << 8) | 0x1d, ..pointer(3, 81)
+        });
+        assert_eq!(selection(&mut loaded), (1, 1));
+        modal(&mut loaded, PpcQueuedEvent { when: second, ..pointer(1, 81) });
+        assert_eq!(selection(&mut loaded), expected);
+    }
+
+    // Backspace at offset zero, Select All and pasting an empty scrap leave the text intact.
+    // The next click selects just the first word in "Pilot Pilot".
+    for (when, message, modifiers, after_key) in [
+        (5800, (0x33 << 8) | 0x08, 0, (0, 0)),
+        (5900, u32::from(b'a'), 0x0100, (0, 11)),
+        (5930, u32::from(b'v'), 0x0100, (0, 0)),
+    ] {
+        modal(&mut loaded, PpcQueuedEvent { when, ..pointer(1, 81) });
+        assert_eq!(selection(&mut loaded), (0, 0));
+        modal(&mut loaded, PpcQueuedEvent {
+            when: when + 2, message, modifiers, ..pointer(3, 81)
+        });
+        assert_eq!(selection(&mut loaded), after_key);
+        modal(&mut loaded, PpcQueuedEvent { when: when + 5, ..pointer(1, 81) });
+        assert_eq!(selection(&mut loaded), (0, 5));
+    }
+
+    // Forward Delete at the end leaves the second Pilot available for selection.
+    modal(&mut loaded, PpcQueuedEvent { when: 5950, ..pointer(1, 200) });
+    assert_eq!(selection(&mut loaded), (11, 11));
+    modal(&mut loaded, PpcQueuedEvent {
+        when: 5952, message: (0x75 << 8) | 0x7f, ..pointer(3, 200)
+    });
+    assert_eq!(selection(&mut loaded), (11, 11));
+    modal(&mut loaded, PpcQueuedEvent { when: 5955, ..pointer(1, 200) });
+    assert_eq!(selection(&mut loaded), (6, 11));
 
     // Typing breaks a double-click sequence even at the same insertion point.
     modal(&mut loaded, PpcQueuedEvent { when: 6000, ..pointer(1, 81) });
@@ -3124,22 +3785,22 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         });
         assert_eq!(selection(&mut loaded), (start, 12));
     }
-    // A second Shift-click inside the range retracts the moving edge.
-    for (when, h, start) in [(6230, 90, 1), (6235, 91, 2), (6240, 81, 0)] {
+    // Each new Shift-click uses the current selection, even after a backward drag.
+    for (when, h, end) in [(6230, 90, 1), (6235, 91, 2), (6240, 200, 12)] {
         modal(&mut loaded, PpcQueuedEvent {
             when, modifiers: 0x0200, ..pointer(1, h)
         });
-        assert_eq!(selection(&mut loaded), (start, 12));
+        assert_eq!(selection(&mut loaded), (0, end));
     }
-    // Shift-Right retracts the moving edge of the backward drag.
+    // Shift-Right steps from the right edge even after a backward drag.
     // Clicking outside the dialog leaves both selection endpoints in place.
     modal(&mut loaded, PpcQueuedEvent { when: 6250, ..pointer(1, 5) });
     assert_eq!(selection(&mut loaded), (0, 12));
-    for (key, start) in [(0x1d, 1), (0x1d, 2), (0x1c, 1)] {
+    for (key, caret) in [(0x1d, 12), (0x1c, 11), (0x1d, 12)] {
         modal(&mut loaded, PpcQueuedEvent {
             when: 6300, modifiers: 0x0200, message: key, ..pointer(3, 81)
         });
-        assert_eq!(selection(&mut loaded), (start, 12));
+        assert_eq!(selection(&mut loaded), (caret, caret));
     }
 }
 
@@ -3601,10 +4262,10 @@ fn import_bindings_classify_dialog_imports() {
         ("AppearanceLib", "ParamText", PpcImportDispatcherTarget::ParamText),
         ("DialogsLib", "ParamText", PpcImportDispatcherTarget::ParamText),
         ("CarbonLib", "ParamText", PpcImportDispatcherTarget::ParamText),
-        ("InterfaceLib", "paramtext", PpcImportDispatcherTarget::ParamText),
-        ("AppearanceLib", "paramtext", PpcImportDispatcherTarget::ParamText),
-        ("DialogsLib", "paramtext", PpcImportDispatcherTarget::ParamText),
-        ("CarbonLib", "paramtext", PpcImportDispatcherTarget::ParamText),
+        ("InterfaceLib", "paramtext", PpcImportDispatcherTarget::ParamTextCString),
+        ("AppearanceLib", "paramtext", PpcImportDispatcherTarget::ParamTextCString),
+        ("DialogsLib", "paramtext", PpcImportDispatcherTarget::ParamTextCString),
+        ("CarbonLib", "paramtext", PpcImportDispatcherTarget::ParamTextCString),
         ("InterfaceLib", "Alert", PpcImportDispatcherTarget::AlertReturnDefault(crate::dialog_manager::AlertKind::Alert)),
         ("AppearanceLib", "Alert", PpcImportDispatcherTarget::AlertReturnDefault(crate::dialog_manager::AlertKind::Alert)),
         ("DialogsLib", "Alert", PpcImportDispatcherTarget::AlertReturnDefault(crate::dialog_manager::AlertKind::Alert)),
@@ -5571,7 +6232,7 @@ fn dialog_clipboard_editing_commands_dispatch_with_canonical_evaluation() {
     assert_eq!(probe.unsupported_import_index, None);
 }
 
-fn make_test_ditl_item_typed(
+pub(super) fn make_test_ditl_item_typed(
     top: i16,
     left: i16,
     bottom: i16,
@@ -5598,7 +6259,7 @@ fn make_test_ditl_item(top: i16, left: i16, bottom: i16, right: i16, title: &[u8
     make_test_ditl_item_typed(top, left, bottom, right, PPC_DIALOG_ITEM_BUTTON, title)
 }
 
-fn make_test_ditl(items: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn make_test_ditl(items: &[Vec<u8>]) -> Vec<u8> {
     let count_minus_one = items.len().saturating_sub(1) as i16;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&count_minus_one.to_be_bytes());
@@ -10646,25 +11307,23 @@ fn draw_dialog_leaves_missing_icon_items_blank() {
     }
 }
 
-#[test]
-fn dialog_select_update_sends_draw_to_every_custom_definition_control() {
-    // WarCraft II's Startup Options dialog: DialogSelect handles the update
-    // event by queueing drawCntl for each CDEF-backed item. A definition that
-    // returns re-enters DialogSelect with its own registers, and its result in
-    // r3 can address a zero word that reads like a null event. The Control
-    // Manager still sends drawCntl to every visible control. Inside
-    // Macintosh: Macintosh Toolbox Essentials (1992), pp. 5-109--5-112.
+const CONTROL_DEFINITION_LOG: u32 = 0x0180_0080;
+const CONTROL_DEFINITION_RECTS: [[i16; 4]; 3] =
+    [[10, 10, 30, 150], [40, 10, 60, 150], [70, 10, 90, 150]];
+
+/// Loads a visible dialog with a control in each of `rects`, drawn by a native
+/// PowerPC definition. The definition counts its calls at `CONTROL_DEFINITION_LOG +
+/// 16`, records its last message at `+ 8` and each control handle from `+ 32`,
+/// and sets r3 with the instruction `result`.
+fn load_custom_definition_dialog(result: u32, rects: [[i16; 4]; 3]) -> (PpcLoadedApp, u32) {
     const VECTOR: u32 = 0x0180_0000;
-    const MARKER: u32 = VECTOR + 0x80;
     const DEFINITION_ID: i16 = 1002;
     let pef = synthetic_pef_with_import(b"GetNewDialog");
     let mut loaded = load_pef_application(&pef).unwrap();
     loaded.memory.add_region(VECTOR, vec![0; 0x100]);
     loaded.memory.write_u32_be(VECTOR, VECTOR + 8).unwrap();
     loaded.memory.write_u32_be(VECTOR + 4, PPC_DATA_BASE).unwrap();
-    // Count every definition call at MARKER+16, log each control handle from
-    // MARKER+32, remember the last message, and return a pointer to a zero
-    // word in r3.
+    // r12 addresses CONTROL_DEFINITION_LOG.
     for (index, word) in [
         0x3d80_0180u32, // lis r12, VECTOR@h
         0x618c_0080,    // ori r12, r12, 0x80
@@ -10675,8 +11334,8 @@ fn dialog_select_update_sends_draw_to_every_custom_definition_control() {
         0x908a_0020,    // stw r4, 32(r10)
         0x396b_0001,    // addi r11, r11, 1
         0x916c_0010,    // stw r11, 16(r12)
-        0x386c_0070,    // addi r3, r12, 0x70
-        0x4e80_0020,    // blr
+        result,
+        0x4e80_0020, // blr
     ]
     .into_iter()
     .enumerate()
@@ -10712,7 +11371,6 @@ fn dialog_select_update_sends_draw_to_every_custom_definition_control() {
         bytes.extend_from_slice(data);
         bytes
     };
-    let rects = [[10i16, 10, 30, 150], [40, 10, 60, 150], [70, 10, 90, 150]];
     let mut ditl = (rects.len() as i16 - 1).to_be_bytes().to_vec();
     let mut resources = vec![(*b"CDEF", DEFINITION_ID, descriptor)];
     for (index, rect) in rects.into_iter().enumerate() {
@@ -10752,6 +11410,21 @@ fn dialog_select_update_sends_draw_to_every_custom_definition_control() {
     let dialog = loaded.cpu.gpr[3];
     assert_ne!(dialog, 0);
     assert_eq!(loaded.controls.records().len(), rects.len());
+    (loaded, dialog)
+}
+
+#[test]
+fn dialog_select_update_sends_draw_to_every_custom_definition_control() {
+    // WarCraft II's Startup Options dialog: DialogSelect handles the update
+    // event by queueing drawCntl for each CDEF-backed item. A definition that
+    // returns re-enters DialogSelect with its own registers, and its result in
+    // r3 can address a zero word that reads like a null event. The Control
+    // Manager still sends drawCntl to every visible control. Inside
+    // Macintosh: Macintosh Toolbox Essentials (1992), pp. 5-109--5-112.
+    const MARKER: u32 = CONTROL_DEFINITION_LOG;
+    // addi r3, r12, 0x70: a pointer to a zero word.
+    let (mut loaded, dialog) = load_custom_definition_dialog(0x386c_0070, CONTROL_DEFINITION_RECTS);
+    let controls = loaded.controls.records().len();
     let calls_before_update = loaded.memory.read_u32_be(MARKER + 16).unwrap();
 
     let scratch = PPC_DATA_BASE + 0x1000;
@@ -10779,13 +11452,13 @@ fn dialog_select_update_sends_draw_to_every_custom_definition_control() {
     assert_eq!(loaded.cpu.pc, loaded.halt_pc);
     assert_eq!(
         loaded.memory.read_u32_be(MARKER + 16),
-        Some(calls_before_update + rects.len() as u32),
+        Some(calls_before_update + controls as u32),
         "every control must receive drawCntl"
     );
     assert_eq!(loaded.memory.read_u32_be(MARKER + 8), Some(0));
     assert_eq!(loaded.cpu.gpr[3], 0);
     // DrawControls order: reverse creation, so the first item is frontmost.
-    let drawn = (calls_before_update..calls_before_update + rects.len() as u32)
+    let drawn = (calls_before_update..calls_before_update + controls as u32)
         .map(|call| loaded.memory.read_u32_be(MARKER + 32 + call * 4).unwrap())
         .collect::<Vec<_>>();
     let created = loaded
@@ -10796,6 +11469,91 @@ fn dialog_select_update_sends_draw_to_every_custom_definition_control() {
         .rev()
         .collect::<Vec<_>>();
     assert_eq!(drawn, created);
+}
+
+#[test]
+fn modal_dialog_lets_an_application_definition_track_its_control() {
+    // PageMaker 7's Page size pop-up is a control whose own definition opens
+    // the menu when it receives autoTrack. ModalDialog tracks a control item
+    // with TrackControl and then reports the item. When testCntl reports no
+    // part, the press goes to the item underneath, if there is one. A press
+    // that testCntl accepts never does, even if autoTrack cannot be sent.
+    // Macintosh Toolbox Essentials (1992), pp. 5-109 and 6-82.
+    const TEST_CNTL: u32 = 1;
+    const AUTO_TRACK: u32 = 8;
+    let [first, second, third] = CONTROL_DEFINITION_RECTS;
+    // (li r3, part; third item; autoTrack can be sent; definition calls; last
+    // message; item hit)
+    for (result, third, callable, calls, message, item) in [
+        (0x3860_000a, third, true, 2, AUTO_TRACK, Some(2)),
+        (0x3860_0000, third, true, 1, TEST_CNTL, None),
+        (0x3860_000a, second, true, 2, AUTO_TRACK, Some(2)),
+        (0x3860_0000, second, true, 1, TEST_CNTL, Some(3)),
+        (0x3860_000a, second, false, 1, TEST_CNTL, None),
+    ] {
+        let (mut loaded, _dialog) = load_custom_definition_dialog(result, [first, second, third]);
+        let handle = loaded.controls.records()[1].handle;
+        let control = loaded.memory.read_u32_be(handle).unwrap();
+        loaded
+            .memory
+            .write_u32_be(control + PPC_CONTROL_ACTION_OFFSET, u32::MAX)
+            .unwrap();
+        if !callable {
+            super::control_manager::make_definition_uncallable_after_next_message(
+                &mut loaded,
+                control,
+            );
+        }
+        let before = loaded
+            .memory
+            .read_u32_be(CONTROL_DEFINITION_LOG + 16)
+            .unwrap();
+        let item_hit = PPC_DATA_BASE + 0x1000;
+        loaded.memory.add_region(item_hit, vec![0; 16]);
+        loaded.set_event_queue([PpcQueuedEvent {
+            what: 1,
+            message: 0,
+            when: 0,
+            where_v: 50,
+            where_h: 40,
+            modifiers: 0,
+        }]);
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: true,
+            mouse_v: 50,
+            mouse_h: 40,
+            ..PpcInputSnapshot::default()
+        });
+        loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::ModalDialog;
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = 0;
+        loaded.cpu.gpr[4] = item_hit;
+
+        let probe = loaded.run_with_hle_imports(1024);
+
+        assert_eq!(probe.unsupported_import_index, None);
+        assert_eq!(loaded.cpu.pc == loaded.halt_pc, item.is_some());
+        assert_eq!(loaded.memory.read_u16_be(item_hit), Some(item.unwrap_or(0)));
+        assert_eq!(
+            loaded.memory.read_u32_be(CONTROL_DEFINITION_LOG + 16),
+            Some(before + calls)
+        );
+        assert_eq!(
+            loaded.memory.read_u32_be(CONTROL_DEFINITION_LOG + 8),
+            Some(message)
+        );
+        assert_eq!(
+            loaded
+                .memory
+                .read_u32_be(CONTROL_DEFINITION_LOG + 32 + before * 4),
+            Some(handle)
+        );
+        assert!(loaded
+            .toolbox_startup
+            .control_definition_tracking
+            .is_empty());
+    }
 }
 
 /// Diablo II's Options dialog ('dlgx' kDialogFlagsUseControlHierarchy) reads
@@ -11052,7 +11810,7 @@ fn styled_dialog_text_lines_are_spaced_by_the_fonts_classic_line_height() {
         foreground: PpcRgbColor { red: 0, green: 0, blue: 0 },
         background: None,
     };
-    ppc_draw_styled_dialog_text(&mut loaded.memory, &loaded.gworlds, rect, b"H\rH", style, None);
+    ppc_draw_styled_dialog_text(&mut loaded.memory, &loaded.gworlds, rect, b"H\rH", style, PPC_DIALOG_ITEM_STATIC_TEXT, None);
     let mut first_ink = |rows: std::ops::Range<u32>| {
         rows.into_iter().find(|&row| {
             (0..100u32).any(|x| {
@@ -11347,6 +12105,169 @@ fn modal_dialog_slider_thumb_follows_the_held_mouse_to_the_release_point() {
     assert!(!matches!(probe.result, PpcRunResult::CycleLimit { .. }));
     assert_eq!(loaded.memory.read_u16_be(item_hit_ptr), Some(1));
     assert_eq!(value(&mut loaded), Some(10));
+}
+
+/// A visible dialog whose only item is a horizontal scroll bar: 16-pixel
+/// arrows, a 100-pixel track, range 0 to 100 and value 50. Its box covers
+/// local h 78..94 and travels 84 pixels.
+fn scroll_bar_dialog_fixture() -> (PpcLoadedApp, u32, u32) {
+    let mut loaded = load_pef_application(&synthetic_pef_with_import(b"GetNewDialog")).unwrap();
+    let mut dlog = vec![0; 22];
+    for (offset, value) in [(0, 60i16), (2, 80), (4, 240), (6, 400)] {
+        dlog[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    dlog[10] = 1;
+    dlog[18..20].copy_from_slice(&128i16.to_be_bytes());
+    let mut ditl = vec![0; 18];
+    for (offset, value) in [(6, 40i16), (8, 20), (10, 56), (12, 152)] {
+        ditl[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    ditl[14] = PPC_DIALOG_ITEM_RESOURCE_CONTROL;
+    ditl[15] = 2;
+    ditl[16..18].copy_from_slice(&200i16.to_be_bytes());
+    let mut cntl = vec![0; 23];
+    for (offset, value) in [(4, 16i16), (6, 132), (8, 50), (12, 100), (16, 16)] {
+        cntl[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    cntl[10] = 1;
+    for (res_type, res_id, data) in [
+        (*b"DLOG", 128, dlog),
+        (*b"DITL", 128, ditl),
+        (*b"CNTL", 200, cntl),
+    ] {
+        let ref_num = *loaded.process_file_system.current_resource_file;
+        loaded
+            .process_file_system
+            .push_vfs_resource(PpcVfsResourceRecord {
+                ref_num,
+                path: String::new(),
+                res_type: u32::from_be_bytes(res_type),
+                res_id,
+                name: Vec::new(),
+                data: data.into(),
+                raw_data: None,
+                raw_attrs: None,
+                attrs: 0,
+                handle: 0,
+            });
+    }
+    loaded.cpu.gpr[3] = 128;
+    loaded.run_with_hle_imports(128);
+    let dialog = loaded.cpu.gpr[3];
+    let items_handle = loaded
+        .memory
+        .read_u32_be(dialog + PPC_DIALOG_ITEMS_OFFSET)
+        .unwrap();
+    let items_ptr = loaded.memory.read_u32_be(items_handle).unwrap();
+    let control_handle = loaded.memory.read_u32_be(items_ptr + 2).unwrap();
+    let control = loaded.memory.read_u32_be(control_handle).unwrap();
+    loaded
+        .current_gworld
+        .with_mut(|current_gworld| *current_gworld = dialog);
+    (loaded, dialog, control)
+}
+
+fn scroll_bar_value(loaded: &mut PpcLoadedApp, control: u32) -> Option<u16> {
+    loaded
+        .memory
+        .read_u16_be(control + PPC_CONTROL_VALUE_OFFSET)
+}
+
+#[test]
+fn modal_dialog_drags_a_scroll_box_until_release() {
+    let (mut loaded, dialog, control) = scroll_bar_dialog_fixture();
+    assert_eq!(scroll_bar_value(&mut loaded, control), Some(50));
+    let bounds = ppc_dialog_global_bounds(&mut loaded.memory, &loaded.gworlds, dialog).unwrap();
+    let press = (bounds.0 + 48, bounds.1 + 85);
+    let item_hit_ptr = PPC_DATA_BASE + 0x1000;
+    loaded.memory.add_region(item_hit_ptr, vec![0; 2]);
+    loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::ModalDialog;
+    let run_modal = |loaded: &mut PpcLoadedApp, button: bool, (v, h): (i16, i16)| {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: button,
+            mouse_v: v,
+            mouse_h: h,
+            ..PpcInputSnapshot::default()
+        });
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = 0;
+        loaded.cpu.gpr[4] = item_hit_ptr;
+        let probe = loaded.run_with_hle_imports(64);
+        matches!(probe.result, PpcRunResult::Halted { .. })
+    };
+
+    // Held, the bar keeps its value; a quarter of the travel is 21 pixels.
+    loaded.set_event_queue([modal_filter_mouse_down(press.0, press.1)]);
+    assert!(!run_modal(&mut loaded, true, press));
+    assert!(!run_modal(&mut loaded, true, (press.0, press.1 + 21)));
+    assert_eq!(scroll_bar_value(&mut loaded, control), Some(50));
+    assert_eq!(loaded.memory.read_u16_be(item_hit_ptr), Some(0));
+    assert!(loaded.toolbox_startup.scroll_outline.is_some());
+
+    // Dropped, it takes the new value and ModalDialog reports the item.
+    assert!(run_modal(&mut loaded, false, (press.0, press.1 + 21)));
+    assert_eq!(scroll_bar_value(&mut loaded, control), Some(75));
+    assert_eq!(loaded.memory.read_u16_be(item_hit_ptr), Some(1));
+    assert!(loaded.toolbox_startup.scroll_outline.is_none());
+
+    // Released far from the bar, nothing changes and nothing is reported.
+    loaded.memory.write_u16_be(item_hit_ptr, 0).unwrap();
+    let press = (press.0, press.1 + 21);
+    loaded.set_event_queue([modal_filter_mouse_down(press.0, press.1)]);
+    assert!(!run_modal(&mut loaded, true, press));
+    assert!(!run_modal(&mut loaded, false, (press.0 + 80, press.1 - 21)));
+    assert_eq!(scroll_bar_value(&mut loaded, control), Some(75));
+    assert_eq!(loaded.memory.read_u16_be(item_hit_ptr), Some(0));
+    assert!(loaded.toolbox_startup.scroll_outline.is_none());
+    assert!(loaded.toolbox_startup.modal_dialog_scroll_box.is_none());
+}
+
+#[test]
+fn dialog_select_drags_a_scroll_box_until_release() {
+    let (mut loaded, dialog, control) = scroll_bar_dialog_fixture();
+    let bounds = ppc_dialog_global_bounds(&mut loaded.memory, &loaded.gworlds, dialog).unwrap();
+    let press = (bounds.0 + 48, bounds.1 + 85);
+    let event_ptr = PPC_DATA_BASE + 0x1000;
+    let dialog_out = event_ptr + 0x20;
+    let item_hit_ptr = event_ptr + 0x24;
+    loaded.memory.add_region(event_ptr, vec![0; 0x28]);
+    ppc_write_event_record(&mut loaded.memory, event_ptr, 1, 0, 0, press.0, press.1, 0);
+    loaded.imports[0].dispatcher_target = PpcImportDispatcherTarget::DialogCompatibility(
+        PpcDialogCompatibilityOperation::DialogSelect,
+    );
+    let run_select = |loaded: &mut PpcLoadedApp, button: bool, (v, h): (i16, i16)| {
+        loaded.set_input_snapshot(PpcInputSnapshot {
+            mouse_button: button,
+            mouse_v: v,
+            mouse_h: h,
+            ..PpcInputSnapshot::default()
+        });
+        loaded.cpu.pc = loaded.entry_pc;
+        loaded.cpu.lr = PPC_HALT_PC;
+        loaded.cpu.gpr[3] = event_ptr;
+        loaded.cpu.gpr[4] = dialog_out;
+        loaded.cpu.gpr[5] = item_hit_ptr;
+        let probe = loaded.run_with_hle_imports(64);
+        matches!(probe.result, PpcRunResult::Halted { .. })
+    };
+
+    assert!(!run_select(&mut loaded, true, press));
+    assert!(!run_select(&mut loaded, true, (press.0, press.1 + 21)));
+    assert_eq!(scroll_bar_value(&mut loaded, control), Some(50));
+    assert!(run_select(&mut loaded, false, (press.0, press.1 + 21)));
+    assert_eq!(loaded.cpu.gpr[3], 1);
+    assert_eq!(loaded.memory.read_u16_be(item_hit_ptr), Some(1));
+    assert_eq!(scroll_bar_value(&mut loaded, control), Some(75));
+
+    // Released far from the bar, nothing changes and nothing is reported.
+    let press = (press.0, press.1 + 21);
+    ppc_write_event_record(&mut loaded.memory, event_ptr, 1, 0, 0, press.0, press.1, 0);
+    assert!(!run_select(&mut loaded, true, press));
+    assert!(run_select(&mut loaded, false, (press.0 + 80, press.1)));
+    assert_eq!(loaded.cpu.gpr[3], 0);
+    assert_eq!(loaded.memory.read_u16_be(item_hit_ptr), Some(0));
+    assert_eq!(scroll_bar_value(&mut loaded, control), Some(75));
 }
 
 #[test]

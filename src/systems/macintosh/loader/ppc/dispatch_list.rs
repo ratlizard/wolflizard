@@ -22,6 +22,25 @@ pub(super) const PPC_LIST_MAX_INDEX_OFFSET: u32 = 84;
 pub(super) const PPC_LIST_CELL_ARRAY_OFFSET: u32 = 86;
 pub(super) const PPC_LIST_REC_MIN_SIZE: u32 = 88;
 
+/// Ticks an arrow or page area is held before it repeats, and between
+/// repeats, as timed in a scrolling list on Mac OS 9.
+const PPC_LIST_SCROLL_REPEAT_DELAY: u32 = 12;
+const PPC_LIST_SCROLL_REPEAT_INTERVAL: u32 = 4;
+
+/// An LClick call that keeps control while the mouse is down in one of the
+/// list's scroll bars. The import runs again with the same registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PpcListScrollTracking {
+    /// The import's arguments, stack pointer and link register.
+    call: [u32; 5],
+    control: u32,
+    vertical: bool,
+    part: i16,
+    /// Whether the part is drawn as pressed.
+    pressed: bool,
+    next_step: u32,
+}
+
 pub(super) struct PpcListDispatchContext<'a> {
     pub(super) binding: &'a PpcImportBinding,
     pub(super) cpu: &'a mut PpcCpu,
@@ -1097,8 +1116,14 @@ fn dispatch_list_import_inner(context: PpcListDispatchContext<'_>) -> Option<Ppc
         }
         PpcImportDispatcherTarget::LAutoScroll => {
             list_manager.with_record_mut(cpu.gpr[3], |record| {
-                // Like LScroll, the new origin is pinned to the scroll bar range.
-                if let Some(&(row, column)) = record.selected.iter().next() {
+                // Only a cell out of view is brought to the top left corner; Mac
+                // OS 9 leaves the list alone when the cell shows already. Like
+                // LScroll, the new origin is pinned to the scroll bar range.
+                let (top, left, bottom, right) = record.visible;
+                let hidden = |&(row, column): &(i16, i16)| {
+                    !(top..bottom).contains(&row) || !(left..right).contains(&column)
+                };
+                if let Some((row, column)) = record.selected.first().copied().filter(hidden) {
                     ppc_list_set_visible_origin(record, row, column);
                     *last_mem_error = ppc_list_sync_guest_visible(memory, record);
                     if record.draw_enabled {
@@ -1161,6 +1186,256 @@ fn dispatch_list_import_inner(context: PpcListDispatchContext<'_>) -> Option<Ppc
         }
         _ => None,
     }
+}
+
+/// Scrolls a list along one axis to the first row or column `target` picks,
+/// and redraws it when it moved.
+#[allow(clippy::too_many_arguments)]
+fn ppc_list_scroll_to(
+    memory: &mut PpcSectionMem,
+    list_manager: &mut ProcessListManagerState,
+    last_mem_error: &mut i16,
+    handles: &[PpcHandleRecord],
+    controls: &[PpcControlRecord],
+    gworlds: &[PpcGWorldRecord],
+    vfs_resources: &[PpcVfsResourceRecord],
+    current_resource_refnum: i16,
+    list: u32,
+    vertical: bool,
+    target: impl FnOnce(&PpcListRecord) -> i16,
+) {
+    list_manager.with_record_mut(list, |record| {
+        let before = record.visible;
+        let origin = target(record);
+        if vertical {
+            ppc_list_set_visible_origin(record, origin, before.1);
+        } else {
+            ppc_list_set_visible_origin(record, before.0, origin);
+        }
+        *last_mem_error = ppc_list_sync_guest_visible(memory, record);
+        if record.draw_enabled && record.visible != before {
+            ppc_list_redraw(
+                memory,
+                handles,
+                controls,
+                gworlds,
+                vfs_resources,
+                current_resource_refnum,
+                record,
+            );
+        }
+    });
+}
+
+/// LClick in one of the list's scroll bars: tracks the mouse there until the
+/// button is released and scrolls the list, or returns `None` for a point
+/// anywhere else. Inside Macintosh Volume IV (1986), p. IV-273: LClick is also
+/// called for the scroll bars, and keeps control until the mouse is released.
+pub(super) fn ppc_list_track_scroll_bar(
+    context: dispatch_control::PpcControlDispatchContext<'_>,
+    list_manager: &mut ProcessListManagerState,
+    tick_count: u32,
+) -> Option<PpcImportAction> {
+    let dispatch_control::PpcControlDispatchContext {
+        cpu,
+        memory,
+        window_list,
+        param_text,
+        process_memory_manager,
+        heap_cursor,
+        heap_limit,
+        last_mem_error,
+        handles,
+        controls,
+        gworlds,
+        screen_clut,
+        toolbox_startup,
+        event_queue,
+        input,
+        vfs_resources,
+        current_resource_refnum,
+        last_resource_error,
+        ..
+    } = context;
+    let (point, modifiers, list) = (cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
+    let call = [point, modifiers, list, cpu.gpr[1], cpu.lr];
+    let resumed = toolbox_startup
+        .list_scroll_tracking
+        .take()
+        .filter(|tracking| tracking.call == call);
+    let mut tracking = match resumed {
+        Some(tracking) => tracking,
+        None => {
+            list_manager.with_record_ref(list, |_| ())?;
+            let list_ptr = memory.read_u32_be(list).filter(|ptr| *ptr != 0)?;
+            let (v, h) = ((point >> 16) as u16 as i16, point as u16 as i16);
+            [
+                (PPC_LIST_VSCROLL_OFFSET, true),
+                (PPC_LIST_HSCROLL_OFFSET, false),
+            ]
+            .into_iter()
+            .find_map(|(offset, vertical)| {
+                let control = memory
+                    .read_u32_be(list_ptr + offset)
+                    .filter(|handle| *handle != 0)?;
+                let part = ppc_control_part_at_point(memory, controls, control, v, h)?;
+                // A bar an application draws itself has no standard parts. It is
+                // ppc_list_scroll_bar_click's (Cythera's lists).
+                if !matches!(part, 20..=23 | 129) {
+                    return None;
+                }
+                Some(PpcListScrollTracking {
+                    call,
+                    control,
+                    vertical,
+                    part,
+                    pressed: false,
+                    next_step: tick_count,
+                })
+            })?
+        }
+    };
+    let PpcListScrollTracking {
+        control,
+        vertical,
+        part,
+        ..
+    } = tracking;
+    if part == 129 {
+        // The scroll box: TrackControl draws the outline and sets the value.
+        (cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]) = (control, point, 0);
+        let action = ppc_dispatch_legacy_control(
+            PpcLegacyControlOperation::TrackControl,
+            cpu,
+            window_list,
+            param_text,
+            process_memory_manager,
+            memory,
+            heap_cursor,
+            heap_limit,
+            last_mem_error,
+            handles,
+            controls,
+            gworlds,
+            screen_clut,
+            toolbox_startup,
+            event_queue,
+            input,
+            vfs_resources,
+            current_resource_refnum,
+            last_resource_error,
+        );
+        (cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]) = (point, modifiers, list);
+        if let Some(action @ PpcImportAction::Yield(_)) = action {
+            toolbox_startup.list_scroll_tracking = Some(tracking);
+            return Some(action);
+        }
+        if let Some(value) = ppc_control_ptr(memory, control)
+            .and_then(|control| memory.read_u16_be(control + PPC_CONTROL_VALUE_OFFSET))
+        {
+            ppc_list_scroll_to(
+                memory,
+                list_manager,
+                last_mem_error,
+                handles,
+                controls,
+                gworlds,
+                vfs_resources,
+                current_resource_refnum,
+                list,
+                vertical,
+                |_| value as i16,
+            );
+        }
+        return Some(PpcImportAction::Return(0));
+    }
+    let first = resumed.is_none();
+    let input = if first {
+        input
+    } else {
+        ppc_button_tracking_input(event_queue, input)
+    };
+    let over_part = {
+        let owner = ppc_control_ptr(memory, control)
+            .and_then(|control| memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET))
+            .unwrap_or(0);
+        ppc_live_quickdraw_surface(memory, gworlds, owner).is_some_and(|surface| {
+            let (left, top) = surface.local_point((0, 0));
+            ppc_control_part_at_point(
+                memory,
+                controls,
+                control,
+                ppc_i32_to_i16_saturating(i32::from(input.mouse_v) - top),
+                ppc_i32_to_i16_saturating(i32::from(input.mouse_h) - left),
+            ) == Some(part)
+        })
+    };
+    let pressed = input.mouse_button && over_part;
+    let show = |memory: &mut PpcSectionMem, pressed| {
+        let _ = ppc_show_scroll_part(
+            memory,
+            handles,
+            controls,
+            gworlds,
+            vfs_resources,
+            current_resource_refnum,
+            control,
+            part,
+            pressed,
+        );
+    };
+    // The first step answers the click itself, however soon the button is up.
+    let step =
+        first || (pressed && dispatch_event::ppc_tick_is_due(tick_count, tracking.next_step));
+    if tracking.pressed && (step || !pressed) {
+        show(memory, false);
+        tracking.pressed = false;
+    }
+    if step {
+        ppc_list_scroll_to(
+            memory,
+            list_manager,
+            last_mem_error,
+            handles,
+            controls,
+            gworlds,
+            vfs_resources,
+            current_resource_refnum,
+            list,
+            vertical,
+            |record| {
+                let (first, view, cell) = if vertical {
+                    let view = record.view_rect.2.saturating_sub(record.view_rect.0);
+                    (record.visible.0, view, record.cell_size.0)
+                } else {
+                    let view = record.view_rect.3.saturating_sub(record.view_rect.1);
+                    (record.visible.1, view, record.cell_size.1)
+                };
+                // A page is every whole cell in view; Mac OS 9 repeats none.
+                let page = (view / cell.max(1)).max(1);
+                match part {
+                    20 => first.saturating_sub(1),
+                    21 => first.saturating_add(1),
+                    22 => first.saturating_sub(page),
+                    _ => first.saturating_add(page),
+                }
+            },
+        );
+        tracking.next_step = tick_count.wrapping_add(if first {
+            PPC_LIST_SCROLL_REPEAT_DELAY
+        } else {
+            PPC_LIST_SCROLL_REPEAT_INTERVAL
+        });
+    }
+    if pressed && !tracking.pressed {
+        show(memory, true);
+        tracking.pressed = true;
+    }
+    if input.mouse_button {
+        toolbox_startup.list_scroll_tracking = Some(tracking);
+        return Some(PpcImportAction::Yield(u64::MAX));
+    }
+    Some(PpcImportAction::Return(0))
 }
 
 fn ppc_list_dimensions(bounds: (i16, i16, i16, i16)) -> (usize, usize) {
@@ -1267,10 +1542,11 @@ fn ppc_list_scroll_bar_click(
         }
         let (start, end, at) = if vertical { (top, bottom, v) } else { (left, right, h) };
         let arrow = ((end - start) / 2).clamp(0, 16);
+        // Every whole cell in view, as in ppc_list_track_scroll_bar.
         let page = if vertical {
-            record.visible.2 - record.visible.0 - 1
+            record.view_rect.2.saturating_sub(record.view_rect.0) / record.cell_size.0.max(1)
         } else {
-            record.visible.3 - record.visible.1 - 1
+            record.view_rect.3.saturating_sub(record.view_rect.1) / record.cell_size.1.max(1)
         }
         .max(1);
         let step = if at < start + arrow {
@@ -1766,7 +2042,7 @@ fn ppc_list_draw_within(
     let Some(list_ptr) = memory.read_u32_be(record.handle).filter(|ptr| *ptr != 0) else {
         return;
     };
-    if record.definition != 0 {
+    if super::dispatch_control_definition::ppc_list_has_application_definition(memory, record) {
         // An application LDEF draws each visible cell in response to
         // lDrawMsg, sent once the List Manager call returns (More Macintosh
         // Toolbox (1993), pp. 4-102--4-104). A newer redraw replaces any
@@ -1887,6 +2163,31 @@ fn ppc_list_draw_within(
     }
 }
 
+/// Clears the part of the view below the last row and right of the last
+/// column, where cells drawn before a scroll may remain.
+fn ppc_list_erase_past_last_cell(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    record: &PpcListRecord,
+) {
+    let (top, left, bottom, right) = record.view_rect;
+    let edge = |start: i16, first: i16, last: i16, cell: i16, end: i16| {
+        let cells = i32::from(last.saturating_sub(first).max(0)) * i32::from(cell.max(1));
+        i32::from(end).min(i32::from(start) + cells) as i16
+    };
+    let (first_row, first_column, last_row, last_column) = record.visible;
+    let cells_bottom = edge(top, first_row, last_row, record.cell_size.0, bottom);
+    let cells_right = edge(left, first_column, last_column, record.cell_size.1, right);
+    for rect in [
+        (cells_bottom, left, bottom, right),
+        (top, cells_right, cells_bottom, right),
+    ] {
+        if rect.0 < rect.2 && rect.1 < rect.3 {
+            let _ = ppc_paint_rect_bounds(memory, gworlds, record.port, rect, PPC_RGB_WHITE, None);
+        }
+    }
+}
+
 fn ppc_list_redraw(
     memory: &mut PpcSectionMem,
     handles: &[PpcHandleRecord],
@@ -1896,6 +2197,7 @@ fn ppc_list_redraw(
     current_resource_refnum: i16,
     record: &PpcListRecord,
 ) {
+    ppc_list_erase_past_last_cell(memory, gworlds, record);
     ppc_list_draw(memory, gworlds, record);
     let Some(list_ptr) = memory.read_u32_be(record.handle).filter(|ptr| *ptr != 0) else {
         return;

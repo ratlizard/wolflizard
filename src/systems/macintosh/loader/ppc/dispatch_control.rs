@@ -19,6 +19,46 @@ fn ppc_scroll_arrow_interior(
     (top + 1, left + 1, bottom - 1, right - 1)
 }
 
+/// Shows a scroll bar's arrow or page area as pressed or released.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ppc_show_scroll_part(
+    memory: &mut PpcSectionMem,
+    handles: &[PpcHandleRecord],
+    controls: &[PpcControlRecord],
+    gworlds: &[PpcGWorldRecord],
+    vfs_resources: &[PpcVfsResourceRecord],
+    current_resource_refnum: i16,
+    handle: u32,
+    part: i16,
+    pressed: bool,
+) -> Option<()> {
+    let control = ppc_control_ptr(memory, handle)?;
+    let owner = memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET)?;
+    // The scroll bar renderer uses contrlHilite to select
+    // the arrow or page. Leave the value to the caller.
+    let hilite = if pressed { part as u8 } else { 0 };
+    memory.write_u8(control + PPC_CONTROL_HILITE_OFFSET, hilite)?;
+    if matches!(part, 20 | 21) && ppc_ui_theme(gworlds) == UiThemeId::ClassicSystem7 {
+        // Invert the face and glyph together. The classic
+        // arrow and selection fill are both black.
+        let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
+        let face = ppc_scroll_arrow_interior(rect, part == 20);
+        let rows = ppc_round_rect_rows(face, 0, 0);
+        ppc_invert_rows(memory, gworlds, owner, face.0, rows);
+    } else {
+        let _ = ppc_draw_control(
+            memory,
+            handles,
+            controls,
+            gworlds,
+            vfs_resources,
+            current_resource_refnum,
+            handle,
+        );
+    }
+    Some(())
+}
+
 pub(super) fn ppc_button_feedback_rows(
     theme: UiThemeId,
     rect: (i16, i16, i16, i16),
@@ -847,7 +887,7 @@ pub(super) fn ppc_dispatch_legacy_control(
                 *last_resource_error = PPC_RES_NOT_FOUND_ERR;
                 return Some(PpcImportAction::Return(0));
             };
-            let bytes = vfs_resources[index].data.clone();
+            let bytes = ppc_vfs_resource_current_bytes(memory, &vfs_resources[index]);
             let mut allocator = PpcProcessAllocatorView {
                 memory_manager: process_memory_manager,
             };
@@ -1382,6 +1422,14 @@ pub(super) fn ppc_dispatch_legacy_control(
             Some(PpcImportAction::Return(ppc_i16_result(part)))
         }
         PpcLegacyControlOperation::TrackControl => {
+            match ppc_step_control_definition_tracking(cpu, toolbox_startup) {
+                Some(PpcControlTrackingStep::Continue) => return Some(PpcImportAction::Continue),
+                Some(PpcControlTrackingStep::Finished { part, .. }) => {
+                    let part = part.unwrap_or(0) as i16;
+                    return Some(PpcImportAction::Return(ppc_i16_result(part)));
+                }
+                None => {}
+            }
             // Macintosh Toolbox Essentials (1992), pp. 5-79--5-80:
             // -1 selects contrlAction; a second -1 invokes the popup CDEF.
             let action_proc = if cpu.gpr[5] == u32::MAX {
@@ -1393,6 +1441,21 @@ pub(super) fn ppc_dispatch_legacy_control(
             };
             let mut v = (cpu.gpr[4] >> 16) as u16 as i16;
             let mut h = cpu.gpr[4] as u16 as i16;
+            if action_proc == u32::MAX
+                && ppc_begin_control_definition_tracking(
+                    cpu,
+                    memory,
+                    controls,
+                    vfs_resources,
+                    current_resource_refnum,
+                    toolbox_startup,
+                    cpu.gpr[3],
+                    None,
+                    (v, h),
+                )
+            {
+                return Some(PpcImportAction::Continue);
+            }
             let mut part =
                 ppc_control_part_at_point(memory, controls, cpu.gpr[3], v, h).unwrap_or(0);
             if part == 0 && input.mouse_button {
@@ -1616,30 +1679,17 @@ pub(super) fn ppc_dispatch_legacy_control(
                         }
                     } else if pressed != tracking.is_some_and(|(_, highlighted)| highlighted) {
                         if scroll_step {
-                            // The scroll bar renderer uses contrlHilite to select
-                            // the arrow or page. Leave the value to the caller.
-                            let hilite = if pressed { part as u8 } else { 0 };
-                            memory.write_u8(control + PPC_CONTROL_HILITE_OFFSET, hilite)?;
-                            if matches!(part, 20 | 21)
-                                && ppc_ui_theme(gworlds) == UiThemeId::ClassicSystem7
-                            {
-                                // Invert the face and glyph together. The classic
-                                // arrow and selection fill are both black.
-                                let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
-                                let face = ppc_scroll_arrow_interior(rect, part == 20);
-                                let rows = ppc_round_rect_rows(face, 0, 0);
-                                ppc_invert_rows(memory, gworlds, owner, face.0, rows);
-                            } else {
-                                let _ = ppc_draw_control(
-                                    memory,
-                                    handles,
-                                    controls,
-                                    gworlds,
-                                    vfs_resources,
-                                    current_resource_refnum,
-                                    handle,
-                                );
-                            }
+                            ppc_show_scroll_part(
+                                memory,
+                                handles,
+                                controls,
+                                gworlds,
+                                vfs_resources,
+                                current_resource_refnum,
+                                handle,
+                                part,
+                                pressed,
+                            )?;
                         } else {
                             let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
                             let (top, rows) = ppc_button_feedback_rows(ppc_ui_theme(gworlds), rect, kind);
@@ -1662,59 +1712,26 @@ pub(super) fn ppc_dispatch_legacy_control(
             // A nil action only returns the hit part to the caller.
             if part == 129 {
                 if kind == 16 {
-                    // Classic scroll bars commit on mouse-up. Keep the original
-                    // local grab point in r4 while TrackControl is suspended.
+                    // Keep the original local grab point in r4 while
+                    // TrackControl is suspended.
                     let input = ppc_button_tracking_input(event_queue, input);
-                    let control = ppc_control_ptr(memory, handle)?;
-                    let owner = memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET)?;
-                    let surface = ppc_live_quickdraw_surface(memory, gworlds, owner)?;
-                    let (start_h, start_v) = surface.local_point((i32::from(h), i32::from(v)));
-                    let dv = i32::from(input.mouse_v) - start_v;
-                    let dh = i32::from(input.mouse_h) - start_h;
-                    let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
-                    let (top, left, bottom, right) = rect;
-                    // Match the classic scroll box's 30-pixel drag tolerance.
-                    let inside = (i32::from(top) - 30..i32::from(bottom) + 30)
-                        .contains(&(i32::from(v) + dv))
-                        && (i32::from(left) - 30..i32::from(right) + 30)
-                            .contains(&(i32::from(h) + dh));
-                    let vertical = bottom.saturating_sub(top) > right.saturating_sub(left);
-                    let delta = if vertical { dv } else { dh };
-                    let length = if vertical { bottom.saturating_sub(top) } else { right.saturating_sub(left) };
-                    let thumb = ppc_scroll_thumb(memory, control, i32::from(length) - 32)?;
-                    // Preview the pixel displacement without quantizing it to
-                    // a value. Erase on exit, cancellation and before commit.
-                    let outline = (input.mouse_button && inside).then(|| {
-                        let offset = 16 + (thumb.offset + delta).clamp(0, thumb.travel);
-                        let size = thumb.size as i16;
-                        if vertical {
-                            let y = top + offset as i16;
-                            (y, left, y + size, right)
-                        } else {
-                            let x = left + offset as i16;
-                            (top, x, bottom, x + size)
-                        }
+                    let tracking = ppc_track_scroll_box(
+                        memory,
+                        handles,
+                        controls,
+                        gworlds,
+                        vfs_resources,
+                        current_resource_refnum,
+                        &mut toolbox_startup.scroll_outline,
+                        handle,
+                        (v, h),
+                        input,
+                    )?;
+                    return Some(match tracking {
+                        PpcScrollBoxTracking::Held => PpcImportAction::Yield(u64::MAX),
+                        PpcScrollBoxTracking::Dropped => PpcImportAction::Return(129),
+                        PpcScrollBoxTracking::Cancelled => PpcImportAction::Return(0),
                     });
-                    if outline != toolbox_startup.scroll_outline {
-                        for bounds in [toolbox_startup.scroll_outline, outline].into_iter().flatten() {
-                            ppc_toggle_scroll_outline(memory, gworlds, owner, bounds);
-                        }
-                        toolbox_startup.scroll_outline = outline;
-                    }
-                    if input.mouse_button {
-                        return Some(PpcImportAction::Yield(u64::MAX));
-                    }
-                    if !inside {
-                        return Some(PpcImportAction::Return(0));
-                    }
-                    if let Some(next) = thumb.dragged_value(delta) {
-                        memory.write_u16_be(control + PPC_CONTROL_VALUE_OFFSET, next as u16)?;
-                        let _ = ppc_draw_control(
-                            memory, handles, controls, gworlds, vfs_resources,
-                            current_resource_refnum, handle,
-                        );
-                    }
-                    return Some(PpcImportAction::Return(129));
                 }
                 // Slider thumbs follow the mouse while the button is held and
                 // settle at the release point. Re-entry keeps the original
@@ -3568,6 +3585,106 @@ fn ppc_scroll_thumb(
     Some(PpcScrollThumb { value, offset, size, travel, min, range })
 }
 
+/// How far a drag of a standard scroll bar's box has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PpcScrollBoxTracking {
+    /// The button is still down.
+    Held,
+    /// The box was dropped and the control has its new value.
+    Dropped,
+    /// The button went up too far from the scroll bar.
+    Cancelled,
+}
+
+/// Whether a point in the owner's local coordinates is on the scroll box of
+/// a standard scroll bar.
+pub(super) fn ppc_point_in_scroll_box(
+    memory: &mut PpcSectionMem,
+    controls: &[PpcControlRecord],
+    handle: u32,
+    (v, h): (i16, i16),
+) -> bool {
+    controls.iter().any(|record| {
+        record.handle == handle
+            && crate::control_manager::standard_control_kind(record.proc_id).0 == 16
+    }) && ppc_control_part_at_point(memory, controls, handle, v, h) == Some(129)
+}
+
+/// One pass of dragging a standard scroll bar's box from the local point
+/// `start`. The bar keeps its value and shows an outline until the button is
+/// released (Macintosh Toolbox Essentials (1992), p. 5-79).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ppc_track_scroll_box(
+    memory: &mut PpcSectionMem,
+    handles: &[PpcHandleRecord],
+    controls: &[PpcControlRecord],
+    gworlds: &[PpcGWorldRecord],
+    vfs_resources: &[PpcVfsResourceRecord],
+    current_resource_refnum: i16,
+    scroll_outline: &mut Option<(i16, i16, i16, i16)>,
+    handle: u32,
+    (v, h): (i16, i16),
+    input: PpcInputSnapshot,
+) -> Option<PpcScrollBoxTracking> {
+    let control = ppc_control_ptr(memory, handle)?;
+    let owner = memory.read_u32_be(control + PPC_CONTROL_OWNER_OFFSET)?;
+    let surface = ppc_live_quickdraw_surface(memory, gworlds, owner)?;
+    let (start_h, start_v) = surface.local_point((i32::from(h), i32::from(v)));
+    let dv = i32::from(input.mouse_v) - start_v;
+    let dh = i32::from(input.mouse_h) - start_h;
+    let rect = ppc_read_rect(memory, control + PPC_CONTROL_RECT_OFFSET)?;
+    let (top, left, bottom, right) = rect;
+    // Match the classic scroll box's 30-pixel drag tolerance.
+    let inside = (i32::from(top) - 30..i32::from(bottom) + 30).contains(&(i32::from(v) + dv))
+        && (i32::from(left) - 30..i32::from(right) + 30).contains(&(i32::from(h) + dh));
+    let vertical = bottom.saturating_sub(top) > right.saturating_sub(left);
+    let delta = if vertical { dv } else { dh };
+    let length = if vertical {
+        bottom.saturating_sub(top)
+    } else {
+        right.saturating_sub(left)
+    };
+    let thumb = ppc_scroll_thumb(memory, control, i32::from(length) - 32)?;
+    // Preview the pixel displacement without quantizing it to
+    // a value. Erase on exit, cancellation and before commit.
+    let outline = (input.mouse_button && inside).then(|| {
+        let offset = 16 + (thumb.offset + delta).clamp(0, thumb.travel);
+        let size = thumb.size as i16;
+        if vertical {
+            let y = top + offset as i16;
+            (y, left, y + size, right)
+        } else {
+            let x = left + offset as i16;
+            (top, x, bottom, x + size)
+        }
+    });
+    if outline != *scroll_outline {
+        for bounds in [*scroll_outline, outline].into_iter().flatten() {
+            ppc_toggle_scroll_outline(memory, gworlds, owner, bounds);
+        }
+        *scroll_outline = outline;
+    }
+    if input.mouse_button {
+        return Some(PpcScrollBoxTracking::Held);
+    }
+    if !inside {
+        return Some(PpcScrollBoxTracking::Cancelled);
+    }
+    if let Some(next) = thumb.dragged_value(delta) {
+        memory.write_u16_be(control + PPC_CONTROL_VALUE_OFFSET, next as u16)?;
+        let _ = ppc_draw_control(
+            memory,
+            handles,
+            controls,
+            gworlds,
+            vfs_resources,
+            current_resource_refnum,
+            handle,
+        );
+    }
+    Some(PpcScrollBoxTracking::Dropped)
+}
+
 pub(super) fn ppc_control_part_at_point(
     memory: &mut PpcSectionMem,
     controls: &[PpcControlRecord],
@@ -3986,7 +4103,7 @@ pub(super) fn ppc_draw_control_into_open_picture(
             .read_u8(control + PPC_CONTROL_VISIBLE_OFFSET)
             .unwrap_or(0)
             == 0
-        || (!matches!(owner, PPC_MAIN_GWORLD | PPC_DSP_BACK_GWORLD)
+        || (!matches!(owner, PPC_MAIN_GWORLD | PPC_WMGR_PORT | PPC_DSP_BACK_GWORLD)
             && !ppc_window_is_visible(memory, owner))
         || controls
             .iter()
@@ -5194,7 +5311,7 @@ fn ppc_draw_control_with_pen_normal(
         .find(|record| record.port == owner)
         .is_some_and(|record| Some(record.base_addr) != screen_base);
     if owner != 0
-        && !matches!(owner, PPC_MAIN_GWORLD | PPC_DSP_BACK_GWORLD)
+        && !matches!(owner, PPC_MAIN_GWORLD | PPC_WMGR_PORT | PPC_DSP_BACK_GWORLD)
         && !offscreen
         && !ppc_window_is_visible(memory, owner)
     {
@@ -5836,7 +5953,7 @@ fn ppc_draw_control_with_pen_normal(
                 owner,
                 ppc_theme_rgb(palette.frame_dark),
                 None,
-                PPC_RGB_WHITE,
+                (PPC_RGB_WHITE, None),
                 &[0xff; 8],
             ),
         }

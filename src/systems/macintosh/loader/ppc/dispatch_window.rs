@@ -381,7 +381,7 @@ fn ppc_finalize_window_geometry_transition(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ppc_finalize_window_visibility_transition(
+pub(super) fn ppc_finalize_window_visibility_transition(
     process_memory_manager: &mut ProcessNativeMemoryManager,
     memory: &mut PpcSectionMem,
     heap_cursor: &mut u32,
@@ -497,6 +497,7 @@ fn ppc_cleanup_removed_window_palette_and_port(
             .indexed_screen_ctables
             .remove(&pixmap_handle);
         quickdraw_fore_indices.remove(&window);
+        toolbox_startup.set_port_back_pattern(window, [0; 8]);
         let still_associated = toolbox_startup.application_palette == removed_palette
             || gworlds
                 .iter()
@@ -788,6 +789,7 @@ pub(super) fn dispatch_window_import(
                 );
                 storage.release(process_memory_manager);
                 quickdraw_fore_indices.remove(&storage.window);
+                toolbox_startup.set_port_back_pattern(storage.window, [0; 8]);
             }
             *current_gworld = state.previous_port;
             *current_gdevice = state.previous_device;
@@ -1484,13 +1486,24 @@ pub(super) fn dispatch_window_import(
             }
             Some(PpcImportAction::ReturnPreserve)
         }
-        PpcImportDispatcherTarget::GetWMgrPort => {
+        PpcImportDispatcherTarget::GetWMgrPort | PpcImportDispatcherTarget::GetCWMgrPort => {
+            // GetWMgrPort returns the Window Manager port, a basic GrafPort,
+            // and GetCWMgrPort the colour Window Manager port, a CGrafPort.
+            // Window definitions read pen and pattern fields from the first
+            // at basic GrafPort offsets and draw in the second. Inside
+            // Macintosh: Macintosh Toolbox Essentials (1992), Window
+            // Manager; Imaging With QuickDraw (1994) for the two layouts.
+            let port = if binding.dispatcher_target == PpcImportDispatcherTarget::GetCWMgrPort {
+                PPC_MAIN_GWORLD
+            } else {
+                PPC_WMGR_PORT
+            };
             if let Some(params) =
                 crate::window_manager::evaluate_get_wmgr_port_parameters(cpu.gpr[3])
             {
                 let port_ptr = params.port_ptr();
                 if ppc_memory_can_write_bytes(memory, port_ptr, 4) {
-                    let _ = memory.write_u32_be(port_ptr, PPC_MAIN_GWORLD);
+                    let _ = memory.write_u32_be(port_ptr, port);
                 }
             }
             Some(PpcImportAction::ReturnPreserve)
@@ -1500,7 +1513,7 @@ pub(super) fn dispatch_window_import(
                 crate::window_manager::evaluate_inval_rect_parameters(cpu.gpr[3])
             {
                 let window = *current_gworld;
-                if window != PPC_MAIN_GWORLD {
+                if !ppc_is_window_manager_port(window) {
                     if let Some(rect) = ppc_read_rect(memory, params.rect_ptr()) {
                         toolbox_startup.recurring_update_poll.forget_window(window);
                         ppc_invalidate_window_local_rect(memory, window, rect);
@@ -1515,7 +1528,7 @@ pub(super) fn dispatch_window_import(
                 crate::window_manager::evaluate_inval_rgn_parameters(cpu.gpr[3])
             {
                 let window = *current_gworld;
-                if window != PPC_MAIN_GWORLD {
+                if !ppc_is_window_manager_port(window) {
                     if let Some(rect) = ppc_read_rgn_bbox(memory, params.rgn_ptr()) {
                         toolbox_startup.recurring_update_poll.forget_window(window);
                         ppc_invalidate_window_local_rect(memory, window, rect);
@@ -1530,7 +1543,7 @@ pub(super) fn dispatch_window_import(
                 crate::window_manager::evaluate_valid_rect_parameters(cpu.gpr[3])
             {
                 let window = *current_gworld;
-                if window != PPC_MAIN_GWORLD {
+                if !ppc_is_window_manager_port(window) {
                     if let Some(rect) = ppc_read_rect(memory, params.rect_ptr()) {
                         toolbox_startup.recurring_update_poll.forget_window(window);
                         ppc_validate_window_local_rect(memory, window, rect);
@@ -1544,7 +1557,7 @@ pub(super) fn dispatch_window_import(
                 crate::window_manager::evaluate_valid_rgn_parameters(cpu.gpr[3])
             {
                 let window = *current_gworld;
-                if window != PPC_MAIN_GWORLD {
+                if !ppc_is_window_manager_port(window) {
                     if let Some(rect) = ppc_read_rgn_bbox(memory, params.rgn_ptr()) {
                         toolbox_startup.recurring_update_poll.forget_window(window);
                         ppc_validate_window_local_rect(memory, window, rect);
@@ -5298,13 +5311,83 @@ pub(super) fn ppc_paint_revealed_window_content(
     let _ = ppc_paint_window_background_bounds(memory, gworlds, window, port_rect, color);
 }
 
+/// Erases the content region an application definition calculated for
+/// `window`, as PaintOne does when the window is shown or, within the global
+/// rectangle `exposed`, uncovered. The region is in global coordinates and
+/// need not be a rectangle.
+pub(super) fn ppc_erase_calculated_window_content(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    window_list: &SharedProcessWindowList,
+    handles: &[PpcHandleRecord],
+    window: u32,
+    exposed: Option<(i16, i16, i16, i16)>,
+) {
+    let limit = exposed.unwrap_or((i16::MIN, i16::MIN, i16::MAX, i16::MAX));
+    let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, window) else {
+        return;
+    };
+    let Some(storage) = memory
+        .read_u32_be(window.wrapping_add(PPC_CWINDOW_CONTENT_RGN_OFFSET))
+        .and_then(|region| ppc_region_storage(memory, region))
+    else {
+        return;
+    };
+    let Some((mut top, _, bottom, _)) = ppc_region_storage_bbox(&storage) else {
+        return;
+    };
+    let Some(rows) = ppc_region_rows_for_band(&storage, top, bottom) else {
+        return;
+    };
+    let color = ppc_window_table_content_color(memory, window_list, handles, window)
+        .unwrap_or_else(|| {
+            ppc_theme_rgb(ppc_ui_theme(gworlds).provider().palette().window_background)
+        });
+    for band in rows.chunk_by(|above, below| above == below) {
+        let bottom = top.saturating_add(band.len() as i16);
+        for run in band[0].chunks_exact(2) {
+            let global = (
+                top.max(limit.0),
+                run[0].max(limit.1),
+                bottom.min(limit.2),
+                run[1].min(limit.3),
+            );
+            if global.0 >= global.2 || global.1 >= global.3 {
+                continue;
+            }
+            let local = (
+                global.0.saturating_add(surface.top),
+                global.1.saturating_add(surface.left),
+                global.2.saturating_add(surface.top),
+                global.3.saturating_add(surface.left),
+            );
+            let _ = ppc_paint_window_background_bounds(memory, gworlds, window, local, color);
+        }
+        top = bottom;
+    }
+}
+
 /// The color PaintOne erases `window`'s content with: the content color of
 /// its WCTab (or a dialog's dctb), else white for system WDEFs whose content
-/// region Systemless knows. `None` leaves an application WDEF's content to
-/// the application.
+/// region Systemless knows. `None` leaves an application WDEF's content alone
+/// until the definition has calculated its region
+/// ([`ppc_erase_calculated_window_content`]).
 fn ppc_window_paint_one_color(
     memory: &mut PpcSectionMem,
     gworlds: &[PpcGWorldRecord],
+    window_list: &SharedProcessWindowList,
+    handles: &[PpcHandleRecord],
+    window: u32,
+) -> Option<PpcRgbColor> {
+    ppc_window_table_content_color(memory, window_list, handles, window).or_else(|| {
+        ppc_window_proc_has_system_content_region(ppc_window_proc_id(window_list, window))
+            .then(|| ppc_theme_rgb(ppc_ui_theme(gworlds).provider().palette().window_background))
+    })
+}
+
+/// The content color in `window`'s WCTab, or in a dialog's dctb.
+fn ppc_window_table_content_color(
+    memory: &mut PpcSectionMem,
     window_list: &SharedProcessWindowList,
     handles: &[PpcHandleRecord],
     window: u32,
@@ -5334,11 +5417,6 @@ fn ppc_window_paint_one_color(
         .flatten();
     theme_background
         .or_else(|| color_table.and_then(|handle| ppc_window_content_color(memory, handle)))
-        .or_else(|| {
-            ppc_window_proc_has_system_content_region(ppc_window_proc_id(window_list, window)).then(
-                || ppc_theme_rgb(ppc_ui_theme(gworlds).provider().palette().window_background),
-            )
-        })
 }
 
 /// Macintosh Toolbox Essentials (1992), p. 4-115: PaintBehind calls PaintOne
@@ -5354,6 +5432,24 @@ fn ppc_erase_exposed_window_content(
     window: u32,
     exposed: (i16, i16, i16, i16),
 ) {
+    // An application definition's first call stores its handle in
+    // windowDefProc; a visible window's region has been calculated by then.
+    let proc_id = ppc_window_proc_id(window_list, window);
+    if crate::systems::macintosh::window_definition::is_application_definition(proc_id)
+        && memory
+            .read_u32_be(window.wrapping_add(PPC_CWINDOW_DEF_PROC_OFFSET))
+            .is_some_and(|handle| handle != 0)
+    {
+        ppc_erase_calculated_window_content(
+            memory,
+            gworlds,
+            window_list,
+            handles,
+            window,
+            Some(exposed),
+        );
+        return;
+    }
     let Some(content) = ppc_window_global_content_bounds(memory, gworlds, window) else {
         return;
     };
@@ -6122,7 +6218,7 @@ pub(super) fn ppc_dispatch_legacy_window(
                 was_current,
                 previous_front,
             );
-            if *current_gworld != PPC_MAIN_GWORLD {
+            if !ppc_is_window_manager_port(*current_gworld) {
                 ppc_enqueue_window_update_event(event_queue, *current_gworld, when, input);
             }
             Some(PpcImportAction::ReturnPreserve)
@@ -8334,7 +8430,7 @@ pub(super) fn ppc_close_window(
                 ppc_front_visible_process_window(memory, window_list).unwrap_or(PPC_MAIN_GWORLD);
             *current_gdevice =
                 ppc_gworld_device(gworlds, *current_gworld).unwrap_or(PPC_MAIN_GDEVICE);
-            if *current_gworld != PPC_MAIN_GWORLD {
+            if !ppc_is_window_manager_port(*current_gworld) {
                 ppc_enqueue_window_update_event(event_queue, *current_gworld, tick_count, input);
             }
         }

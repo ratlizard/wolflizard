@@ -3,6 +3,15 @@
 use super::dispatch_event::{PpcCarbonEventDispatchRecord, PpcCarbonEventHandlerRecord, PpcCarbonEventRecord, PpcEventLoopTimerRecord};
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ModalEditDrag {
+    pub dialog: u32,
+    pub item: usize,
+    pub handle: u32,
+    pub anchor: (u16, u16),
+    pub extend: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PpcToolboxStartupState {
     pub(super) default_aux_window_handle: u32,
@@ -45,8 +54,9 @@ pub struct PpcToolboxStartupState {
     pub(super) tracked_button: Option<(u32, bool)>,
     /// Port-local outline currently inverted during a scroll box drag.
     pub(super) scroll_outline: Option<(i16, i16, i16, i16)>,
-    /// Dialog, edit field index, TextEdit handle and original caret or word bounds.
-    pub(super) modal_edit_drag: Option<(u32, usize, u32, (u16, u16))>,
+    /// The LClick call that is tracking the mouse in a list's scroll bar.
+    pub(super) list_scroll_tracking: Option<dispatch_list::PpcListScrollTracking>,
+    pub(super) modal_edit_drag: Option<ModalEditDrag>,
     /// TextEdit handle, fixed anchor and moving end of a Shift-arrow selection.
     pub(super) modal_shift_selection: Option<(u32, u16, u16)>,
     /// Dialog, DITL item number and current pressed appearance.
@@ -54,6 +64,9 @@ pub struct PpcToolboxStartupState {
     /// A ModalDialog slider drag still in progress: the dialog, the item
     /// number, control handle and pointer offset from the thumb centre.
     pub(super) modal_dialog_slider: Option<(u32, u16, u32, (i16, i16))>,
+    /// The scroll box ModalDialog is dragging: dialog, item, control and the
+    /// dialog-local point it was grabbed at.
+    pub(super) modal_dialog_scroll_box: Option<(u32, u16, u32, (i16, i16))>,
     /// Clip region handles not lent to a window definition's wDraw. Each
     /// active draw has its own, because a definition may cause another
     /// exposure before it returns.
@@ -61,6 +74,11 @@ pub struct PpcToolboxStartupState {
     /// Application window definition messages queued by the import being
     /// dispatched: window, message, param.
     pub(super) window_definition_messages: VecDeque<(u32, i16, u32)>,
+    /// Application control definition messages queued by the import being
+    /// dispatched: control, message, param.
+    pub(super) control_definition_messages: VecDeque<(u32, u16, u32)>,
+    /// Controls whose application definition is tracking the mouse.
+    pub(super) control_definition_tracking: Vec<PpcControlDefinitionTracking>,
     /// Windows whose queued wDraw repaints a frame another window uncovered,
     /// drawn through ClipAbove.
     pub(super) clip_above_frames: Vec<u32>,
@@ -98,6 +116,10 @@ pub struct PpcToolboxStartupState {
     pub(super) standard_file_get_filtering: Option<PpcStandardFileFilteringState>,
     pub(super) standard_file_get_tracking: Option<PpcStandardFileGetTrackingState>,
     pub(super) standard_file_put_tracking: Option<PpcStandardFilePutTrackingState>,
+    /// A Standard File call running a dialog built from the application's
+    /// own template.
+    pub(super) suspended_file_dialogs: Vec<PpcStandardFileCustomState>,
+    pub(super) standard_file_custom: Option<PpcStandardFileCustomState>,
     /// Folder the last Standard File dialog closed in, with the CurDirStore
     /// value seen at that moment. The next dialog reopens there unless the
     /// application has since changed CurDirStore itself.
@@ -190,10 +212,13 @@ pub struct PpcToolboxStartupState {
     /// The PixPat each colour port's PenPat installed, by port
     /// (`ppc_install_port_pen_pattern`).
     pub(crate) quickdraw_pen_pixpats: HashMap<u32, u32>,
-    /// Current Color QuickDraw background pattern. A set bit selects the
-    /// foreground color and a clear bit selects the background color, as in
-    /// the classic `Pattern` record used by BackPat.
+    /// The main port's Color QuickDraw background pattern. A set bit selects
+    /// the foreground color and a clear bit selects the background color, as
+    /// in the classic `Pattern` record used by BackPat.
     pub quickdraw_back_pattern: [u8; 8],
+    /// The background pattern of every other port, by port; a port without
+    /// one has a white pattern.
+    port_back_patterns: HashMap<u32, [u8; 8]>,
     pub ae_interaction_allowed: u8,
     pub(crate) stdc_signal_state: PpcStdSignalState,
     pub(crate) stdc_jmpbufs: HashMap<u32, dispatch_stdc::PpcStdJmpContext>,
@@ -207,6 +232,31 @@ pub struct PpcToolboxStartupState {
     pub(crate) windows_without_updates: HashSet<u32>,
     pub(crate) window_properties: HashMap<u32, Vec<crate::window_manager::ProcessWindowProperty>>,
     pub(crate) window_attributes: HashMap<u32, u32>,
+}
+
+impl PpcToolboxStartupState {
+    /// The background pattern BackPat or BackPixPat last set in `port`.
+    pub(crate) fn port_back_pattern(&self, port: u32) -> [u8; 8] {
+        if port == PPC_MAIN_GWORLD {
+            return self.quickdraw_back_pattern;
+        }
+        self.port_back_patterns
+            .get(&port)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Set the background pattern of `port`. The all-zero pattern is white,
+    /// which a new port starts with.
+    pub(crate) fn set_port_back_pattern(&mut self, port: u32, pattern: [u8; 8]) {
+        if port == PPC_MAIN_GWORLD {
+            self.quickdraw_back_pattern = pattern;
+        } else if pattern == [0; 8] {
+            self.port_back_patterns.remove(&port);
+        } else {
+            self.port_back_patterns.insert(port, pattern);
+        }
+    }
 }
 
 impl Default for PpcToolboxStartupState {
@@ -244,12 +294,16 @@ impl Default for PpcToolboxStartupState {
             list_definition_rect: 0,
             tracked_button: None,
             scroll_outline: None,
+            list_scroll_tracking: None,
             modal_edit_drag: None,
             modal_shift_selection: None,
             modal_dialog_button: None,
             modal_dialog_slider: None,
+            modal_dialog_scroll_box: None,
             definition_clips_free: Vec::new(),
             window_definition_messages: VecDeque::new(),
+            control_definition_messages: VecDeque::new(),
+            control_definition_tracking: Vec::new(),
             clip_above_frames: Vec::new(),
             control_definition_test: None,
             kchr_cache_ptr: 0,
@@ -273,6 +327,8 @@ impl Default for PpcToolboxStartupState {
             standard_file_get_filtering: None,
             standard_file_get_tracking: None,
             standard_file_put_tracking: None,
+            suspended_file_dialogs: Vec::new(),
+            standard_file_custom: None,
             standard_file_last_folder: None,
             navigation_dialog: None,
             input_configure: None,
@@ -338,6 +394,7 @@ impl Default for PpcToolboxStartupState {
             clut_reserved_by_device: HashMap::new(),
             quickdraw_pen_pixpats: HashMap::new(),
             quickdraw_back_pattern: [0x00; 8],
+            port_back_patterns: HashMap::new(),
             ae_interaction_allowed: 1,
             stdc_signal_state: PpcStdSignalState::default(),
             stdc_jmpbufs: HashMap::new(),
@@ -362,6 +419,7 @@ impl PpcToolboxStartupState {
         self.standard_file_get_tracking.is_some()
             || self.standard_file_put_tracking.is_some()
             || self.standard_file_get_filtering.is_some()
+            || self.standard_file_custom.is_some()
     }
 
     pub(crate) fn window_default_button(&self, window: u32) -> u32 {

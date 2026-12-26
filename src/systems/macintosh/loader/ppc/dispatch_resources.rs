@@ -219,34 +219,35 @@ pub(super) fn dispatch_resource_import(
                 last_resource_error,
             )))
         }
-        PpcImportDispatcherTarget::CountResources => Some(PpcImportAction::Return(ppc_i16_result(
-            ppc_count_resources(
-                cpu,
-                vfs_resources,
-                *current_resource_refnum,
-                false,
-                last_resource_error,
-            ),
-        ))),
-        PpcImportDispatcherTarget::Count1Resources => Some(PpcImportAction::Return(
-            ppc_i16_result(ppc_count_resources(
-                cpu,
-                vfs_resources,
-                *current_resource_refnum,
-                true,
-                last_resource_error,
-            )),
-        )),
+        PpcImportDispatcherTarget::CountResources | PpcImportDispatcherTarget::Count1Resources => {
+            let current_only = matches!(
+                binding.dispatcher_target,
+                PpcImportDispatcherTarget::Count1Resources
+            );
+            let system_refnum = ppc_system_resource_refnum(memory);
+            Some(PpcImportAction::Return(ppc_i16_result(
+                ppc_count_resources(
+                    cpu,
+                    vfs_resources,
+                    *current_resource_refnum,
+                    current_only,
+                    system_refnum,
+                    last_resource_error,
+                ),
+            )))
+        }
         PpcImportDispatcherTarget::CountTypes | PpcImportDispatcherTarget::Count1Types => {
             let current_only = matches!(
                 binding.dispatcher_target,
                 PpcImportDispatcherTarget::Count1Types
             );
+            let system_refnum = ppc_system_resource_refnum(memory);
             Some(PpcImportAction::Return(ppc_i16_result(
                 ppc_count_resource_types(
                     vfs_resources,
                     *current_resource_refnum,
                     current_only,
+                    system_refnum,
                     last_resource_error,
                 ),
             )))
@@ -307,8 +308,9 @@ pub(super) fn dispatch_resource_import(
             );
             Some(PpcImportAction::ReturnPreserve)
         }
-        PpcImportDispatcherTarget::GetIndString => {
-            ppc_get_ind_string(
+        PpcImportDispatcherTarget::GetIndString | PpcImportDispatcherTarget::GetIndCString => {
+            let string_ptr = cpu.gpr[3];
+            let written = ppc_get_ind_string(
                 cpu,
                 process_memory_manager,
                 memory,
@@ -320,6 +322,14 @@ pub(super) fn dispatch_resource_import(
                 *current_resource_refnum,
                 last_resource_error,
             );
+            // getindstring is the C glue for GetIndString: it converts the
+            // returned string to C form in place.
+            if written
+                && string_ptr != 0
+                && binding.dispatcher_target == PpcImportDispatcherTarget::GetIndCString
+            {
+                let _ = ppc_p2cstr_at(memory, string_ptr);
+            }
             Some(PpcImportAction::ReturnPreserve)
         }
         // FUNCTION GetString (stringID: Integer): StringHandle;
@@ -386,13 +396,8 @@ pub(super) fn dispatch_resource_import(
             Some(PpcImportAction::ReturnPreserve)
         }
         PpcImportDispatcherTarget::HomeResFile => {
-            let refnum = ppc_home_res_file(cpu, vfs_resources, last_resource_error);
-            let guest_refnum = if *last_resource_error == PPC_NO_ERR {
-                ppc_guest_resource_refnum(memory, refnum)
-            } else {
-                refnum
-            };
-            Some(PpcImportAction::Return(ppc_i16_result(guest_refnum)))
+            let refnum = ppc_home_res_file(cpu, memory, vfs_resources, last_resource_error);
+            Some(PpcImportAction::Return(ppc_i16_result(refnum)))
         }
         PpcImportDispatcherTarget::UpdateResFile => {
             ppc_update_res_file(

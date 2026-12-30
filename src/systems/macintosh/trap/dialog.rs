@@ -2736,27 +2736,35 @@ impl super::TrapDispatcher {
         te_handle: u32,
         current_pos: usize,
     ) -> (u16, u16) {
-        Self::te_word_bounds_in_text(&Self::te_text_bytes(bus, te_handle), current_pos)
+        Self::te_word_bounds_in_text(
+            &Self::te_text_bytes(bus, te_handle),
+            current_pos,
+            Self::te_word_break_byte,
+        )
     }
 
-    fn te_word_bounds_in_text(text_bytes: &[u8], current_pos: usize) -> (u16, u16) {
+    fn te_word_bounds_in_text(
+        text_bytes: &[u8],
+        current_pos: usize,
+        is_break: impl Fn(u8) -> bool,
+    ) -> (u16, u16) {
         let len = text_bytes.len();
         if len == 0 {
             return (0, 0);
         }
 
         let pos = current_pos.min(len);
-        if pos < len && Self::te_word_break_byte(text_bytes[pos]) {
+        if pos < len && is_break(text_bytes[pos]) {
             return (pos as u16, pos as u16);
         }
 
         let mut start = pos;
-        while start > 0 && !Self::te_word_break_byte(text_bytes[start - 1]) {
+        while start > 0 && !is_break(text_bytes[start - 1]) {
             start -= 1;
         }
 
         let mut end = pos;
-        while end < len && !Self::te_word_break_byte(text_bytes[end]) {
+        while end < len && !is_break(text_bytes[end]) {
             end += 1;
         }
 
@@ -2906,7 +2914,7 @@ impl super::TrapDispatcher {
         let (_, scale) = get_font_face_scaled(style.font, size);
         let (glyph_font, face) =
             crate::quickdraw::fonts::styled_face(style.font, size, style.face as u8);
-        let advance = crate::quickdraw::text::get_glyph(glyph_font, size, byte as char)
+        let advance = super::framebuffer::get_glyph(glyph_font, size, byte as char)
             .map_or(6, |(glyph, _)| i16::from(glyph.advance));
         advance * scale
             + crate::quickdraw::text::QuickDrawTextStyle::from_bits(face).advance_extra() as i16
@@ -2918,7 +2926,7 @@ impl super::TrapDispatcher {
         let ch = byte as char;
         let (glyph_font, face) = crate::quickdraw::fonts::styled_face(font, size, face);
         let extra = crate::quickdraw::text::QuickDrawTextStyle::from_bits(face).advance_extra() as i16;
-        if let Some((glyph, _)) = crate::quickdraw::text::get_glyph(glyph_font, size, ch) {
+        if let Some((glyph, _)) = super::framebuffer::get_glyph(glyph_font, size, ch) {
             (i16::from(glyph.advance) + extra) * scale
         } else {
             (6 + extra) * scale
@@ -5114,17 +5122,13 @@ impl super::TrapDispatcher {
         let stored_is_valid = stored_edit_item > 0
             && items
                 .get((stored_edit_item - 1) as usize)
-                .is_some_and(|item| {
-                    item.is_edit_text() && item.is_enabled()
-                });
+                .is_some_and(|item| item.is_edit_text());
         let edit_item = if stored_is_valid {
             stored_edit_item
         } else {
             items
                 .iter()
-                .position(|item| {
-                    item.is_edit_text() && item.is_enabled()
-                })
+                .position(|item| item.is_edit_text())
                 .map(|idx| (idx + 1) as i16)
                 .unwrap_or(0)
         };
@@ -5194,6 +5198,12 @@ impl super::TrapDispatcher {
         command: bool,
     ) -> bool {
         use crate::memory::globals::addr;
+
+        // Mac OS 8.1 ModalDialog ignores the function-key character,
+        // including Control-P. Stored text can still contain this glyph.
+        if key == 0x10 {
+            return false;
+        }
 
         let Some(item) = tracking.items.get_mut((tracking.edit_item - 1) as usize) else {
             return false;
@@ -5287,8 +5297,7 @@ impl super::TrapDispatcher {
             return false;
         };
         let base_type = dialog_item_base_type(item.item_type);
-        let is_disabled = is_dialog_item_disabled(item.item_type);
-        if base_type != DIALOG_ITEM_EDIT_TEXT || is_disabled {
+        if base_type != DIALOG_ITEM_EDIT_TEXT {
             return false;
         }
 
@@ -5434,7 +5443,7 @@ impl super::TrapDispatcher {
     }
 
     fn modal_literal_control(byte: u8) -> bool {
-        matches!(byte, 0x01 | 0x02 | 0x04..=0x07 | 0x0A..=0x0C | 0x0E..=0x1A)
+        matches!(byte, 0x01 | 0x02 | 0x04..=0x07 | 0x0A..=0x0C | 0x0E..=0x1B)
     }
 
     fn modal_word_bounds(&self, bus: &MacMemoryBus, handle: u32, pos: usize) -> (u16, u16) {
@@ -5442,11 +5451,6 @@ impl super::TrapDispatcher {
         // A click past the text hits the end caret. For a double-click,
         // Roman TextEdit selects the word containing the last character.
         let pos = pos.min(text.len().saturating_sub(1));
-        // Roman ModalDialog displays literal control bytes as individual
-        // glyphs. The shared word finder returns an empty range at a break.
-        if text.get(pos).copied().is_some_and(Self::modal_literal_control) {
-            return (pos as u16, (pos + 1) as u16);
-        }
         // Classic TextEdit selects a contiguous run of spaces as one word.
         if text.get(pos) == Some(&b' ') {
             let mut start = pos;
@@ -5462,11 +5466,15 @@ impl super::TrapDispatcher {
         // Roman TextEdit joins letters across a single apostrophe, hyphen
         // or period. Between digits, comma and the MacRoman fraction slash
         // (0xDA) also join, while hyphen and ASCII slash separate.
-        let (start, end) = Self::te_word_bounds_in_text(&text, pos);
+        // Displayed controls behave like punctuation in Roman ModalDialog.
+        // Keep them in the run so a neighboring nonbreaking space can bind them.
+        let (start, end) = Self::te_word_bounds_in_text(&text, pos, |b| {
+            Self::te_word_break_byte(b) && !Self::modal_literal_control(b)
+        });
         // The literal Forward Delete glyph separates words like MacRoman punctuation.
         // A right single quote also acts as an apostrophe between letters or digits.
         let is_separator = |b: u8| {
-            matches!(
+            Self::modal_literal_control(b) || matches!(
                 b,
                 0x7F | 0xA0..=0xA6 | 0xA8..=0xAD | 0xB0..=0xBD | 0xC0..=0xC9
                     | 0xD0..=0xD7 | 0xDA..=0xDD | 0xE0..=0xE4 | 0xF0
@@ -5575,9 +5583,7 @@ impl super::TrapDispatcher {
             return None;
         }
         let item = items.get_mut((edit_item - 1) as usize)?;
-        if dialog_item_base_type(item.item_type) != DIALOG_ITEM_EDIT_TEXT
-            || is_dialog_item_disabled(item.item_type)
-        {
+        if dialog_item_base_type(item.item_type) != DIALOG_ITEM_EDIT_TEXT {
             return None;
         }
 
@@ -10522,11 +10528,9 @@ impl super::TrapDispatcher {
         }
         let line_bottom = top.saturating_add(line_height).min(bottom);
         if let Some((selection_start, selection_end)) = selection_range {
-            // IM:I I-422 and MTE 1992 p. 6-131: SelIText /
-            // SelectDialogItemText displays the selected range by inverting
-            // the selected characters. Match TextEdit's left-justified
-            // selection rectangle: glyphs draw at destRect.left+1, but a
-            // selection beginning at character 0 includes the one-pixel inset.
+            // Mac OS 8.1 ModalDialog highlights between caret positions.
+            // Only the glyphs use the one-pixel drawing inset. A selection
+            // reaching either end still extends to that edge of the field.
             if !text.is_empty() {
                 let text_bytes = encode_mac_roman_lossy(text);
                 let start = selection_start.min(text_bytes.len());
@@ -10546,12 +10550,12 @@ impl super::TrapDispatcher {
                     let selection_left = if start == 0 {
                         left
                     } else {
-                        origin.saturating_add(Self::TE_LINE_LEFT_INSET).saturating_add(width(start)).max(left).min(right)
+                        origin.saturating_add(width(start)).max(left).min(right)
                     };
                     let selection_right = if end >= text_bytes.len() {
                         right
                     } else {
-                        origin.saturating_add(Self::TE_LINE_LEFT_INSET).saturating_add(width(end)).min(right)
+                        origin.saturating_add(width(end)).min(right)
                     };
                     if selection_left < selection_right && selection_top < line_bottom {
                         if self.ui_theme_id() == UiThemeId::ClassicSystem7 {
@@ -10592,21 +10596,9 @@ impl super::TrapDispatcher {
             if cursor_x >= left && cursor_x < right
                 && !self.draw_theme_caret(bus, top + 2, cursor_x, bottom - 1, cursor_x + 1)
             {
-                // Classic TextEdit uses the same clipped line height for
-                // the insertion bar and the selection it replaces.
-                for y in top..line_bottom {
-                    Self::fb_set_pixel(
-                        bus,
-                        screen_base,
-                        row_bytes,
-                        pixel_size,
-                        screen_width,
-                        screen_height,
-                        cursor_x,
-                        y,
-                        true,
-                    );
-                }
+                // Like a selection, the classic caret reverses any glyph
+                // strokes that reach the insertion column.
+                self.invert_rect_exact(bus, top, cursor_x, line_bottom, cursor_x + 1);
             }
         }
     }
@@ -11069,7 +11061,7 @@ impl super::TrapDispatcher {
         let Some(event) = self
             .event_queue
             .iter()
-            .find(|event| matches!(event.what, 1 | 2 | 3 | 4 | 6))
+            .find(|event| matches!(event.what, 1..=6))
         else {
             return false;
         };
@@ -11891,7 +11883,12 @@ impl super::TrapDispatcher {
             return;
         }
         let pos = drag.release.unwrap_or_else(|| self.input_state.mouse_position());
-        if pos != drag.last {
+        // A stationary held pointer continues scrolling. Repeated trap
+        // calls within a tick and a stationary mouseUp must not advance it.
+        let now = bus.read_long(crate::memory::globals::addr::TICKS);
+        let scroll_due = drag.last_scroll_tick.is_none_or(|last| now.wrapping_sub(last) >= 5);
+        let repeat = drag.release.is_none() && drag.last_scroll_tick.is_some() && scroll_due;
+        if pos != drag.last || repeat {
             // Roman TextEdit compares the next press with the original mouseDown,
             // even if dragging moved the selection before mouseUp.
             let handle = bus.read_long(drag.dialog + crate::dialog_manager::DIALOG_TEXT_HANDLE_OFFSET);
@@ -11899,22 +11896,38 @@ impl super::TrapDispatcher {
             if te == 0 {
                 return;
             }
-            let point = global_to_dialog_local_point(tracking.bounds, pos.0, pos.1);
-            // A held drag can leave a one-line field without another
-            // mouseMove. Reveal the hidden end before hit-testing so the
-            // selection and subsequent drags use the same TextEdit origin.
+            let mut point = global_to_dialog_local_point(tracking.bounds, pos.0, pos.1);
             let key = (drag.dialog, drag.item);
-            if self.dialog_edit_scroll.contains_key(&key) {
+            if let Some(&previous) = self.dialog_edit_scroll.get(&key) {
                 let view = Self::te_read_rect(bus, te + Self::TE_VIEW_RECT_OFFSET);
-                if point.1 < view.1 || point.1 >= view.3 {
+                // Vertical drags go directly to the corresponding line end.
+                // On Mac OS 8.1 a horizontal drag instead reveals the text
+                // in steps, so a brief excursion can leave a hidden prefix.
+                let bottom = view.0.saturating_add(Self::te_height_for_line(bus, handle, 0));
+                let vertical = point.0 < view.0 || point.0 >= bottom;
+                let horizontal = !vertical && (point.1 < view.1 || point.1 >= view.3);
+                if !horizontal {
+                    drag.last_scroll_tick = None;
+                }
+                if vertical || (horizontal && scroll_due) {
+                    let start = if vertical { point.0 < view.0 } else { point.1 < view.1 };
+                    let edge = if start { 0 } else { i16::MAX };
                     let text = Self::te_text_bytes(bus, handle);
-                    let edge = if point.1 < view.1 { 0 } else { i16::MAX };
                     self.update_modal_edit_scroll(key, view, Some(edge), &text);
-                    if let Some(&scroll) = self.dialog_edit_scroll.get(&key) {
+                    if let Some(scroll) = self.dialog_edit_scroll.get_mut(&key) {
+                        if horizontal {
+                            let target = *scroll;
+                            *scroll = target.clamp(previous.saturating_sub(16), previous.saturating_add(16));
+                            drag.last_scroll_tick = (*scroll != target).then_some(now);
+                        }
                         Self::te_write_rect_words(
-                            bus, te + Self::TE_DEST_RECT_OFFSET, Self::modal_scrolled_dest(view, scroll),
+                            bus, te + Self::TE_DEST_RECT_OFFSET, Self::modal_scrolled_dest(view, *scroll),
                         );
                     }
+                }
+                if horizontal {
+                    // Do not select characters beyond the newly exposed edge.
+                    point.1 = point.1.clamp(view.1, view.3);
                 }
             }
             let end = self.te_hit_test(bus, handle, point, TextHit::DialogCaret);
@@ -11945,6 +11958,7 @@ impl super::TrapDispatcher {
             item.sel_end = end;
             bus.write_word(te + Self::TE_SEL_START_OFFSET, item.sel_start as u16);
             bus.write_word(te + Self::TE_SEL_END_OFFSET, item.sel_end as u16);
+            self.modal_caret_start = self.current_tick();
             self.refresh_dialog_tracking_snapshot(bus, Some(drag.item));
             drag.last = pos;
         }
@@ -14313,7 +14327,7 @@ impl super::TrapDispatcher {
                         let mut event = None;
                         while let Some(e) = self.event_queue.pop_front() {
                             match e.what {
-                                1 | 2 | 3 | 6 => {
+                                1 | 2 | 3 | 5 | 6 => {
                                     event = Some(e);
                                     break;
                                 }
@@ -14532,6 +14546,7 @@ impl super::TrapDispatcher {
                                                 } else {
                                                     EditSelection::Caret(e.when)
                                                 };
+                                                self.modal_caret_start = self.current_tick();
                                                 let drag_anchor = self.activate_dialog_edit_item(
                                                     bus, cpu, dialog_ptr, &mut saved.items, hit, Some((point, selection)),
                                                 );
@@ -14552,6 +14567,7 @@ impl super::TrapDispatcher {
                                                         anchor,
                                                         other_word_edge,
                                                         extend,
+                                                        last_scroll_tick: None,
                                                         last: (e.where_v, e.where_h),
                                                         release: None,
                                                     });
@@ -14639,13 +14655,23 @@ impl super::TrapDispatcher {
                                     }
                                 }
                             }
-                            // keyDown
-                            3 => {
-                                match crate::dialog_manager::evaluate_modal_dialog_key(
+                            // keyDown or autoKey
+                            3 | 5 => {
+                                let mut decision = crate::dialog_manager::evaluate_modal_dialog_key(
                                     e.what,
                                     e.message,
                                     e.modifiers,
-                                ) {
+                                );
+                                // Mac OS 8.1 passes an unclaimed Escape to TextEdit.
+                                if decision == crate::dialog_manager::DialogFilterDecision::TriggerCancelButton
+                                    && e.message as u8 == 0x1B
+                                    && self.dialog_tracking.as_ref().is_some_and(|t| {
+                                        t.edit_item > 0 && t.cancel_item == 0
+                                    })
+                                {
+                                    decision = crate::dialog_manager::DialogFilterDecision::Unhandled;
+                                }
+                                match decision {
                                     crate::dialog_manager::DialogFilterDecision::TriggerDefaultButton => {
                                         let target =
                                             self.dialog_tracking.as_ref().and_then(|tracking| {
@@ -14751,8 +14777,6 @@ impl super::TrapDispatcher {
                                     crate::dialog_manager::DialogFilterDecision::Unhandled => {
                                         let char_code = (e.message & 0xFF) as u8;
                                         let key_code = ((e.message >> 8) & 0xFF) as u8;
-                                        // Mac OS 8.1 inserts 0x10 from Control-P or an
-                                        // unhandled function key as a down arrow.
                                         if Self::modal_literal_control(char_code)
                                             || matches!(char_code, 0x08 | 0x1C | 0x1D)
                                             || (matches!(char_code, 0x1E | 0x1F)
@@ -14797,6 +14821,7 @@ impl super::TrapDispatcher {
                                             // Mac OS 8.1 lays out the field from the left after
                                             // keyboard navigation too. Mouse selection alone
                                             // preserves the current viewport.
+                                            self.modal_caret_start = self.current_tick();
                                             self.dialog_edit_scroll.remove(&key);
                                             self.dialog_edit_text_modified_items.insert(key);
                                             let item = &self.dialog_tracking.as_ref().unwrap().items[(key.1 - 1) as usize];
@@ -14949,12 +14974,16 @@ impl super::TrapDispatcher {
 
                         let (edit_text, edit_item, default_item) =
                             Self::dialog_edit_state(bus, dialog_ptr, &items);
-                        let cancel_item =
-                            crate::dialog_manager::evaluate_modal_dialog_cancel_item(
-                                self.dialog_cancel_item_configuration(bus, dialog_ptr),
-                                items.iter().map(|item| (item.item_type, &item.text)),
-                            )
-                            .item_number();
+                        let configured = self.dialog_cancel_item_configuration(bus, dialog_ptr);
+                        let buttons = items.iter().map(|item| (item.item_type, &item.text));
+                        // The alert fallback to item 2 can invoke an unrelated
+                        // button (e.g. Open) while the user is editing text.
+                        let cancel_item = if edit_item > 0 {
+                            crate::dialog_manager::evaluate_dialog_cancel_item(configured, buttons)
+                        } else {
+                            crate::dialog_manager::evaluate_modal_dialog_cancel_item(configured, buttons)
+                        }
+                        .item_number();
                         let edit_text_modified = edit_item > 0
                             && self
                                 .dialog_edit_text_modified_items
@@ -17303,7 +17332,7 @@ impl super::TrapDispatcher {
                             let preview_len = text_bytes.len().min(160);
                             let first_char =
                                 text_bytes.first().copied().map(char::from).unwrap_or('\0');
-                            let first_glyph = crate::quickdraw::text::get_glyph(
+                            let first_glyph = super::framebuffer::get_glyph(
                                 self.tx_font,
                                 self.tx_size,
                                 first_char,
@@ -17346,7 +17375,7 @@ impl super::TrapDispatcher {
                             for &b in &text_bytes[start..end] {
                                 let ch = b as char;
                                 if let Some((g, _)) =
-                                    crate::quickdraw::text::get_glyph(glyph_font, font_size, ch)
+                                    super::framebuffer::get_glyph(glyph_font, font_size, ch)
                                 {
                                     w += g.advance as i16 + advance_extra;
                                 } else {
@@ -17360,7 +17389,7 @@ impl super::TrapDispatcher {
                             &text_bytes,
                             box_width,
                             |_, byte| {
-                                crate::quickdraw::text::get_glyph(glyph_font, font_size, byte as char)
+                                super::framebuffer::get_glyph(glyph_font, font_size, byte as char)
                                     .map_or(missing_advance, |(glyph, _)| {
                                         glyph.advance as i16 + advance_extra
                                     })

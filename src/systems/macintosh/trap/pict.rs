@@ -4,6 +4,7 @@
 //! bitmap data to the framebuffer. Supports PackBitsRect (0x0098) and
 //! DirectBitsRect (0x009A) for game artwork.
 
+use crate::loader::ppc::quickdraw::PpcTextExtra;
 use crate::memory::{MacMemoryBus, MemoryBus};
 use crate::quickdraw::raster::region_rows::merge_endpoints as merge_region_endpoints;
 
@@ -74,6 +75,25 @@ pub(crate) fn recording_push_long_text(
     if !(1 + text.len()).is_multiple_of(2) {
         commands.push(0);
     }
+}
+
+/// TxRatio opcode $0010: numer then denom, each a Point with v in the high word.
+pub(crate) fn recording_push_text_ratio(commands: &mut Vec<u8>, numer: u32, denom: u32) {
+    recording_push_word(commands, 0x0010);
+    commands.extend_from_slice(&numer.to_be_bytes());
+    commands.extend_from_slice(&denom.to_be_bytes());
+}
+
+/// SpExtra opcode $0006: the Fixed pixels added to each space.
+pub(crate) fn recording_push_space_extra(commands: &mut Vec<u8>, space_extra: i32) {
+    recording_push_word(commands, 0x0006);
+    commands.extend_from_slice(&space_extra.to_be_bytes());
+}
+
+/// ChExtra opcode $0016: a color port's chExtra, for nonspace characters.
+pub(crate) fn recording_push_char_extra(commands: &mut Vec<u8>, char_extra: i16) {
+    recording_push_word(commands, 0x0016);
+    recording_push_word(commands, char_extra as u16);
 }
 
 pub(crate) fn finish_recording(frame: (i16, i16, i16, i16), commands: Vec<u8>) -> Vec<u8> {
@@ -669,6 +689,8 @@ pub fn draw_picture(
     let mut pict_font_id: i16 = 3;
     let mut pict_font_size: i16 = 12;
     let mut pict_text_face: u8 = 0;
+    let mut text_ratio = [1i16; 4];
+    let mut text_extra = PpcTextExtra::default();
     // Imaging With QuickDraw (1994), Appendix A, pp. A-7--A-8, defines
     // relative text opcodes in terms of the current text position. Keep it
     // distinct from the graphics pen updated by LineFrom/ShortLineFrom;
@@ -786,7 +808,8 @@ pub fn draw_picture(
                 pos += 2;
             }
             0x06 => {
-                // SpExtra (4 bytes)
+                // SpExtra (4 bytes): Fixed pixels added to each space
+                text_extra.space_extra = bus.read_long(pos) as i32;
                 pos += 4;
             }
             0x07 => {
@@ -871,7 +894,8 @@ pub fn draw_picture(
                 pos += 4;
             }
             0x10 => {
-                // TxRatio (8 bytes)
+                // TxRatio: numer then denom, each (v, h), for the text that follows
+                text_ratio = std::array::from_fn(|i| bus.read_word(pos + i as u32 * 2) as i16);
                 pos += 8;
             }
             0x11 => {
@@ -888,8 +912,13 @@ pub fn draw_picture(
                 // BkPixPat / PnPixPat / FillPixPat.
                 pos = skip_pixpat(bus, pos);
             }
-            0x15 | 0x16 => {
-                // PnLocHFrac / ChExtra.
+            0x15 => {
+                // PnLocHFrac.
+                pos += 2;
+            }
+            0x16 => {
+                // ChExtra: added to each nonspace, in 4.12 pixels per TxSize
+                text_extra.char_extra = bus.read_word(pos) as i16;
                 pos += 2;
             }
             0x1A => {
@@ -993,6 +1022,8 @@ pub fn draw_picture(
                     len,
                     pict_font_id,
                     pict_font_size,
+                    text_ratio,
+                    text_extra,
                     pict_text_face,
                     dst_top,
                     dst_left,
@@ -1029,6 +1060,8 @@ pub fn draw_picture(
                     len,
                     pict_font_id,
                     pict_font_size,
+                    text_ratio,
+                    text_extra,
                     pict_text_face,
                     dst_top,
                     dst_left,
@@ -1065,6 +1098,8 @@ pub fn draw_picture(
                     len,
                     pict_font_id,
                     pict_font_size,
+                    text_ratio,
+                    text_extra,
                     pict_text_face,
                     dst_top,
                     dst_left,
@@ -1103,6 +1138,8 @@ pub fn draw_picture(
                     len,
                     pict_font_id,
                     pict_font_size,
+                    text_ratio,
+                    text_extra,
                     pict_text_face,
                     dst_top,
                     dst_left,
@@ -5027,6 +5064,39 @@ impl Drop for PictureTextSmoothing {
     }
 }
 
+/// The strike size of text under a TxRatio (numer v, h, denom v, h) and the
+/// horizontal stretch left for its columns. As in StdText, the vertical ratio
+/// picks the size. A ratio with a term that is not positive does not scale.
+fn picture_text_scale(font_size: i16, ratio: [i16; 4]) -> (i16, (i64, i64)) {
+    let [numer_v, numer_h, denom_v, denom_h] = ratio.map(i32::from);
+    let term = |numer: i32, denom: i32| {
+        if numer > 0 && denom > 0 {
+            (numer, denom)
+        } else {
+            (1, 1)
+        }
+    };
+    let (numer_v, denom_v) = term(numer_v, denom_v);
+    let (numer_h, denom_h) = term(numer_h, denom_h);
+    if numer_v == denom_v {
+        return (font_size, (numer_h.into(), denom_h.into()));
+    }
+    let base = match i32::from(font_size) {
+        0 => 12,
+        size => size.max(1),
+    };
+    let size = (base * numer_v / denom_v).clamp(1, i32::from(i16::MAX));
+    let stretch = if numer_h * denom_v == denom_h * numer_v {
+        (1, 1)
+    } else {
+        (
+            i64::from(numer_h) * i64::from(base),
+            i64::from(denom_h) * i64::from(size),
+        )
+    };
+    (size as i16, stretch)
+}
+
 /// Render PICT text at pen (v, h) in picture coordinates. Pixels are
 /// plotted through `write_pixel` after the picture→dst coord transform so
 /// scaling + clipping match the shape-opcode paths.
@@ -5040,6 +5110,8 @@ fn draw_picture_text(
     len: u32,
     font_id: i16,
     font_size: i16,
+    text_ratio: [i16; 4],
+    text_extra: PpcTextExtra,
     text_face: u8,
     dst_top: i16,
     dst_left: i16,
@@ -5057,8 +5129,25 @@ fn draw_picture_text(
     let (screen_base, screen_rb, screen_w, screen_h, pixel_size) = screen_mode;
     let screen_w = screen_w as i32;
     let screen_h = screen_h as i32;
-    let mut cur_h: i32 = pen_h as i32;
+    let (font_size, stretch) = picture_text_scale(font_size, text_ratio);
+    // Distance from the pen in strike units.
+    let mut run_h = 0i32;
+    let (mut spaces, mut nonspaces) = (0i32, 0i32);
     let (font_id, text_face) = crate::quickdraw::fonts::styled_face(font_id, font_size, text_face);
+    // A size without its own strike scales the nearest one, as direct text does.
+    let (_, strike_numer, strike_denom) =
+        crate::quickdraw::fonts::get_font_face_scale_ratio(font_id, font_size);
+    // The picture pixels from the pen that strike pixel `at` covers: at least
+    // one. `extra` is the spacing before it, in unstretched picture pixels.
+    let span = |at: i32, extra: i32, (numer, denom): (i64, i64)| {
+        let edge = |at: i32| {
+            (i64::from(at) * i64::from(strike_numer)).div_euclid(i64::from(strike_denom))
+                + i64::from(extra)
+        };
+        let start = (edge(at) * numer).div_euclid(denom);
+        let end = (edge(at + 1).max(edge(at) + 1) * numer).div_euclid(denom);
+        (start, end.max(start + 1))
+    };
     let styled_advance = |advance: i32| advance + i32::from(text_face & 0x01 != 0);
     let inv_sx = if scale_x > 0.0 { 1.0 / scale_x } else { 1.0 };
     let inv_sy = if scale_y > 0.0 { 1.0 / scale_y } else { 1.0 };
@@ -5073,17 +5162,27 @@ fn draw_picture_text(
         && pixel_size == 8
         && scale_x == 1.0
         && scale_y == 1.0
+        && stretch == (1, 1)
+        && strike_numer == strike_denom
         && text_face == 0
         && matches!(tx_mode & 0x3F, 0 | 1);
+    // Strike pixels can share a screen pixel, which srcXor must invert only once.
+    let mut inverted = (tx_mode & 0x3F == 2).then(std::collections::HashSet::new);
+    // The picture coordinate under screen pixel `at`, kept inside `start..end`.
+    let under = |at: i32, dst: i16, inv: f64, frame: i16, (start, end): (i64, i64)| {
+        let at = (f64::from(at - i32::from(dst)) * inv + f64::from(frame)).floor() as i64;
+        at.clamp(start, end - 1) as i32
+    };
     for i in 0..len {
         let ch = bus.read_byte(text_ptr + i) as char;
+        let extra = text_extra.pixels(font_size, spaces, nonspaces);
         let smoothed = smooth_text
             .then(|| crate::quickdraw::fonts::get_smoothed_glyph(font_id, font_size, ch))
             .flatten();
-        let found = smoothed.or_else(|| crate::quickdraw::text::get_glyph(font_id, font_size, ch));
+        let found = smoothed.or_else(|| super::framebuffer::get_glyph(font_id, font_size, ch));
         if let Some((glyph, data)) = found {
-            let gx0 = cur_h + glyph.origin_x as i32;
-            let gy0 = pen_v as i32 + glyph.origin_y as i32;
+            let gx0 = run_h + glyph.origin_x as i32;
+            let gy0 = glyph.origin_y as i32;
             let gw = glyph.width as usize;
             let gh = glyph.height as usize;
             for row in 0..gh {
@@ -5094,41 +5193,46 @@ fn draw_picture_text(
                     if coverage == 0 || (!partial && coverage < 128) {
                         continue;
                     }
-                    let pic_y = gy0 + row as i32;
+                    let (top, bottom) = span(gy0 + row as i32, 0, (1, 1));
+                    let rows = (i64::from(pen_v) + top, i64::from(pen_v) + bottom);
                     let bold_pixels = if text_face & 0x01 != 0 { 2 } else { 1 };
                     for bold_offset in 0..bold_pixels {
-                        let pic_x = gx0 + col as i32 + bold_offset;
-                        if clip_region.is_some_and(|rgn| !rgn.contains(pic_y, pic_x)) {
-                            continue;
-                        }
-                        let x_start = (((pic_x - i32::from(frame_left)) as f64 * scale_x)
+                        let (left, right) = span(gx0 + col as i32 + bold_offset, extra, stretch);
+                        let columns = (i64::from(pen_h) + left, i64::from(pen_h) + right);
+                        let x_start = ((columns.0 - i64::from(frame_left)) as f64 * scale_x
                             + dst_left as f64)
                             .floor() as i32;
-                        let x_end = ((((pic_x + 1 - i32::from(frame_left)) as f64 * scale_x)
+                        let x_end = (((columns.1 - i64::from(frame_left)) as f64 * scale_x
                             + dst_left as f64)
                             .ceil() as i32)
-                            .max(x_start + 1);
-                        let y_start = (((pic_y - i32::from(frame_top)) as f64 * scale_y)
+                            .max(x_start.saturating_add(1));
+                        let y_start = ((rows.0 - i64::from(frame_top)) as f64 * scale_y
                             + dst_top as f64)
                             .floor() as i32;
-                        let y_end = ((((pic_y + 1 - i32::from(frame_top)) as f64 * scale_y)
+                        let y_end = (((rows.1 - i64::from(frame_top)) as f64 * scale_y
                             + dst_top as f64)
                             .ceil() as i32)
-                            .max(y_start + 1);
-                    let _ = inv_sx;
-                    let _ = inv_sy;
-                        for y in y_start..y_end {
-                            for x in x_start..x_end {
+                            .max(y_start.saturating_add(1));
+                        for y in y_start.max(0)..y_end.min(screen_h) {
+                            for x in x_start.max(0)..x_end.min(screen_w) {
+                                if clip_region.is_some_and(|rgn| {
+                                    !rgn.contains(
+                                        under(y, dst_top, inv_sy, frame_top, rows),
+                                        under(x, dst_left, inv_sx, frame_left, columns),
+                                    )
+                                }) {
+                                    continue;
+                                }
                     // Honor TxMode. srcCopy (0) / srcOr (1) overwrite;
                     // srcXor (2) XORs the dst byte with fg_idx; srcBic (3)
                     // clears dst to bg_idx at glyph pixels. Modes >= 32 fall
                     // back to plain overwrite.
-                    if x < 0 || x >= screen_w || y < 0 || y >= screen_h {
-                        continue;
-                    }
                     if !dst_clip_contains(dst_clip, x, y) {
                         continue;
                     }
+                                if inverted.as_mut().is_some_and(|seen| !seen.insert((x, y))) {
+                                    continue;
+                                }
                     if pixel_size == 8 {
                         let addr = screen_base + (y as u32) * screen_rb + (x as u32);
                         match tx_mode & 0x3F {
@@ -5168,10 +5272,12 @@ fn draw_picture_text(
                     }
                 }
             }
-            cur_h += styled_advance(glyph.advance as i32);
+            run_h += styled_advance(glyph.advance as i32);
         } else {
-            cur_h += styled_advance(6);
+            run_h += styled_advance(6);
         }
+        spaces += i32::from(ch == ' ');
+        nonspaces += i32::from(ch != ' ');
     }
 }
 
@@ -5517,75 +5623,30 @@ fn clear_src_to_dst_table_cache_for_tests() {
     }
 }
 
-/// Build a 4-bit-per-channel inverse table (16 × 16 × 16 = 4096 cells)
-/// against the given `device_clut`. QuickDraw seeds the quantized cube in
-/// ascending ColorTable order, then performs a multi-source flood fill over
-/// the six axis-adjacent cells. A nonblack shade displaces a black seed in the
-/// darkest cell; exact black is resolved separately before ITable lookup.
+/// Build the 4-bit inverse table (16 x 16 x 16 cells) `MakeITable` makes for
+/// `device_clut`, except that a nonblack shade displaces black in the darkest
+/// cell: exact black is resolved separately before the table is consulted.
 /// The cell index is `qr<<8 | qg<<4 | qb`.
 ///
-/// Cost is linear in the 4096 cells. Called once per
-/// `build_src_to_dst_table` invocation (once per PICT parse), not per pixel.
-/// Matches the Mac ROM MakeITable semantics for the device's active GDevice
-/// at the moment of DrawPicture.
+/// Called once per `build_src_to_dst_table` invocation (once per PICT parse),
+/// not per pixel.
 ///
 /// Imaging With QuickDraw 1994, p. 4-82 (MakeITable, default 4 bits)
-fn build_device_itable(device_clut: &[[u16; 3]; 256]) -> [u8; 4096] {
-    let mut table = [0u8; 4096];
-    let mut filled = [false; 4096];
-    let mut queue = std::collections::VecDeque::with_capacity(4096);
-
-    for (index, color) in device_clut.iter().copied().enumerate() {
-        let cell = (usize::from(color[0] >> 12) << 8)
-            | (usize::from(color[1] >> 12) << 4)
-            | usize::from(color[2] >> 12);
-        if !filled[cell] {
-            filled[cell] = true;
-            table[cell] = index as u8;
-            queue.push_back(cell);
-        } else if cell == 0 && device_clut[table[cell] as usize] == [0; 3] && color != [0; 3] {
-            table[cell] = index as u8;
+fn build_device_itable(device_clut: &[[u16; 3]; 256]) -> Vec<u8> {
+    use crate::quickdraw::color::{
+        build_inverse_table_bytes, indexed_colors, inverse_table_cell,
+    };
+    let mut colors = indexed_colors(device_clut);
+    let dark_shade = colors
+        .iter()
+        .copied()
+        .find(|&(_, rgb)| rgb != [0; 3] && inverse_table_cell(rgb, 4) == 0);
+    if let Some(dark_shade) = dark_shade {
+        for color in colors.iter_mut().filter(|(_, rgb)| *rgb == [0; 3]) {
+            *color = dark_shade;
         }
     }
-
-    const DIRECTIONS: [[i8; 3]; 6] = [
-        [0, 0, 1],
-        [0, 0, -1],
-        [0, 1, 0],
-        [0, -1, 0],
-        [1, 0, 0],
-        [-1, 0, 0],
-    ];
-
-    while let Some(cell) = queue.pop_front() {
-        let components = [
-            ((cell >> 8) & 0x0F) as i8,
-            ((cell >> 4) & 0x0F) as i8,
-            (cell & 0x0F) as i8,
-        ];
-        for direction in DIRECTIONS {
-            let next_components = [
-                components[0] + direction[0],
-                components[1] + direction[1],
-                components[2] + direction[2],
-            ];
-            if next_components
-                .iter()
-                .any(|&component| !(0..16).contains(&component))
-            {
-                continue;
-            }
-            let next = ((next_components[0] as usize) << 8)
-                | ((next_components[1] as usize) << 4)
-                | next_components[2] as usize;
-            if !filled[next] {
-                filled[next] = true;
-                table[next] = table[cell];
-                queue.push_back(next);
-            }
-        }
-    }
-    table
+    build_inverse_table_bytes(&colors, 4)
 }
 
 fn closest_grayscale_luminance_index(luma: u16, clut: &[[u16; 3]; 256]) -> u8 {

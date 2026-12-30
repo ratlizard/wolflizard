@@ -9,6 +9,23 @@ fn loaded_with(symbol: &[u8]) -> PpcLoadedApp {
 }
 
 #[test]
+fn cmy_and_rgb_imports_complement_each_channel() {
+    for symbol in ["CMY2RGB", "RGB2CMY"] {
+        let mut app = loaded_with(symbol.as_bytes());
+        let source = [0x00, 0x00, 0x39, 0xb2, 0xff, 0xff];
+        let expected = [0xff, 0xff, 0xc6, 0x4d, 0x00, 0x00];
+        app.memory.write_bytes(SCRATCH, &source).unwrap();
+        app.cpu.gpr[3] = SCRATCH;
+        app.cpu.gpr[4] = SCRATCH + 8;
+        run_test_import(&mut app, dispatcher_target_for_import("InterfaceLib", symbol));
+        for (i, byte) in expected.into_iter().enumerate() {
+            assert_eq!(app.memory.read_u8(SCRATCH + 8 + i as u32), Some(byte));
+            assert_eq!(app.memory.read_u8(SCRATCH + i as u32), Some(source[i]));
+        }
+    }
+}
+
+#[test]
 fn interface_imports_resolve_to_native_targets() {
     for (symbol, target) in [
         ("HMShowBalloon", PpcImportDispatcherTarget::HMShowBalloon),
@@ -654,6 +671,50 @@ fn text_drawing_calls_a_replaced_text_proc_with_unit_scale() {
     assert_eq!(text_proc_record(&mut loaded)[5], 4);
 }
 
+#[test]
+fn text_calls_with_a_negative_byte_count_draw_and_record_nothing() {
+    let mut loaded = text_app();
+    let text = SCRATCH + 0x20;
+    loaded.memory.write_bytes(text, b"Hello").unwrap();
+    let text_proc = install_recording_text_proc(&mut loaded);
+    let procs = SCRATCH + 0x180;
+    let port = *loaded.current_gworld;
+    let standard = loaded.memory.read_u32_be(procs).unwrap();
+    let count = 0xffff_ffff;
+    let commands = vec![0, 0x0D, 0, 12];
+    for proc in [standard, text_proc] {
+        loaded.memory.write_u32_be(procs, proc).unwrap();
+        for (target, arguments) in [
+            (PpcImportDispatcherTarget::DrawText, [text, 0, count, 0]),
+            (
+                PpcImportDispatcherTarget::StdText,
+                [count, text, 0x0002_0002, 0x0001_0001],
+            ),
+        ] {
+            for open in [true, false] {
+                loaded.toolbox_startup.open_picture =
+                    open.then(|| (1, port, (0, 0, 60, 90), commands.clone()));
+                let (drawn, advance) = changed_text_pixels(&mut loaded, |loaded| {
+                    loaded.cpu.gpr[3..7].copy_from_slice(&arguments);
+                    run_test_import(loaded, target);
+                });
+                assert!(drawn.is_empty() && advance == 0, "{target:?} {open}");
+                let picture = loaded.toolbox_startup.open_picture.take();
+                assert_eq!(
+                    picture.map(|(_, _, _, recorded)| recorded),
+                    open.then(|| commands.clone()),
+                    "{target:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(text_proc_record(&mut loaded), [0; 6]);
+
+    loaded.cpu.gpr[3..6].copy_from_slice(&[text, 0, count]);
+    run_test_import(&mut loaded, PpcImportDispatcherTarget::TextWidth);
+    assert_eq!(loaded.cpu.gpr[3], 0);
+}
+
 fn new_list(loaded: &mut PpcLoadedApp) -> u32 {
     let view = SCRATCH + 0x100;
     let bounds = SCRATCH + 0x108;
@@ -993,4 +1054,90 @@ fn uprtext_uses_mac_roman_uppercase_conversion() {
         ppc_memory_read_bytes(&mut loaded.memory, text, 5),
         Some(b"CAF\x83!".to_vec())
     );
+}
+
+#[test]
+fn dispose_desc_restores_a_null_descriptor() {
+    let mut app = loaded_with(b"AEDisposeDesc");
+    let data = SCRATCH + 32;
+    app.memory.write_bytes(data, b"oak").unwrap();
+    app.cpu.gpr[3..7].copy_from_slice(&[u32::from_be_bytes(*b"TEXT"), data, 3, SCRATCH]);
+    run_test_import(
+        &mut app,
+        dispatcher_target_for_import("InterfaceLib", "AECreateDesc"),
+    );
+    assert_eq!(app.cpu.gpr[3], 0);
+    assert_ne!(app.memory.read_u32_be(SCRATCH + 4).unwrap(), 0);
+    app.cpu.gpr[3] = SCRATCH;
+    run_test_import(
+        &mut app,
+        dispatcher_target_for_import("InterfaceLib", "AEDisposeDesc"),
+    );
+    assert_eq!(app.cpu.gpr[3], 0);
+    assert_eq!(app.memory.read_u32_be(SCRATCH + 4).unwrap(), 0);
+    assert_eq!(
+        app.memory.read_u32_be(SCRATCH).unwrap(),
+        u32::from_be_bytes(*b"null")
+    );
+}
+
+#[test]
+fn resource_flag_imports_preserve_lock_and_purge_flags() {
+    let mut app = loaded_with(b"NewHandle");
+    app.cpu.gpr[3] = 19;
+    run_test_import(&mut app, PpcImportDispatcherTarget::NewHandle { clear: false });
+    let handle = app.cpu.gpr[3];
+    assert_ne!(handle, 0);
+    app.cpu.gpr[4] = 0xc0;
+    run_test_import(&mut app, PpcImportDispatcherTarget::HSetState);
+
+    for (name, expected) in [("HSetRBit", 0xe0), ("HClrRBit", 0xc0)] {
+        let target = dispatcher_target_for_import("InterfaceLib", name);
+        assert_ne!(target, PpcImportDispatcherTarget::Unsupported, "{name}");
+        app.cpu.gpr[3] = handle;
+        run_test_import(&mut app, target);
+        run_test_import(&mut app, PpcImportDispatcherTarget::MemError);
+        assert_eq!(app.cpu.gpr[3], 0);
+        app.cpu.gpr[3] = handle;
+        run_test_import(&mut app, PpcImportDispatcherTarget::HGetState);
+        assert_eq!(app.cpu.gpr[3], expected);
+    }
+}
+
+#[test]
+fn clear_resource_flag_on_attached_handle() {
+    let mut app = loaded_with(b"NewHandle");
+    app.cpu.gpr[3] = 23;
+    run_test_import(&mut app, PpcImportDispatcherTarget::NewHandle { clear: false });
+    let handle = app.cpu.gpr[3];
+    app.cpu.gpr[4] = u32::from_be_bytes(*b"RBIT");
+    app.cpu.gpr[5] = 172;
+    app.cpu.gpr[6] = 0;
+    run_test_import(&mut app, PpcImportDispatcherTarget::AddResource);
+    assert_eq!(app.test_resource_error(), PPC_NO_ERR);
+    for expected in [0x20, 0] {
+        app.cpu.gpr[3] = handle;
+        run_test_import(&mut app, PpcImportDispatcherTarget::HGetState);
+        assert_eq!(app.cpu.gpr[3] & 0x20, expected);
+        if expected != 0 {
+            app.cpu.gpr[3] = handle;
+            run_test_import(&mut app, dispatcher_target_for_import("InterfaceLib", "HClrRBit"));
+        }
+    }
+}
+
+#[test]
+fn resource_flag_errors_for_nil_master_pointers() {
+    let mut app = loaded_with(b"NewEmptyHandle");
+    run_test_import(&mut app, PpcImportDispatcherTarget::NewEmptyHandle);
+    let empty = app.cpu.gpr[3];
+    assert_ne!(empty, 0);
+    for name in ["HSetRBit", "HClrRBit"] {
+        for handle in [0, empty] {
+            app.cpu.gpr[3] = handle;
+            run_test_import(&mut app, dispatcher_target_for_import("InterfaceLib", name));
+            run_test_import(&mut app, PpcImportDispatcherTarget::MemError);
+            assert_eq!(app.cpu.gpr[3] as i16, -109);
+        }
+    }
 }

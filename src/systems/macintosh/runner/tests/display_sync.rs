@@ -189,6 +189,8 @@ fn ppc_gui_cpu_slice_defers_front_buffer_sync_until_composite() {
         rave: Default::default(),
         glm_page_free_all_queue: VecDeque::new(),
         glm_error: 0,
+        #[cfg(feature = "ppc-jit-wasm")]
+        wasm_jit: Default::default(),
         draw_sprocket: PpcDrawSprocketState {
             front_buffer_gworld: PPC_DSP_BACK_GWORLD,
             back_buffer_gworld: PPC_MAIN_GWORLD,
@@ -531,6 +533,8 @@ fn ppc_completed_q3_frame_renders_before_host_front_buffer_sync() {
         rave: Default::default(),
         glm_page_free_all_queue: VecDeque::new(),
         glm_error: 0,
+        #[cfg(feature = "ppc-jit-wasm")]
+        wasm_jit: Default::default(),
         draw_sprocket: PpcDrawSprocketState::default(),
     });
     let mut runner = FixtureRunner::new(8 * 1024 * 1024, FixtureRunnerConfig::default());
@@ -643,6 +647,39 @@ fn ppc_front_buffer_sync_preserves_top_row_detail_and_copies_plain_rows_below() 
             );
         }
     }
+}
+
+#[test]
+fn ppc_screen_queries_keep_native_device_across_host_mode_refresh() {
+    let app = crate::loader::ppc::load_pef_application(
+        &crate::loader::ppc::tests::synthetic_pef_with_import(b"GetMainDevice"),
+    )
+    .unwrap();
+    let mut runner = FixtureRunner::new(64 * 1024 * 1024, FixtureRunnerConfig::default());
+    runner.init_app(&LoadedApp::from_ppc(app));
+
+    let native = runner.native.application_mut().unwrap();
+    assert_eq!(
+        native.memory.read_u32_be(PPC_MAIN_DEVICE_ADDR),
+        Some(PPC_MAIN_GDEVICE)
+    );
+    assert_eq!(
+        native.memory.read_u32_be(PPC_DEVICE_LIST_ADDR),
+        Some(PPC_MAIN_GDEVICE)
+    );
+
+    // A list may start with another device. Refresh only the host mirror.
+    let first = runner.bus.alloc(4);
+    assert_ne!(first, PPC_MAIN_GDEVICE);
+    runner.bus.write_long(PPC_DEVICE_LIST_ADDR, first);
+    let (base, stride, width, height, depth) = runner.dispatcher.screen_mode;
+    runner.write_ppc_host_screen_lowmem(base, stride, width, height, depth);
+    let native = runner.native.application_mut().unwrap();
+    assert_eq!(
+        native.memory.read_u32_be(PPC_MAIN_DEVICE_ADDR),
+        Some(PPC_MAIN_GDEVICE)
+    );
+    assert_eq!(native.memory.read_u32_be(PPC_DEVICE_LIST_ADDR), Some(first));
 }
 
 #[test]

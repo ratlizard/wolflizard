@@ -17,6 +17,25 @@ pub(crate) fn ppc_write_date_string(
     form: i16,
     result: u32,
     intl_handle: u32,
+    c_string: bool,
+) {
+    write_date(
+        memory,
+        crate::time_manager::evaluate_seconds_to_date(seconds),
+        form,
+        result,
+        intl_handle,
+        c_string,
+    );
+}
+
+fn write_date(
+    memory: &mut PpcSectionMem,
+    date: crate::time_manager::DateTimeRecord,
+    form: i16,
+    result: u32,
+    intl_handle: u32,
+    c_string: bool,
 ) {
     let resource = if intl_handle == 0 {
         TrapDispatcher::system_intl_default_body(if form == 0 { 0 } else { 1 })
@@ -26,12 +45,11 @@ pub(crate) fn ppc_write_date_string(
             .filter(|ptr| *ptr != 0)
             .and_then(|ptr| ppc_memory_read_bytes(memory, ptr, if form == 0 { 10 } else { 332 }))
     };
-    let Some(bytes) = resource.and_then(|resource| format_date(seconds, form, &resource)) else {
+    let Some(bytes) = resource.and_then(|resource| format_calendar_date(date, form, &resource))
+    else {
         return;
     };
-    if result != 0 && ppc_optional_pstring_output_can_write(memory, result, &bytes) {
-        let _ = ppc_write_pstring_bytes(memory, result, &bytes);
-    }
+    write_formatted(memory, result, &bytes, c_string);
 }
 
 // TimeString is the renamed IUTimePString.
@@ -41,6 +59,7 @@ pub(crate) fn ppc_write_time_string(
     want_seconds: bool,
     result: u32,
     intl_handle: u32,
+    c_string: bool,
 ) {
     let resource = if intl_handle == 0 {
         TrapDispatcher::system_intl_default_body(0)
@@ -57,9 +76,7 @@ pub(crate) fn ppc_write_time_string(
     else {
         return;
     };
-    if result != 0 && ppc_optional_pstring_output_can_write(memory, result, &bytes) {
-        let _ = ppc_write_pstring_bytes(memory, result, &bytes);
-    }
+    write_formatted(memory, result, &bytes, c_string);
 }
 
 // Inside Macintosh: Text (1993), pp. 5-87--5-88, B-23--B-26.
@@ -70,13 +87,16 @@ pub(crate) fn ppc_write_long_date_string(
     form: i16,
     result: u32,
     intl_handle: u32,
+    c_string: bool,
 ) {
     let seconds = if date_time_ptr != 0 {
-        memory.read_u32_be(date_time_ptr + 4).unwrap_or(0)
+        memory.read_u64_be(date_time_ptr).unwrap_or(0) as i64
     } else {
         0
     };
-    ppc_write_date_string(memory, seconds, form, result, intl_handle);
+    if let Some(date) = crate::time_manager::long_date(seconds) {
+        write_date(memory, date, form, result, intl_handle, c_string);
+    }
 }
 
 // LongTimeString formats a 64-bit LongDateTime record.
@@ -86,13 +106,22 @@ pub(crate) fn ppc_write_long_time_string(
     want_seconds: bool,
     result: u32,
     intl_handle: u32,
+    c_string: bool,
 ) {
+    // LongDateTime counts signed seconds from midnight on January 1, 1904.
+    // Only the time of day is needed, including for dates before the epoch.
     let seconds = if date_time_ptr != 0 {
-        memory.read_u32_be(date_time_ptr + 4).unwrap_or(0)
+        let high = memory.read_u32_be(date_time_ptr).unwrap_or(0);
+        let low = date_time_ptr
+            .checked_add(4)
+            .and_then(|addr| memory.read_u32_be(addr))
+            .unwrap_or(0);
+        let timestamp = (i64::from(high) << 32) | i64::from(low);
+        timestamp.rem_euclid(i64::from(crate::time_manager::SECONDS_PER_DAY)) as u32
     } else {
         0
     };
-    ppc_write_time_string(memory, seconds, want_seconds, result, intl_handle);
+    ppc_write_time_string(memory, seconds, want_seconds, result, intl_handle, c_string);
 }
 
 fn decimal(value: u16, width: usize) -> Vec<u8> {
@@ -125,7 +154,18 @@ fn suffix_string(bytes: &[u8]) -> &[u8] {
 }
 
 pub(crate) fn format_date(seconds: u32, form: i16, resource: &[u8]) -> Option<Vec<u8>> {
-    let date = crate::time_manager::evaluate_seconds_to_date(seconds);
+    format_calendar_date(
+        crate::time_manager::evaluate_seconds_to_date(seconds),
+        form,
+        resource,
+    )
+}
+
+fn format_calendar_date(
+    date: crate::time_manager::DateTimeRecord,
+    form: i16,
+    resource: &[u8],
+) -> Option<Vec<u8>> {
     if form == 0 {
         let flags = *resource.get(8)?;
         let month = decimal(date.month, if flags & 0x40 != 0 { 2 } else { 1 });
@@ -419,6 +459,36 @@ mod tests {
     }
 
     #[test]
+    fn long_time_uses_signed_seconds_across_midnight() {
+        let mut memory = PpcSectionMem::default();
+        memory.add_region(0x4000, vec![0; 8]);
+        memory.add_region(0x5000, vec![0; 256]);
+        for (seconds, expected) in [
+            (-90_i64, "11:58:30 PM"),
+            (60_000 * 86_400 + 42, "12:00:42 AM"),
+        ] {
+            memory.write_bytes(0x4000, &seconds.to_be_bytes()).unwrap();
+            ppc_write_long_time_string(&mut memory, 0x4000, true, 0x5000, 0, false);
+            let output = crate::loader::ppc::ppc_read_pstring_bytes(&mut memory, 0x5000).unwrap();
+            assert_eq!(output, expected.as_bytes(), "seconds = {seconds}");
+        }
+    }
+
+    #[test]
+    fn long_dates_span_the_mac_epoch_and_unsigned_rollover() {
+        let mut memory = PpcSectionMem::default();
+        memory.add_region(0x1100, vec![0; 8]);
+        memory.add_region(0x2200, vec![0; 256]);
+        for (seconds, expected) in [(-1_i64, "12/31/03"), (146_097 * 86_400, "1/1/04")] {
+            memory.write_u32_be(0x1100, (seconds >> 32) as u32).unwrap();
+            memory.write_u32_be(0x1104, seconds as u32).unwrap();
+            ppc_write_long_date_string(&mut memory, 0x1100, 0, 0x2200, 0, false);
+            let text = crate::loader::ppc::ppc_read_pstring_bytes(&mut memory, 0x2200).unwrap();
+            assert_eq!(String::from_utf8(text).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn ppc_write_long_date_time_string_tests() {
         let mut memory = PpcSectionMem::default();
         let long_date_time_ptr = 0x1000;
@@ -441,14 +511,27 @@ mod tests {
         let _ = memory.write_u32_be(long_date_time_ptr, 0); // high 32 bits
         let _ = memory.write_u32_be(long_date_time_ptr + 4, timestamp); // low 32 bits
 
-        ppc_write_long_date_string(&mut memory, long_date_time_ptr, 0, result_date_ptr, 0);
+        ppc_write_long_date_string(&mut memory, long_date_time_ptr, 0, result_date_ptr, 0, false);
         let date_bytes =
             crate::loader::ppc::ppc_read_pstring_bytes(&mut memory, result_date_ptr).unwrap();
         assert_eq!(date_bytes, b"4/18/71");
 
-        ppc_write_long_time_string(&mut memory, long_date_time_ptr, true, result_time_ptr, 0);
+        ppc_write_long_time_string(&mut memory, long_date_time_ptr, true, result_time_ptr, 0, false);
         let time_bytes =
             crate::loader::ppc::ppc_read_pstring_bytes(&mut memory, result_time_ptr).unwrap();
         assert_eq!(time_bytes, b"12:00:00 PM");
+    }
+}
+
+fn write_formatted(memory: &mut PpcSectionMem, result: u32, bytes: &[u8], c_string: bool) {
+    if result == 0 || !ppc_optional_pstring_output_can_write(memory, result, bytes) {
+        return;
+    }
+    if c_string {
+        let bytes = &bytes[..bytes.len().min(255)];
+        let _ = memory.write_bytes(result, bytes);
+        let _ = memory.write_u8(result + bytes.len() as u32, 0);
+    } else {
+        let _ = ppc_write_pstring_bytes(memory, result, bytes);
     }
 }

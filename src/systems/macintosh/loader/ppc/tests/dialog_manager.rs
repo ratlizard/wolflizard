@@ -2575,7 +2575,8 @@ fn modal_tab_back_keeps_overflowing_text_on_one_line() {
 fn modal_drag_reveals_both_ends_of_overflowing_text() {
     let (mut loaded, dialog, hit, _) = modal_edit_fixture();
     let handle = loaded.memory.read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET).unwrap();
-    let mut step = |what, h, mouse_button| {
+    let mut step = |what, h, mouse_button, tick| {
+        loaded.set_tick_count(tick);
         loaded.cpu.pc = loaded.entry_pc;
         loaded.cpu.lr = PPC_HALT_PC;
         loaded.cpu.gpr[3] = 0;
@@ -2585,7 +2586,7 @@ fn modal_drag_reveals_both_ends_of_overflowing_text() {
         });
         loaded.set_event_queue([PpcQueuedEvent {
             what, message: if what == 3 { 0x0d77 } else { 0 },
-            when: 70, where_v: 18, where_h: h, modifiers: 0,
+            when: tick, where_v: 18, where_h: h, modifiers: 0,
         }]);
         let probe = loaded.run_with_hle_imports(64);
         assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
@@ -2598,35 +2599,42 @@ fn modal_drag_reveals_both_ends_of_overflowing_text() {
     };
     let mut tail = 20;
     for _ in 0..40 {
-        tail = step(3, 100, false).0;
+        tail = step(3, 100, false, 70).0;
     }
     assert!(tail < 0);
-    let (_, anchor, end) = step(1, 120, true);
+    let (_, anchor, end) = step(1, 120, true, 70);
     assert_eq!(anchor, end);
     assert!(anchor > 0 && anchor < 40);
-    assert_eq!(step(0, 80, true).0, tail);
-    // Hold just outside each edge for up to one pass per character.
-    for _ in 0..40 {
-        step(0, 19, true);
+    assert_eq!(step(0, 80, true, 70).0, tail);
+    // Repeated polls during a brief excursion must leave part of the prefix hidden.
+    let first = step(0, 19, true, 71);
+    assert!(tail < first.0 && first.0 < 20);
+    assert!(first.1 > 0 && first.1 < anchor);
+    for tick in 71..76 {
+        assert_eq!(step(0, 19, true, tick), first);
     }
-    assert_eq!(step(0, 19, true), (20, 0, anchor));
-    for _ in 0..40 {
-        step(0, 220, true);
+    assert!(step(0, 19, true, 76).0 > first.0);
+    for tick in (81..281).step_by(5) {
+        step(0, 19, true, tick);
     }
-    assert_eq!(step(2, 220, false), (tail, anchor, 40));
+    assert_eq!(step(0, 19, true, 281), (20, 0, anchor));
+    for tick in (286..486).step_by(5) {
+        step(0, 220, true, tick);
+    }
+    assert_eq!(step(2, 220, false, 486), (tail, anchor, 40));
 }
 
 #[test]
 fn modal_dialog_scrolls_single_line_text_with_the_caret() {
     let (mut loaded, dialog, hit, _) = modal_edit_fixture();
     let handle = loaded.memory.read_u32_be(dialog + PPC_DIALOG_TEXT_HANDLE_OFFSET).unwrap();
-    let mut press = |message| {
+    let mut press = |message, modifiers| {
         loaded.cpu.pc = loaded.entry_pc;
         loaded.cpu.lr = PPC_HALT_PC;
         loaded.cpu.gpr[3] = 0;
         loaded.cpu.gpr[4] = hit;
         loaded.set_event_queue([PpcQueuedEvent {
-            what: 3, message, when: 0, where_v: 0, where_h: 0, modifiers: 0,
+            what: 3, message, when: 0, where_v: 0, where_h: 0, modifiers,
         }]);
         let probe = loaded.run_with_hle_imports(64);
         assert!(matches!(probe.result, PpcRunResult::CycleLimit { .. }));
@@ -2636,21 +2644,24 @@ fn modal_dialog_scrolls_single_line_text_with_the_caret() {
         ppc_read_rect(&mut loaded.memory, ptr + PPC_TE_DEST_RECT_OFFSET).unwrap().1
     };
     for _ in 0..24 {
-        press(0x0d77); // w
+        press(0x0d77, 0); // w
     }
-    let tail = press(0x067a); // z
+    let tail = press(0x067a, 0); // z
     assert!(tail < 20);
-    assert_eq!(press(0x7b1c), tail); // Left within view
-    assert_eq!(press(0x7e1e), 20); // Up to start
-    assert_eq!(press(0x7d1f), tail); // Down to end
-    assert!(press(0x3308) > tail); // Backspace
+    assert_eq!(press(0x7b1c, 0), tail); // Left within view
+    assert_eq!(press(0x7e1e, 0), 20); // Up to start
+    assert_eq!(press(0x7d1f, 0), tail); // Down to end
+    // The default modal filter leaves Command-A to the application.
+    assert_eq!(press(0x0061, 0x0100), tail);
+    assert_eq!(press(0x7c1d, 0), tail); // Right at the end
+    assert!(press(0x3308, 0) > tail); // Backspace
 
     // A trailing Control-J scrolls by its full advance in the system font
     // (Charcoal for a PowerPC guest here) and remains clickable all the way
     // to the right edge of the glyph.
-    let origin = press(0x7d1f);
+    let origin = press(0x7d1f, 0);
     let (control_j, _) = crate::quickdraw::text::get_glyph(0, 12, '\n').unwrap();
-    assert_eq!(press(0x260a), origin - i16::from(control_j.advance));
+    assert_eq!(press(0x260a, 0), origin - i16::from(control_j.advance));
     let ptr = loaded.memory.read_u32_be(handle).unwrap();
     let len = loaded.memory.read_u16_be(ptr + PPC_TE_LENGTH_OFFSET).unwrap();
     let handles = test_handle_records!(loaded);
@@ -2660,6 +2671,43 @@ fn modal_dialog_scrolls_single_line_text_with_the_caret() {
         ppc_te_hit_test(&mut loaded.memory, &handles, handle, 18, 218, PpcCaretMode::Dialog),
         Some((usize::from(len), usize::from(len - 1)))
     );
+}
+
+#[test]
+fn modal_control_f_draws_a_chevron_with_the_same_advance_as_escape() {
+    for size in [0, 12] {
+        let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, '\x06').unwrap();
+        assert_eq!((glyph.width, glyph.height, glyph.advance), (7, 5, 11));
+        assert_eq!((glyph.origin_x, glyph.origin_y), (2, -9));
+        let rows: Vec<_> = data[glyph.data_offset..][..35]
+            .chunks_exact(7)
+            .map(|row| row.iter().fold(0u8, |bits, &p| (bits << 1) | u8::from(p != 0)))
+            .collect();
+        assert_eq!(rows, [0x08, 0x1c, 0x36, 0x77, 0x22]);
+        assert_eq!(ppc_text_byte_advance(0x06, size), ppc_text_byte_advance(0x1b, size));
+    }
+}
+
+#[test]
+fn modal_escape_draws_the_chicago_circular_arrow() {
+    let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, 12, '\x1b').unwrap();
+    assert_eq!((glyph.width, glyph.height, glyph.advance), (9, 9, 11));
+    assert_eq!((glyph.origin_x, glyph.origin_y), (1, -9));
+    let rows: Vec<_> = data[glyph.data_offset..][..81]
+        .chunks_exact(9)
+        .map(|row| row.iter().fold(0u16, |bits, &p| (bits << 1) | u16::from(p != 0)))
+        .collect();
+    assert_eq!(rows, [0x1ec, 0x1c2, 0x1e1, 0x171, 0x021, 0x101, 0x101, 0x082, 0x07c]);
+}
+
+#[test]
+fn modal_forward_delete_draws_the_chicago_box() {
+    let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, 12, '\x7f').unwrap();
+    assert_eq!((glyph.width, glyph.height, glyph.advance), (4, 9, 6));
+    for (y, row) in data[glyph.data_offset..][..36].chunks_exact(4).enumerate() {
+        let bits = row.iter().fold(0u8, |bits, &p| (bits << 1) | u8::from(p != 0));
+        assert_eq!(bits, if y == 0 || y == 8 { 15 } else { 9 });
+    }
 }
 
 #[test]
@@ -2709,6 +2757,7 @@ fn dialog_select_tab_arrows_and_typing_edit_the_active_field_and_redraw() {
     let tab = (0x30 << 8) | 0x09;
     let left = (0x7b << 8) | 0x1c;
     let right = (0x7c << 8) | 0x1d;
+    let command_a = 0x0061;
     for (message, field, start, end, text) in [
         (tab, 1u16, 0, 5, &b"Alias"[..]),
         (right, 1, 5, 5, b"Alias"),
@@ -2717,6 +2766,10 @@ fn dialog_select_tab_arrows_and_typing_edit_the_active_field_and_redraw() {
         (0x3308, 1, 4, 4, b"Alias"),
         (tab, 0, 0, 5, b"Pilot"),
         (0x0679, 0, 1, 1, b"y"),
+        (0x351b, 0, 2, 2, b"y\x1b"),
+        (left, 0, 1, 1, b"y\x1b"),
+        (0x757f, 0, 1, 1, b"y"), // DialogSelect still deletes forward.
+        (command_a, 0, 0, 1, b"y"), // Modeless Select All remains available.
     ] {
         let before = dialog_pixels(&mut loaded);
         // Every key shows the insertion point again, even when it arrives in
@@ -2730,7 +2783,8 @@ fn dialog_select_tab_arrows_and_typing_edit_the_active_field_and_redraw() {
             .memory
             .write_u16_be(te_ptr + PPC_TE_CARET_STATE_OFFSET, 1)
             .unwrap();
-        ppc_write_event_record(&mut loaded.memory, scratch, 3, message, 0, 0, 0, 0);
+        let modifiers = if message == command_a { 0x0100 } else { 0 };
+        ppc_write_event_record(&mut loaded.memory, scratch, 3, message, 0, 0, 0, modifiers);
         loaded.memory.write_u32_be(dialog_out_ptr, 0).unwrap();
         loaded.memory.write_u16_be(item_hit_ptr, 0).unwrap();
         loaded.cpu.pc = loaded.entry_pc;
@@ -2885,9 +2939,9 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
         (tab, 0, 1usize, 0, 5),
         (right, 0, 1, 5, 5),
         // Shift-arrows step from the corresponding selection edge.
-        (0x0061, 0x0100, 1, 0, 5),
+        (SELECT, 0, 1, 0, 5),
         (left, shift, 1, 0, 0),
-        (0x0061, 0x0100, 1, 0, 5),
+        (SELECT, 0, 1, 0, 5),
         (right, shift, 1, 5, 5),
         // Paste the initially empty scrap over the last letter, then retype it.
         (SELECT, 0, 1, 4, 5),
@@ -2896,6 +2950,9 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
         (left, 0, 1, 4, 4),
         (left, shift, 1, 3, 3),
         (SELECT, 0, 1, 2, 4),
+        // Command-A must preserve a partial selection for Copy.
+        (0x0061, 0x0100, 1, 2, 4),
+        (0x0041, 0x0300, 1, 2, 4),
         // Copy "ia" from Alias.
         (0x0863, 0x0100, 1, 2, 4),
         // Command-S leaves the selected text intact.
@@ -2933,16 +2990,23 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
         // neighbors of the insertion point intact.
         (0x3308, 0x0100, 0, 1, 1),
         (0x757f, 0x0100, 0, 1, 1),
+        // Without a Cancel item, Escape reaches TextEdit. Command-period stays a shortcut.
+        (0x2f2e, 0x0100, 0, 1, 1),
+        (0x351b, 0, 0, 2, 2),
+        (0x3308, 0, 0, 1, 1),
         // Control-J inserts the Chicago forward-delete symbol, not a line break.
         (0x260a, 0x1000, 0, 2, 2),
         (0x3308, 0, 0, 1, 1),
-        // Mac OS 8.1 displays both Control-P and an unhandled F5 as a down arrow.
+        // Mac OS 8.1 ModalDialog leaves the caret and selected text
+        // intact for Control-P and F5, which both produce byte 0x10.
         (0x2310, 0x1100, 0, 1, 1),
-        (0x2310, 0x1000, 0, 2, 2),
-        (0x3308, 0, 0, 1, 1),
+        (0x2310, 0x1000, 0, 1, 1),
         (0x6010, 0x0100, 0, 1, 1),
-        (0x6010, 0, 0, 2, 2),
-        (0x3308, 0, 0, 1, 1),
+        (0x6010, 0, 0, 1, 1),
+        (SELECT, 0, 0, 1, 4),
+        (0x2310, 0x1000, 0, 1, 4),
+        (0x6010, 0, 0, 1, 4),
+        (SELECT, 0, 0, 1, 1),
         // Control-B/F/G/N/O insert symbols.
         (0x0b02, 0x1000, 0, 2, 2),
         (0x3308, 0, 0, 1, 1),
@@ -3024,7 +3088,9 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
             loaded.memory.read_u32_be(te_ptr + PPC_TE_HTEXT_OFFSET),
             Some(item_text_handles[expected_field])
         );
-        if modifiers == 0x1000 && matches!(message as u8, 0x0a | 0x11..=0x1a) {
+        if message == 0x351b
+            || (modifiers == 0x1000 && matches!(message as u8, 0x0a | 0x11..=0x1a))
+        {
             assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_N_LINES_OFFSET), Some(1));
             let mut expected = b"iailot".to_vec();
             expected.insert(1, message as u8);
@@ -3058,7 +3124,6 @@ fn modal_dialog_tab_arrows_and_clipboard_edit_the_active_field() {
                 | 0x790c
         ) {
             let expected = match message {
-                0x2310 | 0x6010 if modifiers & 0x0100 == 0 => &b"i\x10ailot"[..],
                 0x0b02 => &b"i\x02ailot"[..],
                 0x0306 => &b"i\x06ailot"[..],
                 0x0507 => &b"i\x07ailot"[..],
@@ -3361,22 +3426,15 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
     assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET), Some(0));
     assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET), Some(0));
 
-    // Command-A must show the selection before a replacement key arrives.
+    // A bare Mac OS 8.1 ModalDialog keeps the caret on Command-A.
+    modal(&mut loaded, arrow(0x0061, 0x0100));
+    assert_eq!(selection(&mut loaded), (0, 0));
     assert_eq!(edge_probe(&mut loaded), white);
-    modal(
-        &mut loaded,
-        PpcQueuedEvent {
-            what: 3,
-            message: u32::from(b'a'),
-            when: 0,
-            where_v: 0,
-            where_h: 0,
-            modifiers: 0x0100,
-        },
-    );
-    assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET), Some(0));
-    assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET), Some(7));
-    assert_ne!(edge_probe(&mut loaded), white, "Command-A highlights the field");
+
+    // Tab in a one-field dialog selects the field and redraws it.
+    modal(&mut loaded, arrow(0x3009, 0));
+    assert_eq!(selection(&mut loaded), (0, 7));
+    assert_ne!(edge_probe(&mut loaded), white);
 
     // An unhandled Command-S must leave the selected text intact.
     let selected = field_pixels(&mut loaded);
@@ -3399,13 +3457,11 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
     assert_eq!(loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET), Some(7));
     assert_eq!(field_pixels(&mut loaded), selected);
 
-    // Forward Delete at the end leaves the last byte intact. In the middle
-    // it removes the following byte, or the entire selection if present.
+    // Mac OS 8.1 ModalDialog inserts 0x7f at the caret or over the selection.
     for (start, end, expected) in [
-        (7, 7, &b"Pilotx\x8e"[..]),
-        (5, 5, &b"Pilot\x8e"[..]),
-        (0, 5, &b"\x8e"[..]),
-        (0, 0, &b""[..]),
+        (7, 7, &b"Pilotx\x8e\x7f"[..]),
+        (5, 5, &b"Pilot\x7fx\x8e\x7f"[..]),
+        (0, 5, &b"\x7f\x7fx\x8e\x7f"[..]),
     ] {
         let _ = loaded
             .memory
@@ -3428,14 +3484,17 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         assert_eq!(text.as_deref(), Some(expected));
         assert_eq!(
             loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_START_OFFSET),
-            Some(start)
+            Some(start + 1)
         );
         assert_eq!(
             loaded.memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET),
-            Some(start)
+            Some(start + 1)
         );
     }
 
+    modal(&mut loaded, PpcQueuedEvent {
+        what: 3, message: 0x3009, ..pointer(3, 86)
+    });
     // Set up a two-word field for drag and double-click tracking.
     for &byte in b"Pilot Pilot" {
         modal(&mut loaded, PpcQueuedEvent {
@@ -3729,11 +3788,11 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         assert_eq!(selection(&mut loaded), expected);
     }
 
-    // Backspace at offset zero, Select All and pasting an empty scrap leave the text intact.
+    // Backspace at offset zero, Command-A and pasting an empty scrap leave the text intact.
     // The next click selects just the first word in "Pilot Pilot".
     for (when, message, modifiers, after_key) in [
         (5800, (0x33 << 8) | 0x08, 0, (0, 0)),
-        (5900, u32::from(b'a'), 0x0100, (0, 11)),
+        (5900, u32::from(b'a'), 0x0100, (0, 0)),
         (5930, u32::from(b'v'), 0x0100, (0, 0)),
     ] {
         modal(&mut loaded, PpcQueuedEvent { when, ..pointer(1, 81) });
@@ -3746,15 +3805,18 @@ fn modal_dialog_redraws_the_open_edit_field_once_through_its_text_record() {
         assert_eq!(selection(&mut loaded), (0, 5));
     }
 
-    // Forward Delete at the end leaves the second Pilot available for selection.
+    // Literal insertion breaks the click pair. Backspace restores the field.
     modal(&mut loaded, PpcQueuedEvent { when: 5950, ..pointer(1, 200) });
     assert_eq!(selection(&mut loaded), (11, 11));
     modal(&mut loaded, PpcQueuedEvent {
         when: 5952, message: (0x75 << 8) | 0x7f, ..pointer(3, 200)
     });
-    assert_eq!(selection(&mut loaded), (11, 11));
+    assert_eq!(selection(&mut loaded), (12, 12));
+    modal(&mut loaded, PpcQueuedEvent {
+        when: 5954, message: 0x3308, ..pointer(3, 200)
+    });
     modal(&mut loaded, PpcQueuedEvent { when: 5955, ..pointer(1, 200) });
-    assert_eq!(selection(&mut loaded), (6, 11));
+    assert_eq!(selection(&mut loaded), (11, 11));
 
     // Typing breaks a double-click sequence even at the same insertion point.
     modal(&mut loaded, PpcQueuedEvent { when: 6000, ..pointer(1, 81) });
@@ -12482,4 +12544,827 @@ fn double_click_selects_the_entire_space_run_without_adjacent_words() {
     assert_eq!(ppc_te_word_bounds(b"  a", 0), (0, 2));
     assert_eq!(ppc_te_word_bounds(b"a  ", 3), (1, 3));
     assert_eq!(ppc_te_word_bounds(b"a  c", 3), (3, 4));
+}
+
+#[test]
+fn modal_chicago_braces_have_mirrored_ink_and_five_pixel_cells() {
+    for size in [0, 12] {
+        for (ch, inset, tip) in [('{', 1, 0b1100), ('}', 0, 0b0011)] {
+            let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, ch).unwrap();
+            assert_eq!((glyph.width, glyph.height, glyph.advance), (4, 11, 5));
+            assert_eq!((glyph.origin_x, glyph.origin_y), (inset, -9));
+            let rows: Vec<_> = data[glyph.data_offset..][..44]
+                .chunks_exact(4)
+                .map(|row| row.iter().fold(0u8, |bits, &p| (bits << 1) | u8::from(p != 0)))
+                .collect();
+            assert_eq!(rows[4], tip);
+            assert_eq!(rows[0], tip ^ 0b1111);
+            assert_eq!(rows[10], rows[0]);
+            assert_eq!(rows[5], 0b0110);
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_asterisk_keeps_six_arms_in_a_seven_pixel_cell() {
+    for size in [0, 12] {
+        let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, '*').unwrap();
+        assert_eq!((glyph.width, glyph.height, glyph.advance), (6, 5, 7));
+        assert_eq!((glyph.origin_x, glyph.origin_y), (0, -8));
+        let rows: Vec<_> = data[glyph.data_offset..][..30]
+            .chunks_exact(6)
+            .map(|row| row.iter().fold(0u8, |bits, &p| (bits << 1) | u8::from(p != 0)))
+            .collect();
+        assert_eq!(rows, [0b010010, 0b001100, 0b111111, 0b001100, 0b010010]);
+    }
+}
+
+#[test]
+fn modal_chicago_plus_centers_two_pixel_strokes_in_a_seven_pixel_cell() {
+    for size in [0, 12] {
+        let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, '+').unwrap();
+        assert_eq!((glyph.width, glyph.height, glyph.advance), (6, 6, 7));
+        assert_eq!((glyph.origin_x, glyph.origin_y), (0, -7));
+        for y in 0..6 {
+            for x in 0..6 {
+                let ink = matches!(x, 2 | 3) || matches!(y, 2 | 3);
+                assert_eq!(data[glyph.data_offset + y * 6 + x], if ink { 255 } else { 0 });
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_equals_draws_two_heavy_bars() {
+    for size in [0, 12] {
+        let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, '=').unwrap();
+        assert_eq!((glyph.width, glyph.height), (5, 5));
+        assert_eq!((glyph.origin_x, glyph.origin_y), (0, -6));
+        for y in 0..5 {
+            let start = glyph.data_offset + y * 5;
+            assert_eq!(&data[start..start + 5], &[if y == 2 { 0 } else { 255 }; 5]);
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_number_sign_has_two_staggered_double_bars() {
+    let rows = [
+        "....#.#..", "....#.#..", ".########", ".########", "...#.#...",
+        "########.", "########.", "..#.#....", "..#.#....",
+    ];
+    for size in [0, 12] {
+        let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, '#').unwrap();
+        assert_eq!((glyph.width, glyph.height, glyph.advance), (9, 9, 10));
+        assert_eq!((glyph.origin_x, glyph.origin_y), (0, -9));
+        for (y, row) in rows.iter().enumerate() {
+            for (x, pixel) in row.bytes().enumerate() {
+                let expected = if pixel == b'#' { 255 } else { 0 };
+                assert_eq!(data[glyph.data_offset + y * 9 + x], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_at_sign_matches_mac_os_edit_field() {
+    let rows = [
+        "....####...", "..##....##.", "..#......#.", ".#..##.#..#",
+        ".#.##.##..#", ".#.##.##..#", ".#.##.##..#", ".#..##.###.",
+        "..#........", "..##.......", "....####...",
+    ];
+    for size in [0, 12] {
+        let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, '@').unwrap();
+        assert_eq!(glyph.advance, 11);
+        assert_eq!((glyph.width, glyph.height, glyph.origin_x, glyph.origin_y), (10, 11, 1, -9));
+        for (y, row) in rows.iter().enumerate() {
+            for (x, pixel) in row.bytes().skip(1).enumerate() {
+                let expected = if pixel == b'#' { 255 } else { 0 };
+                assert_eq!(data[glyph.data_offset + y * 10 + x], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_square_brackets_frame_two_pixel_stems() {
+    // Mac OS 8.1 edit field, measured from the start of "[]{}".
+    for size in [0, 12] {
+        for (ch, stem) in [('[', [255, 255, 0]), (']', [0, 255, 255])] {
+            let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, ch).unwrap();
+            assert_eq!((glyph.width, glyph.height, glyph.origin_x, glyph.origin_y, glyph.advance), (3, 11, 1, -9, 5));
+            for y in 0..11 {
+                let start = glyph.data_offset + 3 * y;
+                let expected = if y == 0 || y == 10 { [255; 3] } else { stem };
+                assert_eq!(data[start..start + 3], expected, "{ch} row {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_dollar_sign_matches_mac_os_edit_field() {
+    // Chicago 12 in a Mac OS 8.1 NewDialog field, including both ends of the stroke.
+    let rows = [
+        "...#..", ".#####", "##.#..", "##.#..", "####..", ".####.",
+        "..####", "..#.##", "..#.##", "#####.", "..#...",
+    ];
+    for size in [0, 12] {
+        let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, '$').unwrap();
+        assert_eq!((glyph.width, glyph.height, glyph.origin_x, glyph.origin_y, glyph.advance), (6, 11, 1, -10, 7));
+        for (y, row) in rows.iter().enumerate() {
+            for (x, pixel) in row.bytes().enumerate() {
+                let expected = if pixel == b'#' { 255 } else { 0 };
+                assert_eq!(data[glyph.data_offset + y * 6 + x], expected, "pixel ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_percent_and_ampersand_match_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog, including the left bearing and space to the next glyph.
+    let percent = [
+        ".###...#...", "##.##..#...", "##.##.#....",
+        ".###.#.....", ".....#.....", "....#..###.",
+        "....#.##.##", "...#..##.##", "...#...###.",
+    ];
+    let ampersand = [
+        "..###...", ".##.##..", ".##.##..",
+        "..###...", ".###..##", "##.##.##",
+        "##..###.", "##..###.", ".####.##",
+    ];
+    for size in [0, 12] {
+        for (ch, left, advance, rows) in [('%', 0, 11, percent), ('&', 1, 9, ampersand)] {
+            let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, ch).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (left, -9, advance));
+            assert_eq!((glyph.width as usize, glyph.height), (rows[0].len(), 9));
+            for (y, row) in rows.iter().enumerate() {
+                for (x, pixel) in row.bytes().enumerate() {
+                    let expected = if pixel == b'#' { 255 } else { 0 };
+                    assert_eq!(data[glyph.data_offset + y * row.len() + x], expected, "{ch} ({x}, {y})");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_comparison_signs_match_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog, including both bearings in each six-pixel cell.
+    for size in [0, 12] {
+        for (ch, rows) in [
+            ('<', ["...##.", "..##..", ".##...", ".##...", "..##..", "...##."]),
+            ('>', [".##...", "..##..", "...##.", "...##.", "..##..", ".##..."]),
+        ] {
+            let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, ch).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, -6, 6));
+            assert_eq!((glyph.width, glyph.height), (4, 6));
+            for (y, row) in rows.iter().enumerate() {
+                for (x, pixel) in row.bytes().skip(1).take(4).enumerate() {
+                    let expected = if pixel == b'#' { 255 } else { 0 };
+                    assert_eq!(data[glyph.data_offset + y * 4 + x], expected, "{ch} ({x}, {y})");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_underscore_matches_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog shows three five-pixel strokes in 18 pixels.
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(PPC_QD_TEXT_FONT_DEFAULT, size, 0, b"___"), 18);
+        let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, '_').unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, 1, 6));
+        assert_eq!((glyph.width, glyph.height), (5, 1));
+        assert_eq!(&data[glyph.data_offset..][..5], &[255; 5]);
+    }
+}
+
+#[test]
+fn modal_chicago_vertical_bar_matches_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog draws two columns in each five-pixel cell.
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(PPC_QD_TEXT_FONT_DEFAULT, size, 0, b"|||"), 15);
+        let (glyph, data) = get_glyph(PPC_QD_TEXT_FONT_DEFAULT, size, '|').unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (2, -9, 5));
+        assert_eq!((glyph.width, glyph.height), (2, 11));
+        assert_eq!(&data[glyph.data_offset..][..22], &[255; 22]);
+    }
+}
+
+#[test]
+fn modal_chicago_slashes_match_mac_os_edit_fields() {
+    // Six-pixel cells from a Mac OS 8.1 NewDialog editText capture.
+    for size in [0, 12] {
+        let font = PPC_QD_TEXT_FONT_DEFAULT;
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"/\\/@"), 29);
+        for (ch, rows) in [
+            ('/', [1, 3, 2, 6, 4, 12, 8, 24, 16]),
+            ('\\', [32, 48, 16, 24, 8, 12, 4, 6, 2]),
+        ] {
+            let (glyph, data) = get_glyph(font, size, ch).unwrap();
+            assert_eq!((glyph.origin_y, glyph.height, glyph.advance), (-9, 9, 6));
+            let ink = &data[glyph.data_offset..][..glyph.width as usize * 9];
+            for (row, expected) in ink.chunks_exact(glyph.width as usize).zip(rows) {
+                let mut bits = 0;
+                for (x, &pixel) in row.iter().enumerate() {
+                    if pixel != 0 {
+                        bits |= 32 >> (glyph.origin_x as usize + x);
+                    }
+                }
+                assert_eq!(bits, expected, "{ch}");
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_question_mark_matches_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog capture, including the leading blank column.
+    let rows = [".####.", "....##", "....##", "...##.", "..##..", "..##..", "......", "..##..", "..##.."];
+    for size in [0, 12] {
+        let font = PPC_QD_TEXT_FONT_DEFAULT;
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"???@"), 29);
+        let (glyph, data) = get_glyph(font, size, '?').unwrap();
+        assert_eq!((glyph.origin_y, glyph.height, glyph.advance), (-9, 9, 6));
+        let width = glyph.width as usize;
+        let ink = &data[glyph.data_offset..][..width * rows.len()];
+        for (row, expected) in ink.chunks_exact(width).zip(rows) {
+            let mut cell = [b'.'; 6];
+            for (x, &pixel) in row.iter().enumerate() {
+                if pixel != 0 {
+                    cell[glyph.origin_x as usize + x] = b'#';
+                }
+            }
+            assert_eq!(cell, expected.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_circumflex_matches_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog shows six ink columns after one blank column.
+    for size in [0, 12] {
+        let font = PPC_QD_TEXT_FONT_DEFAULT;
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"^^^@"), 32);
+        let (glyph, data) = get_glyph(font, size, '^').unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, -9, 7));
+        assert_eq!((glyph.width, glyph.height), (6, 5));
+        let ink = &data[glyph.data_offset..][..30];
+        for (row, expected) in ink.chunks_exact(6).zip(["..##..", ".####.", ".####.", "##..##", "##..##"]) {
+            assert_eq!(row, expected.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_section_sign_matches_mac_os_edit_fields() {
+    // MacRoman 0xA4 in a Mac OS 8.1 NewDialog field.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xA4\xA4\xA4@"), 26);
+        let (glyph, data) = get_glyph(font, size, char::from(0xA4u8)).unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, -9, 5));
+        assert_eq!((glyph.width, glyph.height), (4, 9));
+        let rows = [".###", "#...", "##..", "###.", "#..#", ".###", "..##", "...#", "###."];
+        let expected: Vec<u8> = rows.concat().bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+        assert_eq!(&data[glyph.data_offset..][..36], expected);
+    }
+}
+
+#[test]
+fn modal_chicago_plus_minus_matches_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xB1\xB1\xB1@"), 32);
+        let (glyph, data) = get_glyph(font, size, char::from(0xB1u8)).unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, -8, 7));
+        assert_eq!((glyph.width, glyph.height), (6, 9));
+        let rows = [
+            "..##..", "..##..", "######", "######", "..##..", "..##..", "......", "######", "######",
+        ];
+        let expected: Vec<u8> = rows.concat().bytes()
+            .map(|b| if b == b'#' { 255 } else { 0 })
+            .collect();
+        assert_eq!(&data[glyph.data_offset..][..54], expected);
+    }
+}
+
+#[test]
+fn modal_chicago_pilcrow_matches_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xA6\xA6\xA6@"), 32);
+        let (glyph, data) = get_glyph(font, size, char::from(0xA6u8)).unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (0, -9, 7));
+        assert_eq!((glyph.width, glyph.height), (6, 9));
+        let rows = [
+            ".#####", "##.#.#", "##.#.#", "##.#.#", ".###.#", "...#.#", "...#.#", "...#.#", "...#.#",
+        ];
+        let expected: Vec<u8> = rows.concat().bytes()
+            .map(|b| if b == b'#' { 255 } else { 0 })
+            .collect();
+        assert_eq!(&data[glyph.data_offset..][..54], expected);
+    }
+}
+
+#[test]
+fn modal_chicago_trademark_matches_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xAA\xAA\xAA@"), 35);
+        let (glyph, data) = get_glyph(font, size, char::from(0xAAu8)).unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (0, -9, 8));
+        assert_eq!((glyph.width, glyph.height), (8, 4));
+        let rows = ["####...#", ".#.##.##", ".#.#.#.#", ".#.#.#.#"];
+        let expected: Vec<u8> = rows.concat().bytes()
+            .map(|b| if b == b'#' { 255 } else { 0 })
+            .collect();
+        assert_eq!(&data[glyph.data_offset..][..32], expected);
+    }
+}
+
+#[test]
+fn modal_chicago_spacing_accents_match_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for size in [0, 12] {
+        for (byte, x, y, rows) in [
+            (0xABu8, 2, -10, [".##", "##."]),
+            (0xACu8, 1, -11, ["#..#", "#..#"]),
+        ] {
+            let text = [byte, byte, byte, b'@'];
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &text), 29);
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (x, y, 6));
+            assert_eq!((glyph.width as usize, glyph.height), (rows[0].len(), 2));
+            let expected: Vec<u8> = rows.concat().bytes()
+                .map(|b| if b == b'#' { 255 } else { 0 })
+                .collect();
+            assert_eq!(&data[glyph.data_offset..][..expected.len()], expected);
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_not_equal_matches_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xAD\xAD\xAD@"), 32);
+        let (glyph, data) = get_glyph(font, size, char::from(0xAD)).unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, -7, 7));
+        assert_eq!((glyph.width, glyph.height), (5, 7));
+        let rows = ["...#.", "#####", "#####", "..#..", "#####", "#####", ".#..."];
+        let expected: Vec<u8> = rows.concat().bytes()
+            .map(|b| if b == b'#' { 255 } else { 0 })
+            .collect();
+        assert_eq!(&data[glyph.data_offset..][..35], expected);
+    }
+}
+
+#[test]
+fn modal_chicago_micro_and_partial_match_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    // Chicago 12 in a Mac OS 8.1 NewDialog edit field.
+    for (byte, top, rows) in [
+        (0xB5, -7, [
+            "##..##", "##..##", "##..##", "##..##", "##..##",
+            "##.###", "###.##", "##....", "##....",
+        ]),
+        (0xB6, -9, [
+            ".###..", "...##.", "....##", ".#####", "##..##",
+            "##..##", "##..##", "##..##", ".####.",
+        ]),
+    ] {
+        for size in [0, 12] {
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &[byte, byte, byte, b'@']), 35);
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, top, 8));
+            assert_eq!((glyph.width, glyph.height), (6, 9));
+            for (y, row) in rows.iter().enumerate() {
+                let start = glyph.data_offset + y * 6;
+                let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+                assert_eq!(&data[start..start + 6], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_sum_and_product_match_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    // Chicago 12 in a Mac OS 8.1 NewDialog edit field.
+    for (byte, left, advance, rows) in [
+        (0xB7, 1, 7, [
+            "######", "###...", ".###..", "..###.", "...##.", "..##..", ".##...", "######", "######",
+        ]),
+        (0xB8, 0, 8, [
+            "########", ".##..##.", ".##..##.", ".##..##.", ".##..##.",
+            ".##..##.", ".##..##.", ".##..##.", ".##..##.",
+        ]),
+    ] {
+        for size in [0, 12] {
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (left, -9, advance));
+            let width = rows[0].len();
+            assert_eq!((glyph.width as usize, glyph.height), (width, 9));
+            assert_eq!(
+                ppc_text_width_bytes(font, size, 0, &[byte, byte, byte, b'@']),
+                if byte == 0xB7 { 32 } else { 35 }
+            );
+            for (y, row) in rows.iter().enumerate() {
+                let start = glyph.data_offset + y * width;
+                let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+                assert_eq!(&data[start..start + width], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_inequalities_match_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    // Chicago 12 in a Mac OS 8.1 NewDialog edit field.
+    for (byte, rows) in [
+        (0xB2, ["..##.", ".##..", "##...", "##...", ".##..", "..##.", ".....", "#####", "#####"]),
+        (0xB3, [".##..", "..##.", "...##", "...##", "..##.", ".##..", ".....", "#####", "#####"]),
+    ] {
+        for size in [0, 12] {
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, -8, 6));
+            assert_eq!((glyph.width, glyph.height), (5, 9));
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &[byte, byte, byte, b'@']), 29);
+            for (y, row) in rows.iter().enumerate() {
+                let start = glyph.data_offset + y * 5;
+                let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+                assert_eq!(&data[start..start + 5], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_infinity_matches_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    let rows = [".##.##.", "#.##..#", "#..##.#", ".##.##."];
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xB0\xB0\xB0@"), 38);
+        let (glyph, data) = get_glyph(font, size, char::from(0xB0)).unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, -6, 9));
+        assert_eq!((glyph.width, glyph.height), (7, 4));
+        for (y, row) in rows.iter().enumerate() {
+            let start = glyph.data_offset + y * 7;
+            let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+            assert_eq!(&data[start..start + 7], expected);
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_capital_slashed_o_matches_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    let rows = [
+        "..###..#",
+        ".##.###.",
+        "##...##.",
+        "##..###.",
+        "##.#.##.",
+        "##.#.##.",
+        "###..##.",
+        ".##.##..",
+        "#.###...",
+    ];
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xAF\xAF\xAF@"), 35);
+        let (glyph, data) = get_glyph(font, size, char::from(0xAF)).unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, -9, 8));
+        assert_eq!((glyph.width, glyph.height), (8, 9));
+        for (y, row) in rows.iter().enumerate() {
+            let start = glyph.data_offset + y * 8;
+            let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+            assert_eq!(&data[start..start + 8], expected);
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_capital_ae_matches_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    let rows = [
+        "....######",
+        "...####...",
+        "...####...",
+        "..##.##...",
+        "..##.####.",
+        ".##..##...",
+        ".######...",
+        "##...##...",
+        "##...#####",
+    ];
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xAE\xAE\xAE@"), 41);
+        let (glyph, data) = get_glyph(font, size, char::from(0xAE)).unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (0, -9, 10));
+        assert_eq!((glyph.width, glyph.height), (10, 9));
+        for (y, row) in rows.iter().enumerate() {
+            let start = glyph.data_offset + y * 10;
+            let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+            assert_eq!(&data[start..start + 10], expected);
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_pi_and_integral_match_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    // Chicago 12 in a Mac OS 8.1 NewDialog field, including the integral's descender.
+    for (byte, top, width, rows) in [
+        (0xB9, -7, 8, &[
+            "########", ".##..##.", ".##..##.", ".##..##.", ".##..##.", ".##..##.", ".##..##.",
+        ][..]),
+        (0xBA, -9, 6, &[
+            "...###", "..##..", "..##..", "..##..", "..##..", "..##..",
+            "..##..", "..##..", "..##..", "..##..", "###...",
+        ][..]),
+    ] {
+        for size in [0, 12] {
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &[byte, byte, byte, b'@']), 3 * width + 11);
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y), (0, top));
+            assert_eq!(i16::from(glyph.advance), width);
+            assert_eq!((glyph.width as usize, glyph.height as usize), (width as usize, rows.len()));
+            for (y, row) in rows.iter().enumerate() {
+                let start = glyph.data_offset + y * row.len();
+                let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+                assert_eq!(&data[start..start + row.len()], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_math_signs_match_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog. The radical extends one pixel beyond its advance.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for (byte, advance, left, top, rows) in [
+        (0xC4, 6, 0, -9, &[
+            "...###", "..##..", "..##..", "..##..", ".####.", "..##..",
+            "..##..", "..##..", "..##..", "..##..", "###...",
+        ][..]),
+        (0xC5, 7, 1, -6, &[".##.#", "#.##.", ".....", ".##.#", "#.##."][..]),
+        (0xC6, 8, 0, -9, &[
+            "...##...", "...##...", "..###...", "..#.##..", "..#.##..",
+            ".##.###.", ".#...##.", "##...##.", "########",
+        ][..]),
+        (0xC2, 7, 1, -5, &["#####", "#####", "....#"][..]),
+        (0xC3, 7, 0, -9, &[
+            ".......#", "......##", "......#.", ".....##.", ".....#..",
+            "##..##..", "###.#...", ".####...", "..##....",
+        ][..]),
+    ] {
+        for size in [0, 12] {
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &[byte, byte, byte, b'@']), 3 * advance + 11);
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y), (left, top));
+            assert_eq!(glyph.width as usize, rows[0].len());
+            assert_eq!(glyph.height as usize, rows.len());
+            for (y, row) in rows.iter().enumerate() {
+                let start = glyph.data_offset + y * row.len();
+                let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+                assert_eq!(&data[start..start + row.len()], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_inverted_punctuation_matches_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog, three identical marks followed by @.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for (byte, advance, left, rows) in [
+        (0xC0, 6, 1, ["..##.", "..##.", ".....", "..##.", "..##.", ".##..", "##...", "##...", ".####"]),
+        (0xC1, 5, 2, ["##", "##", "..", "##", "##", "##", "##", "##", "##"]),
+    ] {
+        for size in [0, 12] {
+            let sample = [byte, byte, byte, b'@'];
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &sample), 3 * advance + 11);
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y), (left, -9));
+            assert_eq!(glyph.width as usize, rows[0].len());
+            assert_eq!(glyph.height as usize, rows.len());
+            for (y, row) in rows.iter().enumerate() {
+                let start = glyph.data_offset + y * row.len();
+                let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+                assert_eq!(&data[start..start + row.len()], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_small_ae_and_slashed_o_match_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog, three identical letters followed by @.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for (byte, advance, top, rows) in [
+        (0xBE, 12, -7, &[
+            ".####.###.", "....##..##", ".#####..##", "##..######", "##..##....", "##.###....", ".##...####",
+        ][..]),
+        (0xBF, 8, -8, &[
+            ".....#", ".####.", "##..##", "##.###", "###.##", "###.##", "##..##", ".####.", "#.....",
+        ][..]),
+    ] {
+        for size in [0, 12] {
+            let sample = [byte, byte, byte, b'@'];
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &sample), 3 * advance + 11);
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y), (1, top));
+            assert_eq!(glyph.width as usize, rows[0].len());
+            assert_eq!(glyph.height as usize, rows.len());
+            for (y, row) in rows.iter().enumerate() {
+                let start = glyph.data_offset + y * row.len();
+                let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+                assert_eq!(&data[start..start + row.len()], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_ordinal_indicators_match_mac_os_edit_fields() {
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    // Mac OS 8.1 NewDialog, Chicago 12. Both indicators have a raised underline.
+    for (byte, rows) in [
+        (0xBB, [".###.", "...##", ".####", "##.##", ".####", ".....", "#####"]),
+        (0xBC, [".###.", "##.##", "##.##", "##.##", ".###.", ".....", "#####"]),
+    ] {
+        for size in [0, 12] {
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &[byte, byte, byte, b'@']), 29);
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y, glyph.advance), (1, -9, 6));
+            assert_eq!((glyph.width, glyph.height), (5, 7));
+            for (y, row) in rows.iter().enumerate() {
+                let start = glyph.data_offset + y * row.len();
+                let expected: Vec<_> = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect();
+                assert_eq!(&data[start..start + row.len()], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_division_and_lozenge_match_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog, MacRoman ÷÷÷@ and ◊◊◊@.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    let cases: [(u8, u8, &[&str]); 2] = [
+        (0xD6, 7, &[
+            "..##..", "..##..", "......", "######", "######", "......", "..##..", "..##..",
+        ]),
+        (0xD7, 8, &[
+            "...#...", "..#.#..", ".#...#.", "#.....#", ".#...#.", "..#.#..", "...#...",
+        ]),
+    ];
+    for size in [0, 12] {
+        for (byte, advance, rows) in cases {
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!(glyph.advance, advance);
+            assert_eq!((glyph.width, glyph.height), (rows[0].len() as u8, rows.len() as u8));
+            assert_eq!((glyph.origin_x, glyph.origin_y), (1, -(rows.len() as i8)));
+            let expected: Vec<_> = rows.iter().flat_map(|row| row.bytes())
+                .map(|b| if b == b'#' { 255 } else { 0 }).collect();
+            let start = glyph.data_offset;
+            assert_eq!(&data[start..start + expected.len()], expected, "byte {byte:#x}");
+            let text = [byte, byte, byte, b'@'];
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &text), 3 * i16::from(advance) + 11);
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_omega_matches_mac_os_edit_field() {
+    // Mac OS 8.1 NewDialog, MacRoman ΩΩΩ@. Each cell starts with a blank column.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    let rows = [
+        "..####..", ".##..##.", "##....##", "##....##", "##....##",
+        "##....##", ".##..##.", "..#..#..", "###..###",
+    ];
+    for size in [0, 12] {
+        let (glyph, data) = get_glyph(font, size, char::from(0xBD)).unwrap();
+        assert_eq!((glyph.width, glyph.height, glyph.advance), (8, 9, 9));
+        assert_eq!((glyph.origin_x, glyph.origin_y), (1, -9));
+        let expected: Vec<_> = rows.iter().flat_map(|row| row.bytes())
+            .map(|b| if b == b'#' { 255 } else { 0 }).collect();
+        let start = glyph.data_offset;
+        assert_eq!(&data[start..start + expected.len()], expected);
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xBD\xBD\xBD@"), 38);
+    }
+}
+
+#[test]
+fn modal_chicago_y_diaeresis_match_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog, MacRoman ÿÿÿ@ and ŸŸŸ@.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    let cases: [(u8, u8, &[&str]); 2] = [
+        (0xD8, 7, &[
+            ".#...#.", ".#...#.", ".......", "##...##", "##...##", ".##..#.",
+            ".##.##.", "..###..", "..###..", "...#...", "..##...", ".##....",
+        ]),
+        (0xD9, 8, &[
+            "..#...#.", "..#...#.", "........", "###...##", ".##...#.", ".##..##.",
+            "..##.#..", "..####..", "...##...", "...##...", "...##...", "...##...",
+        ]),
+    ];
+    for size in [0, 12] {
+        for (byte, advance, rows) in cases {
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!(glyph.advance, advance);
+            assert_eq!((glyph.width, glyph.height), (rows[0].len() as u8, rows.len() as u8));
+            assert_eq!((glyph.origin_x, glyph.origin_y), (0, if byte == 0xD8 { -10 } else { -12 }));
+            let expected: Vec<_> = rows.iter().flat_map(|row| row.bytes())
+                .map(|b| if b == b'#' { 255 } else { 0 }).collect();
+            let start = glyph.data_offset;
+            assert_eq!(&data[start..start + expected.len()], expected, "byte {byte:#x}");
+            let text = [byte, byte, byte, b'@'];
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &text), 3 * i16::from(advance) + 11);
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_oe_ligatures_match_mac_os_edit_fields() {
+    // Mac OS 8.1 NewDialog, MacRoman ŒŒŒ@ and œœœ@.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    let cases: [(u8, u8, &[&str]); 2] = [
+        (0xCE, 11, &[
+            "..#########", ".##..##....", "##...##....", "##...##....", "##...#####.",
+            "##...##....", "##...##....", ".##..##....", "..#########",
+        ]),
+        (0xCF, 12, &[
+            "..####.###..", ".##..##..##.", ".##..##..##.", ".##..######.",
+            ".##..##.....", ".##..##.....", "..####.####.",
+        ]),
+    ];
+    for size in [0, 12] {
+        for (byte, width, rows) in cases {
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.width, glyph.height, glyph.advance), (width, rows.len() as u8, width));
+            assert_eq!((glyph.origin_x, glyph.origin_y), (0, -(rows.len() as i8)));
+            let expected: Vec<_> = rows.iter().flat_map(|row| row.bytes())
+                .map(|b| if b == b'#' { 255 } else { 0 }).collect();
+            let start = glyph.data_offset;
+            assert_eq!(&data[start..start + expected.len()], expected, "byte {byte:#x}");
+            let text = [byte, byte, byte, b'@'];
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &text), 3 * i16::from(width) + 11);
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_tildes_match_mac_os_edit_field() {
+    // Mac OS 8.1 NewDialog, MacRoman ÃÃÃ@ and ÕÕÕ@.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    let cases = [
+        (0xCC, [
+            "..##.#..", ".#.##...", "........", "...##...", "...##...", "..####..",
+            "..####..", "..#..##.", ".##..##.", ".######.", "##....##", "##....##",
+        ]),
+        (0xCD, [
+            "....##.#", "...#.##.", "........", "...###..", "..##.##.", ".##...##",
+            ".##...##", ".##...##", ".##...##", ".##...##", "..##.##.", "...###..",
+        ]),
+    ];
+    for size in [0, 12] {
+        for (byte, rows) in cases {
+            assert_eq!(ppc_text_width_bytes(font, size, 0, &[byte, byte, byte, b'@']), 35);
+            let (glyph, data) = get_glyph(font, size, char::from(byte)).unwrap();
+            assert_eq!((glyph.origin_x, glyph.origin_y), (0, -12));
+            assert_eq!((glyph.width, glyph.height, glyph.advance), (8, 12, 8));
+            for (y, row) in rows.iter().enumerate() {
+                let start = glyph.data_offset + y * 8;
+                let expected = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect::<Vec<_>>();
+                assert_eq!(&data[start..start + 8], expected, "byte {byte:#x}, row {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn modal_chicago_a_grave_matches_mac_os_edit_field() {
+    // Mac OS 8.1 NewDialog, MacRoman ÀÀÀ@.
+    let font = PPC_QD_TEXT_FONT_DEFAULT;
+    for size in [0, 12] {
+        assert_eq!(ppc_text_width_bytes(font, size, 0, b"\xCB\xCB\xCB@"), 35);
+        let (glyph, data) = get_glyph(font, size, char::from(0xCB)).unwrap();
+        assert_eq!((glyph.origin_x, glyph.origin_y), (0, -12));
+        assert_eq!((glyph.width, glyph.height, glyph.advance), (8, 12, 8));
+        let rows = [
+            "..##....", "...##...", "........", "...##...", "...##...", "..####..",
+            "..####..", "..#..##.", ".##..##.", ".######.", "##....##", "##....##",
+        ];
+        for (y, row) in rows.iter().enumerate() {
+            let start = glyph.data_offset + y * 8;
+            let expected = row.bytes().map(|b| if b == b'#' { 255 } else { 0 }).collect::<Vec<_>>();
+            assert_eq!(&data[start..start + 8], expected);
+        }
+    }
 }

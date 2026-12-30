@@ -3487,6 +3487,56 @@ impl FixtureRunner {
         self.m68k.cpu.m68k_wasm_jit_stats()
     }
 
+    #[cfg(feature = "ppc-jit-wasm")]
+    pub fn set_ppc_wasm_jit_enabled(&mut self, enabled: bool) -> bool {
+        let Some(ppc_app) = self.native.application_mut() else {
+            return false;
+        };
+        ppc_app.set_ppc_wasm_jit_enabled(enabled);
+        true
+    }
+
+    #[cfg(feature = "ppc-jit-wasm")]
+    pub fn take_ppc_wasm_jit_compiles(&mut self) -> Vec<ppc::jit_wasm::WasmCompileJob> {
+        self.native
+            .application_mut()
+            .map(PpcLoadedApp::take_ppc_wasm_jit_compiles)
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "ppc-jit-wasm")]
+    pub fn complete_ppc_wasm_jit_compile(
+        &mut self,
+        job_id: u64,
+        handle: u32,
+    ) -> Option<ppc::jit_wasm::WasmInstallOutcome> {
+        self.native
+            .application_mut()
+            .map(|app| app.complete_ppc_wasm_jit_compile(job_id, handle))
+    }
+
+    #[cfg(feature = "ppc-jit-wasm")]
+    pub fn cancel_ppc_wasm_jit_compile(&mut self, job_id: u64) -> bool {
+        self.native
+            .application_mut()
+            .is_some_and(|app| app.cancel_ppc_wasm_jit_compile(job_id))
+    }
+
+    #[cfg(feature = "ppc-jit-wasm")]
+    pub fn take_ppc_wasm_jit_retired(&mut self) -> Vec<u32> {
+        self.native
+            .application_mut()
+            .map(PpcLoadedApp::take_ppc_wasm_jit_retired)
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "ppc-jit-wasm")]
+    pub fn ppc_wasm_jit_stats(&self) -> Option<ppc::jit_wasm::WasmJitStats> {
+        self.native
+            .application()
+            .map(PpcLoadedApp::ppc_wasm_jit_stats)
+    }
+
     /// Dump unsupported PPC runtime stops. No-op unless
     /// `SYSTEMLESS_PPC_UNIMPL_HIST=1` is set.
     pub fn print_ppc_unimpl_histogram(&self, top_n: usize) {
@@ -6200,9 +6250,17 @@ impl FixtureRunner {
         );
 
         let gdh = self.dispatcher.ensure_main_gdevice(&mut self.bus);
-        self.bus.write_long(0x8A4, gdh);
+        // Attaching shared low memory replaces the PEF loader's globals.
+        // Publish the native screen used by PPC QuickDraw, keeping the host
+        // mirror private when the application has a native device record.
+        use crate::loader::ppc::{PPC_DEVICE_LIST_ADDR, PPC_MAIN_DEVICE_ADDR, PPC_MAIN_GDEVICE};
+        let screen = match ppc_app.memory.read_u32_be(PPC_MAIN_GDEVICE) {
+            Some(record) if record != 0 => PPC_MAIN_GDEVICE,
+            _ => gdh,
+        };
+        self.bus.write_long(PPC_MAIN_DEVICE_ADDR, screen);
         self.bus.write_long(0xCC8, *self.dispatcher.current_gdevice);
-        self.bus.write_long(0x8A8, gdh);
+        self.bus.write_long(PPC_DEVICE_LIST_ADDR, screen);
         if let Some(front_buffer) = ppc_app.presented_front_buffer() {
             // Share the main screen from the start, so the presentation is
             // prepared on the screen the application draws: retained drawing
@@ -12764,9 +12822,8 @@ impl FixtureRunner {
             .sync_basic_window_manager_port_with_screen(&mut self.bus);
 
         let gdevice_handle = self.dispatcher.ensure_main_gdevice(&mut self.bus);
-        self.bus.write_long(0x08A4, gdevice_handle);
+        // A host mode refresh must not replace MainDevice or DeviceList.
         self.bus.write_long(0x0CC8, gdevice_handle);
-        self.bus.write_long(0x08A8, gdevice_handle);
         let gdevice = self.bus.read_long(gdevice_handle);
         if gdevice == 0 {
             return;
@@ -13239,6 +13296,11 @@ impl FixtureRunner {
         // imported above at the VBL boundary and published again after the
         // canonical advancement. Inside Macintosh Volume I (1985), p. I-260.
         self.bus.write_long(0x016A, new_tick);
+        // A retained ModalDialog can sleep until the next input event.
+        // Keep an active 68K TextEdit autoscroll moving between mouse events.
+        if self.dispatcher.modal_edit_drag.as_ref().is_some_and(|drag| drag.last_scroll_tick.is_some()) {
+            self.dispatcher.track_modal_edit_drag(&mut self.bus);
+        }
         let sys_evt_mask = self
             .bus
             .read_word(crate::memory::globals::addr::SYS_EVT_MASK);
@@ -14978,7 +15040,7 @@ impl FixtureRunner {
         self.process_context
             .event_queue()
             .iter()
-            .any(|event| matches!(event.what, 1 | 2 | 3 | 4 | 6))
+            .any(|event| matches!(event.what, 1..=6))
             || self
                 .dispatcher
                 .pending_update_event(&self.bus, 1u16 << 6)
@@ -15149,7 +15211,7 @@ impl FixtureRunner {
             .process_context
             .event_queue()
             .iter()
-            .position(|e| matches!(e.what, 1 | 2 | 3 | 4))
+            .position(|e| matches!(e.what, 1..=5))
             .or_else(|| {
                 let windows = self.dispatcher.window_list.windows();
                 self.process_context

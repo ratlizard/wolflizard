@@ -11,7 +11,7 @@ const SYSTEMLESS_REPOSITORY: &str = "https://github.com/benletchford/systemless"
 
 fn main() {
     // Keep the default worker table fixed. Only the JIT installs compiled regions.
-    if cfg!(feature = "m68k-jit-wasm")
+    if cfg!(any(feature = "m68k-jit-wasm", feature = "ppc-jit-wasm"))
         && env::var("TARGET").as_deref() == Ok("wasm32-unknown-unknown")
     {
         println!("cargo:rustc-link-arg-bin=systemless-org=--export-table");

@@ -3123,3 +3123,39 @@ fn open_port_pattern_defaults_and_basic_port_back_and_pen_patterns() {
         "pnPat after PenNormal"
     );
 }
+
+#[test]
+fn get_next_device_returns_the_linked_handle() {
+    let pef = synthetic_pef_with_import(b"GetNextDevice");
+    let mut loaded = load_pef_application(&pef).unwrap();
+    let handle = PPC_DATA_BASE + 0x1800;
+    let device = handle + 16;
+    loaded.memory.add_region(handle, vec![0; 96]);
+    loaded.memory.write_u32_be(handle, device).unwrap();
+    loaded
+        .memory
+        .write_u32_be(device + 30, PPC_MAIN_GDEVICE)
+        .unwrap();
+    loaded.cpu.gpr[3] = handle;
+
+    let probe = loaded.run_with_hle_imports(64);
+
+    assert_eq!(probe.handled_import_count, 1);
+    assert_eq!(probe.unsupported_import_index, None);
+    assert_eq!(loaded.cpu.gpr[3], PPC_MAIN_GDEVICE);
+}
+
+#[test]
+fn set_gdevice_publishes_selected_handle_in_low_memory() {
+    let pef = synthetic_pef_with_import(b"SetGDevice");
+    let mut app = load_pef_application(&pef).unwrap();
+    const THE_GDEVICE: u32 = 0x0cc8;
+    app.memory.write_u32_be(THE_GDEVICE, 0).unwrap();
+    app.cpu.gpr[3] = PPC_MAIN_GDEVICE;
+
+    let probe = app.run_with_hle_imports(64);
+
+    assert_eq!(probe.handled_import_count, 1);
+    assert_eq!(probe.unsupported_import_index, None);
+    assert_eq!(app.memory.read_u32_be(THE_GDEVICE), Some(PPC_MAIN_GDEVICE));
+}

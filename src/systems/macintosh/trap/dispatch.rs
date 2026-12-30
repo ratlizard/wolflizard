@@ -712,6 +712,7 @@ pub(crate) struct ModalEditDrag {
     pub anchor: i16,
     pub other_word_edge: Option<i16>,
     pub extend: bool,
+    pub last_scroll_tick: Option<u32>,
     pub last: (i16, i16),
     pub release: Option<(i16, i16)>,
 }
@@ -1569,6 +1570,7 @@ pub(crate) const INVERSE_TABLE_CACHE_LIMIT: usize = 8;
 #[derive(Clone)]
 pub(crate) struct InverseTableCacheEntry {
     pub res: u16,
+    pub entry_count: usize,
     pub clut: [[u16; 3]; 256],
     pub bytes: Vec<u8>,
 }
@@ -1644,6 +1646,8 @@ pub(crate) struct TrapTableProcessContext {
     pending_native_trap_calls: HashMap<u16, Vec<NativeTrapCallState>>,
     native_trap_return_counts: HashMap<u32, usize>,
     current_trap_caller: Option<u32>,
+    sane_environment: u16,
+    sane_halt_vector: u32,
 }
 
 /// Trap dispatcher with resource fork access and emulator state.
@@ -2680,6 +2684,9 @@ pub struct TrapDispatcher {
     /// Queued events (mouseDown, mouseUp, etc.) to deliver via GetNextEvent
     pub(crate) event_queue: SharedProcessEventQueue,
     pub(crate) modal_edit_click: Option<ModalEditClick>,
+    /// Guest tick of the last modal edit or pointer selection. Survives
+    /// ModalDialog returning an item hit and rebuilding its tracking state.
+    pub(crate) modal_caret_start: u32,
     pub(crate) modal_edit_drag: Option<ModalEditDrag>,
     /// A mouseDown consumed by ModalDialog can return to the application
     /// before the physical release arrives. Keep ownership of that release
@@ -2736,6 +2743,12 @@ pub struct TrapDispatcher {
     /// not the JUMP TABLE entry where the trap word lives. None for non-auto-pop
     /// traps. Cleared back to None after the trap returns.
     pub(crate) current_trap_caller: Option<u32>,
+    /// The active application's SANE Environment word; zero is the default.
+    /// Apple Numerics Manual, 2nd ed. (1988), pp. 162-163.
+    pub(crate) sane_environment: u16,
+    /// The active application's SANE halt vector; zero until it is set.
+    /// Apple Numerics Manual, 2nd ed. (1988), p. 169.
+    pub(crate) sane_halt_vector: u32,
     /// Elapsed null-event sleep requested by WaitNextEvent and waiting to be
     /// applied by the runner before guest execution resumes.
     /// Macintosh Toolbox Essentials 1992, p. 2-22
@@ -5048,6 +5061,7 @@ impl TrapDispatcher {
             input_trace_log: Vec::new(),
             event_queue: SharedProcessEventQueue::default(),
             modal_edit_click: None,
+            modal_caret_start: 0,
             modal_edit_drag: None,
             pending_modal_dialog_mouse_up: false,
             pending_modal_dialog_mouse_down: None,
@@ -5070,6 +5084,8 @@ impl TrapDispatcher {
             current_trap_adapter: TrapAdapterId::Nonterminal,
             current_selector_operation: None,
             current_trap_caller: None,
+            sane_environment: 0,
+            sane_halt_vector: 0,
             pending_wait_sleep_ticks: 0,
             pending_sound_disposal: None,
             pending_wait_next_event_return: None,
@@ -5573,9 +5589,7 @@ impl TrapDispatcher {
     }
 
     /// 4-bit-per-channel inverse table (16x16x16 = 4096 cells) for the
-    /// standard 8-bit ColorTable. Each cell holds the CLUT index whose entry
-    /// is closest (by Euclidean distance in 16-bit RGB) to the centre of that
-    /// cube cell.
+    /// standard 8-bit ColorTable.
     ///
     /// QuickDraw associates an inverse table with a GDevice ColorTable. The
     /// table remains stable across hardware-only palette animation, but a
@@ -5584,30 +5598,12 @@ impl TrapDispatcher {
     /// that still have the canonical System ColorTable.
     /// Imaging With QuickDraw 1994, p. 4-82 (MakeITable, default 4 bits)
     pub(crate) fn standard_mac_8bpp_itable() -> [u8; 4096] {
-        let clut = Self::standard_mac_8bpp_clut();
+        use crate::quickdraw::color::{build_inverse_table_bytes, indexed_colors};
         let mut table = [0u8; 4096];
-        for cell in 0u32..4096 {
-            let qr = (cell >> 8) & 0xF;
-            let qg = (cell >> 4) & 0xF;
-            let qb = cell & 0xF;
-            // Cube cell centre (top 4 bits + 0x0800 mid-cell offset).
-            let cr = ((qr << 12) | 0x0800) as i64;
-            let cg = ((qg << 12) | 0x0800) as i64;
-            let cb = ((qb << 12) | 0x0800) as i64;
-            let mut best_idx = 0u8;
-            let mut best_dist = i64::MAX;
-            for (idx, entry) in clut.iter().enumerate() {
-                let dr = cr - i64::from(entry[0]);
-                let dg = cg - i64::from(entry[1]);
-                let db = cb - i64::from(entry[2]);
-                let d = dr * dr + dg * dg + db * db;
-                if d < best_dist {
-                    best_dist = d;
-                    best_idx = idx as u8;
-                }
-            }
-            table[cell as usize] = best_idx;
-        }
+        table.copy_from_slice(&build_inverse_table_bytes(
+            &indexed_colors(&Self::standard_mac_8bpp_clut()),
+            4,
+        ));
         table
     }
 
@@ -5640,50 +5636,7 @@ impl TrapDispatcher {
     /// mirrors the `ctSeed`/`iTabSeed` relationship described by Inside
     /// Macintosh: Advanced Color Imaging, "Inverse Tables".
     pub(crate) fn screen_itable_index(clut: &[[u16; 3]; 256], rgb: [u16; 3]) -> u8 {
-        // Preserve the conventional endpoint pixels even when the ColorTable
-        // contains duplicate white or black entries.
-        if rgb == [0xFFFF; 3] && clut[0] == rgb {
-            return 0;
-        }
-        if rgb == [0; 3] && clut[255] == rgb {
-            return 255;
-        }
-
-        // Keep the exact System 7.5.3 oracle, including its propagation and
-        // tie-breaking, while the logical GDevice table is canonical.
-        static STANDARD_CLUT: OnceLock<[[u16; 3]; 256]> = OnceLock::new();
-        let standard_clut = STANDARD_CLUT.get_or_init(Self::standard_mac_8bpp_clut);
-        if clut == standard_clut {
-            return Self::standard_itable_lookup(rgb[0], rgb[1], rgb[2]);
-        }
-
-        // Color2Index returns an exact ColorTable entry before consulting
-        // the quantized inverse-table cell.
-        if let Some(index) = clut.iter().position(|entry| *entry == rgb) {
-            return index as u8;
-        }
-
-        // A custom table uses the same four-bit cell-centre rule as
-        // `build_inverse_table_bytes`, but computing the one requested cell
-        // avoids constructing a 4096-byte table for infrequent RGBForeColor
-        // and RGBBackColor calls.
-        let centre = |component: u16| i64::from((component & 0xF000) | 0x0800);
-        let cr = centre(rgb[0]);
-        let cg = centre(rgb[1]);
-        let cb = centre(rgb[2]);
-        let mut best_index = 0u8;
-        let mut best_distance = i64::MAX;
-        for (index, entry) in clut.iter().enumerate() {
-            let dr = cr - i64::from(entry[0]);
-            let dg = cg - i64::from(entry[1]);
-            let db = cb - i64::from(entry[2]);
-            let distance = dr * dr + dg * dg + db * db;
-            if distance < best_distance {
-                best_index = index as u8;
-                best_distance = distance;
-            }
-        }
-        best_index
+        crate::quickdraw::color::inverse_table_index(clut, rgb)
     }
 
     /// Register loaded segments for LoadSeg trap.
@@ -6917,7 +6870,11 @@ impl TrapDispatcher {
         let mut directories: Vec<&VfsDirectory> = self.vfs_directories.iter().collect();
         directories.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         for directory in directories {
-            if directory.path.is_empty() || directory.parent_dir_id != effective_dir_id {
+            if directory.path.is_empty()
+                || !crate::process_context::process_catalog_child_directory(
+                    &self.vfs_volumes, effective_dir_id, directory,
+                )
+            {
                 continue;
             }
             entries.push(VfsCatalogEntry {
@@ -8987,6 +8944,8 @@ impl TrapDispatcher {
             pending_native_trap_calls: HashMap::default(),
             native_trap_return_counts: HashMap::default(),
             current_trap_caller: None,
+            sane_environment: 0,
+            sane_halt_vector: 0,
         })
     }
 
@@ -9017,6 +8976,8 @@ impl TrapDispatcher {
                 pending_native_trap_calls: std::mem::take(&mut self.pending_native_trap_calls),
                 native_trap_return_counts: std::mem::take(&mut self.native_trap_return_counts),
                 current_trap_caller: self.current_trap_caller.take(),
+                sane_environment: self.sane_environment,
+                sane_halt_vector: self.sane_halt_vector,
             }
         });
 
@@ -9042,6 +9003,8 @@ impl TrapDispatcher {
         self.pending_native_trap_calls = incoming.pending_native_trap_calls;
         self.native_trap_return_counts = incoming.native_trap_return_counts;
         self.current_trap_caller = incoming.current_trap_caller;
+        self.sane_environment = incoming.sane_environment;
+        self.sane_halt_vector = incoming.sane_halt_vector;
         self.trap_table_profile = Some(incoming.profile);
         self.trap_exception_vector_defaults = Some(incoming.default_exception_vectors);
         outgoing
@@ -9052,6 +9015,8 @@ impl TrapDispatcher {
         self.pending_native_trap_calls.clear();
         self.native_trap_return_counts.clear();
         self.current_trap_caller = None;
+        self.sane_environment = 0;
+        self.sane_halt_vector = 0;
         self.trap_table_profile = None;
         self.trap_exception_vector_defaults = None;
     }

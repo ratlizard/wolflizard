@@ -593,6 +593,100 @@ pub(crate) fn ppc_line_to_with_pen(
     wrote
 }
 
+/// A pen whose pattern is not solid: a basic port's pnPat, or a colour port's
+/// pnPixPat, with the pen mode that combines it with the destination.
+pub(crate) struct PpcPatternPen {
+    sampler: PpcPixPatSampler,
+    /// Added to a pixel-image coordinate to reach the pattern's coordinate.
+    anchor: (i32, i32),
+    pub(super) mode: u16,
+}
+
+impl PpcPatternPen {
+    /// The port's pen, or `None` when a solid pattern in the foreground colour
+    /// draws the same as no pattern.
+    pub(crate) fn for_port(
+        memory: &mut PpcSectionMem,
+        gworlds: &[PpcGWorldRecord],
+        port: u32,
+        (fore_color, fore_index): (PpcRgbColor, Option<u8>),
+        back_color: PpcRgbColor,
+    ) -> Option<Self> {
+        let pixpat = if ppc_port_is_color(memory, port) {
+            memory
+                .read_u32_be(port.wrapping_add(PPC_PORT_PN_PAT_OFFSET))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let bit_pattern = ppc_port_pen_pattern(memory, port);
+        if pixpat == 0 && bit_pattern == [0xff; 8] {
+            return None;
+        }
+        let surface = ppc_live_quickdraw_surface(memory, gworlds, port)?;
+        let fore_pixel = ppc_quickdraw_surface_fore_pixel(memory, surface, fore_color, fore_index)?;
+        let back_pixel =
+            ppc_quickdraw_surface_color_pixel(memory, surface, back_color).unwrap_or(0);
+        // PaintRect samples a pnPixPat in port coordinates and a basic port's
+        // pnPat in pixel-image coordinates.
+        let (sampler, anchor) = if pixpat != 0 {
+            (
+                ppc_decode_pixpat_sampler(memory, surface, pixpat, fore_pixel, back_pixel),
+                (i32::from(surface.left), i32::from(surface.top)),
+            )
+        } else {
+            let kind = PpcPixPatKind::Mono {
+                pat1: bit_pattern,
+                fore_pixel,
+                back_pixel,
+            };
+            let sampler = PpcPixPatSampler {
+                width: 8,
+                height: 8,
+                kind,
+            };
+            (sampler, (0, 0))
+        };
+        if matches!(&sampler.kind, PpcPixPatKind::Mono { pat1, .. } if *pat1 == [0xff; 8]) {
+            return None;
+        }
+        let mode = memory
+            .read_u16_be(port.wrapping_add(PPC_CGRAF_PORT_PN_MODE_OFFSET))
+            .filter(|&mode| mode < 16)
+            .unwrap_or(PPC_QD_PEN_MODE_PAT_COPY as u16);
+        Some(Self {
+            sampler,
+            anchor,
+            mode: mode & 7,
+        })
+    }
+
+    /// Combines the pen with the pixel at (h, v) in pixel-image coordinates.
+    fn draw(
+        &self,
+        memory: &mut PpcSectionMem,
+        front_buffer: PpcFrontBuffer,
+        (px, py): (i32, i32),
+    ) -> bool {
+        let (Ok(x), Ok(y)) = (
+            i16::try_from(px + self.anchor.0),
+            i16::try_from(py + self.anchor.1),
+        ) else {
+            return false;
+        };
+        let pixel = if self.mode == 0 {
+            self.sampler.sample(x, y)
+        } else {
+            let Some(destination) = ppc_quickdraw_read_pixel(memory, front_buffer, (px, py)) else {
+                return false;
+            };
+            self.sampler
+                .combine(x, y, destination, front_buffer.depth, self.mode)
+        };
+        ppc_quickdraw_write_raw_pixel(memory, front_buffer, (px, py), pixel)
+    }
+}
+
 /// Line and LineTo with the port's pen pattern: a basic port's pnPat, or a
 /// colour port's pnPixPat, anchored as PaintRect anchors each. A bit pattern
 /// selects, pixel by pixel, where the pen mode acts: patCopy paints the
@@ -627,17 +721,19 @@ pub(crate) fn ppc_line_to_with_pen_pattern(
             pen_mode,
         )
     };
-    let pixpat = if ppc_port_is_color(memory, current_gworld) {
-        memory
-            .read_u32_be(current_gworld.wrapping_add(PPC_PORT_PN_PAT_OFFSET))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let bit_pattern = ppc_port_pen_pattern(memory, current_gworld);
-    if pixpat == 0 && bit_pattern == [0xff; 8] {
+    let Some(pen) = PpcPatternPen::for_port(
+        memory,
+        gworlds,
+        current_gworld,
+        (color, explicit_index),
+        back_color,
+    ) else {
         return solid(memory);
-    }
+    };
+    let pen = PpcPatternPen {
+        mode: pen_mode & 7,
+        ..pen
+    };
     let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
         return false;
     };
@@ -650,31 +746,6 @@ pub(crate) fn ppc_line_to_with_pen_pattern(
     let front_buffer = surface.front_buffer;
     if !matches!(front_buffer.depth, 1 | 2 | 4 | 8 | 16) {
         return false;
-    }
-    let Some(fore_pixel) = ppc_quickdraw_surface_fore_pixel(memory, surface, color, explicit_index)
-    else {
-        return false;
-    };
-    let back_pixel = ppc_quickdraw_surface_color_pixel(memory, surface, back_color).unwrap_or(0);
-    // PaintRect samples a pnPixPat in port coordinates and a basic port's
-    // pnPat in pixel-image coordinates.
-    let (sampler, anchor) = if pixpat != 0 {
-        let sampler = ppc_decode_pixpat_sampler(memory, surface, pixpat, fore_pixel, back_pixel);
-        (sampler, (i32::from(surface.left), i32::from(surface.top)))
-    } else {
-        let sampler = PpcPixPatSampler {
-            width: 8,
-            height: 8,
-            kind: PpcPixPatKind::Mono {
-                pat1: bit_pattern,
-                fore_pixel,
-                back_pixel,
-            },
-        };
-        (sampler, (0, 0))
-    };
-    if matches!(&sampler.kind, PpcPixPatKind::Mono { pat1, .. } if *pat1 == [0xff; 8]) {
-        return solid(memory);
     }
     let clip_storage = memory
         .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_CLIP_RGN_OFFSET))
@@ -716,31 +787,15 @@ pub(crate) fn ppc_line_to_with_pen_pattern(
         let (left, right) = span.unwrap_or((0, 0));
         (left.max(0)..right.min(columns)).map(move |px| (py, px))
     });
-    let mode = pen_mode & 7;
     let mut wrote = false;
     for (py, px) in pixels {
-        if !ppc_local_point_in_port_regions(
+        if ppc_local_point_in_port_regions(
             surface,
             (px, py),
             vis_storage.as_deref(),
             clip_storage.as_deref(),
         ) {
-            continue;
-        }
-        let (pattern_x, pattern_y) = (px + anchor.0, py + anchor.1);
-        let (Ok(pattern_x), Ok(pattern_y)) = (i16::try_from(pattern_x), i16::try_from(pattern_y))
-        else {
-            continue;
-        };
-        let pixel = if mode == 0 {
-            Some(sampler.sample(pattern_x, pattern_y))
-        } else {
-            ppc_quickdraw_read_pixel(memory, front_buffer, (px, py)).map(|destination| {
-                sampler.combine(pattern_x, pattern_y, destination, front_buffer.depth, mode)
-            })
-        };
-        if let Some(pixel) = pixel {
-            wrote |= ppc_quickdraw_write_raw_pixel(memory, front_buffer, (px, py), pixel);
+            wrote |= pen.draw(memory, front_buffer, (px, py));
         }
     }
     wrote
@@ -921,6 +976,7 @@ pub(crate) fn ppc_draw_oval(
     color: PpcRgbColor,
     explicit_index: Option<u8>,
     frame_only: bool,
+    pen: Option<&PpcPatternPen>,
 ) -> bool {
     let Some(rect) = ppc_read_rect(memory, rect_ptr) else {
         return false;
@@ -933,6 +989,7 @@ pub(crate) fn ppc_draw_oval(
         color,
         explicit_index,
         frame_only,
+        pen,
     )
 }
 
@@ -945,6 +1002,7 @@ pub(crate) fn ppc_draw_oval_bounds(
     color: PpcRgbColor,
     explicit_index: Option<u8>,
     frame_only: bool,
+    pen: Option<&PpcPatternPen>,
 ) -> bool {
     let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
         return false;
@@ -980,7 +1038,7 @@ pub(crate) fn ppc_draw_oval_bounds(
     let inner_height = height - 2 * pen_height;
     let inner_spans =
         TrapDispatcher::compute_oval_spans(inner_width.max(0) as i16, inner_height.max(0) as i16);
-    if memory.quickdraw_gpu_renderer().prefers_precomputed_raster() {
+    if pen.is_none() && memory.quickdraw_gpu_renderer().prefers_precomputed_raster() {
         let result = (|| {
             use crate::quickdraw::raster::paint::{ClipRows, Ink, TransferMode};
             use crate::quickdraw::raster::region_rows::{difference_rows, intersect_rows};
@@ -1077,7 +1135,12 @@ pub(crate) fn ppc_draw_oval_bounds(
                     clip_storage.as_deref(),
                 )
             {
-                wrote |= ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), color_pixel);
+                wrote |= match pen {
+                    Some(pen) => pen.draw(memory, front_buffer, (x, y)),
+                    None => {
+                        ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), color_pixel)
+                    }
+                };
             }
         }
     }
@@ -1103,6 +1166,7 @@ pub(crate) fn ppc_paint_arc(
         color,
         explicit_index,
         false,
+        None,
     )
 }
 
@@ -1118,6 +1182,7 @@ pub(crate) fn ppc_draw_arc(
     color: PpcRgbColor,
     explicit_index: Option<u8>,
     frame: bool,
+    pattern_pen: Option<&PpcPatternPen>,
 ) -> bool {
     // Inside Macintosh: Imaging With QuickDraw, pp. 3-73–3-74: PaintArc
     // paints the wedge inside the oval, with zero at 12 o'clock and positive
@@ -1199,13 +1264,32 @@ pub(crate) fn ppc_draw_arc(
         right.min(front_buffer.width as i32),
         bottom.min(front_buffer.height as i32),
     );
-    if memory.quickdraw_gpu_renderer().prefers_precomputed_raster()
+    let vis_storage = memory
+        .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_VIS_RGN_OFFSET))
+        .and_then(|vis_rgn| ppc_region_storage(memory, vis_rgn));
+    let clip_storage = memory
+        .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_CLIP_RGN_OFFSET))
+        .and_then(|clip_rgn| ppc_region_storage(memory, clip_rgn));
+    let port_row = |y: i32| {
+        (y + i32::from(surface.top)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+    };
+    let (band_top, band_bottom) = (port_row(y0), port_row(y1));
+    let mut vis_rows =
+        regions::PpcRegionRowCache::for_band(vis_storage.as_deref(), band_top, band_bottom);
+    let mut clip_rows =
+        regions::PpcRegionRowCache::for_band(clip_storage.as_deref(), band_top, band_bottom);
+    let mut drawn = |x: i32, y: i32| {
+        covered(x, y)
+            && ppc_cached_point_in_port_regions(surface, (x, y), &mut vis_rows, &mut clip_rows)
+    };
+    if pattern_pen.is_none()
+        && memory.quickdraw_gpu_renderer().prefers_precomputed_raster()
         && i64::from((x1 - x0).max(0)) * i64::from((y1 - y0).max(0)) <= 4_194_304
     {
         let mut points = Vec::new();
         for y in y0..y1 {
             for x in x0..x1 {
-                if covered(x, y) {
+                if drawn(x, y) {
                     points.push((x, y));
                 }
             }
@@ -1230,8 +1314,13 @@ pub(crate) fn ppc_draw_arc(
     let mut wrote = false;
     for y in y0..y1 {
         for x in x0..x1 {
-            if covered(x, y) {
-                wrote |= ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), color_pixel);
+            if drawn(x, y) {
+                wrote |= match pattern_pen {
+                    Some(pen) => pen.draw(memory, front_buffer, (x, y)),
+                    None => {
+                        ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), color_pixel)
+                    }
+                };
             }
         }
     }
@@ -1743,7 +1832,6 @@ fn ppc_fill_rows_with_pixpat(
     gworlds: &[PpcGWorldRecord],
     current_gworld: u32,
     top: i16,
-    bottom: i16,
     mut rows: Vec<Vec<i16>>,
     sampler: &PpcPixPatSampler,
     mode: u16,
@@ -1751,6 +1839,18 @@ fn ppc_fill_rows_with_pixpat(
     let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
         return false;
     };
+    // Keep only the rows the pixel image has: a rectangle may cover the whole
+    // coordinate range.
+    let bounds = ppc_surface_port_bounds(surface);
+    let rows_bottom = i32::from(top) + rows.len() as i32;
+    let bottom = rows_bottom.min(i32::from(bounds.bottom)) as i16;
+    let first = top.max(bounds.top);
+    if bottom <= first {
+        return false;
+    }
+    rows.truncate((i32::from(bottom) - i32::from(top)) as usize);
+    rows.drain(..(i32::from(first) - i32::from(top)) as usize);
+    let top = first;
     let clip_storage = memory
         .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_CLIP_RGN_OFFSET))
         .and_then(|clip_rgn| ppc_region_storage(memory, clip_rgn));
@@ -1770,14 +1870,7 @@ fn ppc_fill_rows_with_pixpat(
         }
     }
 
-    let surf_top = surface.top;
-    let surf_left = surface.left;
-    let surf_bottom = surface
-        .top
-        .saturating_add(surface.front_buffer.height as i16);
-    let surf_right = surface
-        .left
-        .saturating_add(surface.front_buffer.width as i16);
+    let (surf_top, surf_left, surf_right) = (bounds.top, bounds.left, bounds.right);
     let front_buffer = surface.front_buffer;
 
     if mode & 7 == 0 {
@@ -1797,10 +1890,7 @@ fn ppc_fill_rows_with_pixpat(
     let mut wrote = false;
     let mut copy_row = Vec::new();
     for (row_idx, endpoints) in rows.iter().enumerate() {
-        let y = top.saturating_add(row_idx as i16);
-        if y < surf_top || y >= surf_bottom {
-            continue;
-        }
+        let y = (i32::from(top) + row_idx as i32) as i16;
         let buf_y = i32::from(y) - i32::from(surf_top);
         for interval in endpoints.chunks_exact(2) {
             let seg_left = interval[0].max(surf_left);
@@ -1828,14 +1918,23 @@ fn ppc_fill_rows_with_pixpat(
                         .checked_add((count - 1) * lanes)
                         .is_some_and(|last| pixel_addr(seg_right - 1) == Some(last))
                     {
+                        let byte_count = (count * lanes) as usize;
                         copy_row.clear();
-                        for x in seg_left..seg_right {
-                            let pixel = sampler.sample(x, y);
+                        copy_row.reserve(byte_count);
+                        let tile_end = i32::from(seg_left) + (count as i32).min(sampler.width);
+                        for x in i32::from(seg_left)..tile_end {
+                            let pixel = sampler.sample(x as i16, y);
                             if lanes == 1 {
                                 copy_row.push(pixel as u8);
                             } else {
                                 copy_row.extend_from_slice(&pixel.to_be_bytes());
                             }
+                        }
+                        // The first tile starts at the clipped interval's phase.
+                        // Repeat its encoded bytes without sampling later tiles.
+                        while copy_row.len() < byte_count {
+                            let repeat = copy_row.len().min(byte_count - copy_row.len());
+                            copy_row.extend_from_within(..repeat);
                         }
                         if memory.write_bytes(start, &copy_row).is_some() {
                             wrote = true;
@@ -1907,7 +2006,6 @@ pub(crate) fn ppc_fill_color_region(
         gworlds,
         current_gworld,
         top,
-        bottom,
         rows,
         &sampler,
         8,
@@ -1979,7 +2077,7 @@ pub(crate) fn ppc_erase_rect(
         }
     };
     let rows = vec![vec![left, right]; (i32::from(bottom) - i32::from(top)) as usize];
-    ppc_fill_rows_with_pixpat(memory, gworlds, port, top, bottom, rows, &sampler, 8)
+    ppc_fill_rows_with_pixpat(memory, gworlds, port, top, rows, &sampler, 8)
 }
 
 pub(crate) fn ppc_fill_color_rect(
@@ -2022,7 +2120,6 @@ pub(crate) fn ppc_fill_color_rect(
         gworlds,
         current_gworld,
         top,
-        bottom,
         rows,
         &sampler,
         8,
@@ -2080,7 +2177,6 @@ pub(crate) fn ppc_fill_region_with_mono_pattern(
         gworlds,
         current_gworld,
         top,
-        bottom,
         rows,
         &sampler,
         8,
@@ -2094,6 +2190,7 @@ pub(crate) fn ppc_frame_region(
     region_handle: u32,
     color: PpcRgbColor,
     explicit_index: Option<u8>,
+    pen: Option<&PpcPatternPen>,
 ) -> bool {
     // Inside Macintosh: Imaging With QuickDraw, pp. 3-100–3-101: FrameRgn
     // draws the outline just inside the region boundary using the pen size.
@@ -2142,7 +2239,8 @@ pub(crate) fn ppc_frame_region(
             .any(|interval| x >= interval[0] && x < interval[1])
     };
 
-    if memory.quickdraw_gpu_renderer().prefers_precomputed_raster()
+    if pen.is_none()
+        && memory.quickdraw_gpu_renderer().prefers_precomputed_raster()
         && front_buffer.width <= 32767
         && front_buffer.height <= 32767
     {
@@ -2215,8 +2313,12 @@ pub(crate) fn ppc_frame_region(
                             && row_contains(source_row, h.saturating_add(pen_width as i16))
                     });
                 if !inside_inset {
-                    wrote |=
-                        ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), color_pixel);
+                    wrote |= match pen {
+                        Some(pen) => pen.draw(memory, front_buffer, (x, y)),
+                        None => {
+                            ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), color_pixel)
+                        }
+                    };
                 }
             }
         }
@@ -2344,12 +2446,6 @@ pub(crate) fn ppc_fill_color_rows(
     if ppc_port_pen_hidden(memory, current_gworld) {
         return false;
     }
-    let Some(bottom) = i16::try_from(rows.len())
-        .ok()
-        .and_then(|height| top.checked_add(height))
-    else {
-        return false;
-    };
     let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
         return false;
     };
@@ -2363,7 +2459,6 @@ pub(crate) fn ppc_fill_color_rows(
         gworlds,
         current_gworld,
         top,
-        bottom,
         rows,
         &sampler,
         8,
@@ -2386,12 +2481,6 @@ pub(crate) fn ppc_fill_mono_rows(
     if ppc_port_pen_hidden(memory, current_gworld) {
         return false;
     }
-    let Some(bottom) = i16::try_from(rows.len())
-        .ok()
-        .and_then(|height| top.checked_add(height))
-    else {
-        return false;
-    };
     let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
         return false;
     };
@@ -2411,7 +2500,6 @@ pub(crate) fn ppc_fill_mono_rows(
         gworlds,
         current_gworld,
         top,
-        bottom,
         rows,
         &sampler,
         8,
@@ -2728,6 +2816,765 @@ pub(crate) fn ppc_current_text_style(memory: &mut PpcSectionMem, current_gworld:
         .unwrap_or(0)
 }
 
+pub(super) fn get_glyph(
+    font: i16,
+    size: i16,
+    ch: char,
+) -> Option<(&'static crate::quickdraw::fonts::Glyph, &'static [u8])> {
+    // PPC text passes MacRoman bytes widened to char without Unicode decoding.
+    const OMEGA: char = 0xBDu8 as char;
+    const INFINITY: char = 0xB0u8 as char;
+    const CAPITAL_SLASHED_O: char = 0xAFu8 as char;
+    const LOGICAL_NOT: char = 0xC2u8 as char;
+    const DIVISION: char = 0xD6u8 as char;
+    const SMALL_Y_DIAERESIS: char = 0xD8u8 as char;
+    const CAPITAL_Y_DIAERESIS: char = 0xD9u8 as char;
+    const LOZENGE: char = 0xD7u8 as char;
+    const CAPITAL_OE: char = 0xCEu8 as char;
+    const SMALL_OE: char = 0xCFu8 as char;
+    const CAPITAL_A_TILDE: char = 0xCCu8 as char;
+    const CAPITAL_O_TILDE: char = 0xCDu8 as char;
+    const CAPITAL_A_GRAVE: char = 0xCBu8 as char;
+    const FLORIN: char = 0xC4u8 as char;
+    const APPROX_EQUAL: char = 0xC5u8 as char;
+    const INCREMENT: char = 0xC6u8 as char;
+    const SQUARE_ROOT: char = 0xC3u8 as char;
+    const INVERTED_QUESTION: char = 0xC0u8 as char;
+    const INVERTED_EXCLAMATION: char = 0xC1u8 as char;
+    const SMALL_AE: char = 0xBEu8 as char;
+    const SMALL_SLASHED_O: char = 0xBFu8 as char;
+    const CAPITAL_AE: char = 0xAEu8 as char;
+    const NOT_EQUAL: char = 0xADu8 as char;
+    const ACUTE: char = 0xABu8 as char;
+    const DIAERESIS: char = 0xACu8 as char;
+    const TRADEMARK: char = 0xAAu8 as char;
+    const PILCROW: char = 0xA6u8 as char;
+    const MICRO_SIGN: char = 0xB5u8 as char;
+    const PARTIAL_DIFFERENTIAL: char = 0xB6u8 as char;
+    const SUMMATION: char = 0xB7u8 as char;
+    const PRODUCT: char = 0xB8u8 as char;
+    const PI: char = 0xB9u8 as char;
+    const INTEGRAL: char = 0xBAu8 as char;
+    const FEMININE_ORDINAL: char = 0xBBu8 as char;
+    const MASCULINE_ORDINAL: char = 0xBCu8 as char;
+    const LESS_EQUAL: char = 0xB2u8 as char;
+    const GREATER_EQUAL: char = 0xB3u8 as char;
+    const PLUS_MINUS: char = 0xB1u8 as char;
+    const SECTION_SIGN: char = 0xA4u8 as char;
+    // Match the Chicago 12 glyphs in Mac OS 8.1 edit fields.
+    // Chicago 12 on Mac OS 8.1 mirrors the two braces within five-pixel cells.
+    if matches!(ch, '@' | '#' | '$' | '%' | '&' | '*' | '+' | '/' | '<' | '=' | '>' | '?' | '[' | '\\' | ']' | '^' | '_' | '{' | '|' | '}' | SECTION_SIGN | PILCROW | TRADEMARK | ACUTE | DIAERESIS | NOT_EQUAL | CAPITAL_AE | CAPITAL_SLASHED_O | SMALL_AE | SMALL_SLASHED_O | INVERTED_QUESTION | INVERTED_EXCLAMATION | LOGICAL_NOT | SQUARE_ROOT | CAPITAL_A_GRAVE | CAPITAL_A_TILDE | CAPITAL_O_TILDE | CAPITAL_OE | SMALL_OE | DIVISION | LOZENGE | SMALL_Y_DIAERESIS | CAPITAL_Y_DIAERESIS | FLORIN | APPROX_EQUAL | INCREMENT | OMEGA | INFINITY | PLUS_MINUS | LESS_EQUAL | GREATER_EQUAL | MICRO_SIGN | PARTIAL_DIFFERENTIAL | SUMMATION | PRODUCT | PI | INTEGRAL | FEMININE_ORDINAL | MASCULINE_ORDINAL)
+        && font == PPC_QD_TEXT_FONT_DEFAULT
+        && matches!(size, 0 | 12)
+        && crate::quickdraw::fonts::bundled_face_in_use(font, 12)
+    {
+        use crate::quickdraw::fonts::Glyph;
+        use std::sync::LazyLock;
+
+        if matches!(ch, SMALL_Y_DIAERESIS | CAPITAL_Y_DIAERESIS) {
+            // Chicago 12 uses the full advance for the ink. The lower-case
+            // descender extends two rows below the baseline.
+            const SMALL: Glyph = Glyph {
+                width: 7, height: 12, origin_x: 0, origin_y: -10, advance: 7, data_offset: 0,
+            };
+            const CAPITAL: Glyph = Glyph {
+                width: 8, height: 12, origin_x: 0, origin_y: -12, advance: 8, data_offset: 0,
+            };
+            static SMALL_INK: LazyLock<[u8; 84]> = LazyLock::new(|| {
+                let rows = [0x22, 0x22, 0, 0x63, 0x63, 0x32, 0x36, 0x1C, 0x1C, 0x08, 0x18, 0x30];
+                std::array::from_fn(|i| if rows[i / 7] & (0x40 >> (i % 7)) != 0 { 255 } else { 0 })
+            });
+            static CAPITAL_INK: LazyLock<[u8; 96]> = LazyLock::new(|| {
+                let rows = [0x22, 0x22, 0, 0xE3, 0x62, 0x66, 0x34, 0x3C, 0x18, 0x18, 0x18, 0x18];
+                std::array::from_fn(|i| if rows[i / 8] & (0x80 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return if ch == SMALL_Y_DIAERESIS {
+                Some((&SMALL, &*SMALL_INK))
+            } else {
+                Some((&CAPITAL, &*CAPITAL_INK))
+            };
+        }
+
+        // Mac OS 8.1 Chicago 12 uses a two-row division bar and an eight-pixel lozenge cell.
+        if ch == DIVISION {
+            const SIGN: Glyph = Glyph {
+                width: 6, height: 8, origin_x: 1, origin_y: -8, advance: 7, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 48]> = LazyLock::new(|| {
+                let rows = [0x0C, 0x0C, 0, 0x3F, 0x3F, 0, 0x0C, 0x0C];
+                std::array::from_fn(|i| if rows[i / 6] & (0x20 >> (i % 6)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SIGN, &*INK));
+        }
+        if ch == LOZENGE {
+            const SIGN: Glyph = Glyph {
+                width: 7, height: 7, origin_x: 1, origin_y: -7, advance: 8, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 49]> = LazyLock::new(|| {
+                let rows = [0x08, 0x14, 0x22, 0x41, 0x22, 0x14, 0x08];
+                std::array::from_fn(|i| if rows[i / 7] & (0x40 >> (i % 7)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SIGN, &*INK));
+        }
+
+        if matches!(ch, CAPITAL_OE | SMALL_OE) {
+            // Chicago 12 gives lowercase œ a wider cell than uppercase Œ.
+            const CAPITAL: Glyph = Glyph {
+                width: 11, height: 9, origin_x: 0, origin_y: -9, advance: 11, data_offset: 0,
+            };
+            const SMALL: Glyph = Glyph {
+                width: 12, height: 7, origin_x: 0, origin_y: -7, advance: 12, data_offset: 0,
+            };
+            static CAPITAL_INK: LazyLock<[u8; 99]> = LazyLock::new(|| {
+                let rows = [0x1FF, 0x330, 0x630, 0x630, 0x63E, 0x630, 0x630, 0x330, 0x1FF];
+                std::array::from_fn(|i| if rows[i / 11] & (0x400 >> (i % 11)) != 0 { 255 } else { 0 })
+            });
+            static SMALL_INK: LazyLock<[u8; 84]> = LazyLock::new(|| {
+                let rows = [0x3DC, 0x666, 0x666, 0x67E, 0x660, 0x660, 0x3DE];
+                std::array::from_fn(|i| if rows[i / 12] & (0x800 >> (i % 12)) != 0 { 255 } else { 0 })
+            });
+            return if ch == CAPITAL_OE {
+                Some((&CAPITAL, &*CAPITAL_INK))
+            } else {
+                Some((&SMALL, &*SMALL_INK))
+            };
+        }
+
+        if matches!(ch, FEMININE_ORDINAL | MASCULINE_ORDINAL) {
+            const ORDINAL: Glyph = Glyph {
+                width: 5, height: 7, origin_x: 1, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            fn ink(rows: [u8; 7]) -> [u8; 35] {
+                std::array::from_fn(|i| if rows[i / 5] & (16 >> (i % 5)) != 0 { 255 } else { 0 })
+            }
+            static FEMININE: LazyLock<[u8; 35]> = LazyLock::new(|| ink([
+                0b01110, 0b00011, 0b01111, 0b11011, 0b01111, 0, 0b11111,
+            ]));
+            static MASCULINE: LazyLock<[u8; 35]> = LazyLock::new(|| ink([
+                0b01110, 0b11011, 0b11011, 0b11011, 0b01110, 0, 0b11111,
+            ]));
+            let data = if ch == FEMININE_ORDINAL { &*FEMININE } else { &*MASCULINE };
+            return Some((&ORDINAL, data));
+        }
+
+        if matches!(ch, MICRO_SIGN | PARTIAL_DIFFERENTIAL) {
+            const PARTIAL: Glyph = Glyph {
+                width: 6, height: 9, origin_x: 1, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            // The micro sign descends two pixels below the baseline.
+            const MICRO: Glyph = Glyph { origin_y: -7, ..PARTIAL };
+            fn ink(rows: [u8; 9]) -> [u8; 54] {
+                std::array::from_fn(|i| if rows[i / 6] & (32 >> (i % 6)) != 0 { 255 } else { 0 })
+            }
+            static MICRO_INK: LazyLock<[u8; 54]> = LazyLock::new(|| ink([
+                0b110011, 0b110011, 0b110011, 0b110011, 0b110011,
+                0b110111, 0b111011, 0b110000, 0b110000,
+            ]));
+            static PARTIAL_INK: LazyLock<[u8; 54]> = LazyLock::new(|| ink([
+                0b011100, 0b000110, 0b000011, 0b011111, 0b110011,
+                0b110011, 0b110011, 0b110011, 0b011110,
+            ]));
+            return if ch == MICRO_SIGN {
+                Some((&MICRO, &*MICRO_INK))
+            } else {
+                Some((&PARTIAL, &*PARTIAL_INK))
+            };
+        }
+
+        if ch == INTEGRAL {
+            const SYMBOL: Glyph = Glyph {
+                width: 6, height: 11, origin_x: 0, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 66]> = LazyLock::new(|| {
+                std::array::from_fn(|i| {
+                    let row = match i / 6 {
+                        0 => 0b000111,
+                        10 => 0b111000,
+                        _ => 0b001100,
+                    };
+                    if row & (32 >> (i % 6)) != 0 { 255 } else { 0 }
+                })
+            });
+            return Some((&SYMBOL, &*INK));
+        }
+
+        if matches!(ch, SUMMATION | PRODUCT | PI) {
+            // Chicago 12 leaves a leading column on the sum, but adjacent products touch.
+            const SUM: Glyph = Glyph {
+                width: 6, height: 9, origin_x: 1, origin_y: -9, advance: 7, data_offset: 0,
+            };
+            const PROD: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 0, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            // Lowercase pi shares the product sign's top bar but has shorter stems.
+            const LOWER_PI: Glyph = Glyph { height: 7, origin_y: -7, ..PROD };
+            static SUM_INK: LazyLock<[u8; 54]> = LazyLock::new(|| {
+                const ROWS: [u8; 9] = [
+                    0b111111, 0b111000, 0b011100, 0b001110, 0b000110,
+                    0b001100, 0b011000, 0b111111, 0b111111,
+                ];
+                std::array::from_fn(|i| if ROWS[i / 6] & (32 >> (i % 6)) != 0 { 255 } else { 0 })
+            });
+            static PROD_INK: LazyLock<[u8; 72]> = LazyLock::new(|| {
+                std::array::from_fn(|i| {
+                    if i < 8 || matches!(i % 8, 1 | 2 | 5 | 6) { 255 } else { 0 }
+                })
+            });
+            return if ch == SUMMATION {
+                Some((&SUM, &*SUM_INK))
+            } else if ch == PI {
+                Some((&LOWER_PI, &PROD_INK[..8 * 7]))
+            } else {
+                Some((&PROD, &*PROD_INK))
+            };
+        }
+
+        if matches!(ch, LESS_EQUAL | GREATER_EQUAL) {
+            const SYMBOL: Glyph = Glyph {
+                width: 5, height: 9, origin_x: 1, origin_y: -8, advance: 6, data_offset: 0,
+            };
+            // Chicago 12 mirrors the chevron above a two-row bar.
+            const ROWS: [u8; 9] = [
+                0b00110, 0b01100, 0b11000, 0b11000, 0b01100, 0b00110, 0, 0b11111, 0b11111,
+            ];
+            static LESS: LazyLock<[u8; 45]> = LazyLock::new(|| {
+                std::array::from_fn(|i| if ROWS[i / 5] & (16 >> (i % 5)) != 0 { 255 } else { 0 })
+            });
+            static GREATER: LazyLock<[u8; 45]> = LazyLock::new(|| {
+                std::array::from_fn(|i| if ROWS[i / 5] & (1 << (i % 5)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SYMBOL, if ch == LESS_EQUAL { &*LESS } else { &*GREATER }));
+        }
+
+        if ch == OMEGA {
+            const SIGN: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 1, origin_y: -9, advance: 9, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 72]> = LazyLock::new(|| {
+                let rows = [0x3C, 0x66, 0xC3, 0xC3, 0xC3, 0xC3, 0x66, 0x24, 0xE7];
+                std::array::from_fn(|i| if rows[i / 8] & (0x80 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SIGN, &*INK));
+        }
+        if ch == INFINITY {
+            const SYMBOL: Glyph = Glyph {
+                width: 7, height: 4, origin_x: 1, origin_y: -6, advance: 9, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 28]> = LazyLock::new(|| {
+                let rows = [0b0110110, 0b1011001, 0b1001101, 0b0110110];
+                std::array::from_fn(|i| if rows[i / 7] & (64 >> (i % 7)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SYMBOL, &*INK));
+        }
+
+        if matches!(ch, CAPITAL_A_GRAVE | CAPITAL_A_TILDE | CAPITAL_O_TILDE) {
+            const LETTER: Glyph = Glyph {
+                width: 8, height: 12, origin_x: 0, origin_y: -12, advance: 8, data_offset: 0,
+            };
+            // Chicago 12 positions the tilde differently over A and O.
+            fn bitmap(rows: [u8; 12]) -> [u8; 96] {
+                std::array::from_fn(|i| if rows[i / 8] & (128 >> (i % 8)) != 0 { 255 } else { 0 })
+            }
+            static A_GRAVE: LazyLock<[u8; 96]> = LazyLock::new(|| bitmap([
+                0x30, 0x18, 0x00, 0x18, 0x18, 0x3C, 0x3C, 0x26, 0x66, 0x7E, 0xC3, 0xC3,
+            ]));
+            static A_TILDE: LazyLock<[u8; 96]> = LazyLock::new(|| bitmap([
+                0x34, 0x58, 0x00, 0x18, 0x18, 0x3C, 0x3C, 0x26, 0x66, 0x7E, 0xC3, 0xC3,
+            ]));
+            static O_TILDE: LazyLock<[u8; 96]> = LazyLock::new(|| bitmap([
+                0x0D, 0x16, 0x00, 0x1C, 0x36, 0x63, 0x63, 0x63, 0x63, 0x63, 0x36, 0x1C,
+            ]));
+            let ink = match ch {
+                CAPITAL_A_TILDE => &A_TILDE,
+                CAPITAL_O_TILDE => &O_TILDE,
+                _ => &A_GRAVE,
+            };
+            return Some((&LETTER, &**ink));
+        }
+
+        if ch == FLORIN {
+            const SIGN: Glyph = Glyph {
+                width: 6, height: 11, origin_x: 0, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 66]> = LazyLock::new(|| {
+                let rows = [
+                    0b000111, 0b001100, 0b001100, 0b001100, 0b011110, 0b001100,
+                    0b001100, 0b001100, 0b001100, 0b001100, 0b111000,
+                ];
+                std::array::from_fn(|i| if rows[i / 6] & (32 >> (i % 6)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SIGN, &*INK));
+        }
+
+        if ch == APPROX_EQUAL {
+            const SIGN: Glyph = Glyph {
+                width: 5, height: 5, origin_x: 1, origin_y: -6, advance: 7, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 25]> = LazyLock::new(|| {
+                let rows = [0b01101, 0b10110, 0, 0b01101, 0b10110];
+                std::array::from_fn(|i| if rows[i / 5] & (16 >> (i % 5)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SIGN, &*INK));
+        }
+
+        if ch == INCREMENT {
+            const SIGN: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 0, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 72]> = LazyLock::new(|| {
+                let rows = [0x18, 0x18, 0x38, 0x2C, 0x2C, 0x6E, 0x46, 0xC6, 0xFF];
+                std::array::from_fn(|i| if rows[i / 8] & (128 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SIGN, &*INK));
+        }
+
+        if ch == LOGICAL_NOT {
+            const SIGN: Glyph = Glyph {
+                width: 5, height: 3, origin_x: 1, origin_y: -5, advance: 7, data_offset: 0,
+            };
+            static INK: [u8; 15] = [
+                255, 255, 255, 255, 255,
+                255, 255, 255, 255, 255,
+                0, 0, 0, 0, 255,
+            ];
+            return Some((&SIGN, &INK));
+        }
+
+        if ch == SQUARE_ROOT {
+            const SIGN: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 0, origin_y: -9, advance: 7, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 72]> = LazyLock::new(|| {
+                let rows = [0x01, 0x03, 0x02, 0x06, 0x04, 0xCC, 0xE8, 0x78, 0x30];
+                std::array::from_fn(|i| if rows[i / 8] & (128 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SIGN, &*INK));
+        }
+
+        if ch == INVERTED_QUESTION {
+            const MARK: Glyph = Glyph {
+                width: 5, height: 9, origin_x: 1, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 45]> = LazyLock::new(|| {
+                let rows = [0b00110, 0b00110, 0, 0b00110, 0b00110, 0b01100, 0b11000, 0b11000, 0b01111];
+                std::array::from_fn(|i| if rows[i / 5] & (16 >> (i % 5)) != 0 { 255 } else { 0 })
+            });
+            return Some((&MARK, &*INK));
+        }
+
+        if ch == INVERTED_EXCLAMATION {
+            const MARK: Glyph = Glyph {
+                width: 2, height: 9, origin_x: 2, origin_y: -9, advance: 5, data_offset: 0,
+            };
+            static INK: [u8; 18] = [
+                255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            ];
+            return Some((&MARK, &INK));
+        }
+
+        if ch == SMALL_AE {
+            const LETTER: Glyph = Glyph {
+                width: 10, height: 7, origin_x: 1, origin_y: -7, advance: 12, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 70]> = LazyLock::new(|| {
+                let rows = [
+                    0b0111101110, 0b0000110011, 0b0111110011,
+                    0b1100111111, 0b1100110000, 0b1101110000,
+                    0b0110001111,
+                ];
+                std::array::from_fn(|i| if rows[i / 10] & (512 >> (i % 10)) != 0 { 255 } else { 0 })
+            });
+            return Some((&LETTER, &*INK));
+        }
+
+        if ch == SMALL_SLASHED_O {
+            const LETTER: Glyph = Glyph {
+                width: 6, height: 9, origin_x: 1, origin_y: -8, advance: 8, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 54]> = LazyLock::new(|| {
+                let rows = [
+                    0b000001, 0b011110, 0b110011,
+                    0b110111, 0b111011, 0b111011,
+                    0b110011, 0b011110, 0b100000,
+                ];
+                std::array::from_fn(|i| if rows[i / 6] & (32 >> (i % 6)) != 0 { 255 } else { 0 })
+            });
+            return Some((&LETTER, &*INK));
+        }
+
+        if ch == CAPITAL_SLASHED_O {
+            // The upper tip of the slash extends into the next cell.
+            const LETTER: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 1, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 72]> = LazyLock::new(|| {
+                let rows = [
+                    0b00111001, 0b01101110, 0b11000110,
+                    0b11001110, 0b11010110, 0b11010110,
+                    0b11100110, 0b01101100, 0b10111000,
+                ];
+                std::array::from_fn(|i| if rows[i / 8] & (128 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return Some((&LETTER, &*INK));
+        }
+
+        if ch == CAPITAL_AE {
+            const LETTER: Glyph = Glyph {
+                width: 10, height: 9, origin_x: 0, origin_y: -9, advance: 10, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 90]> = LazyLock::new(|| {
+                let rows = [
+                    0b0000111111, 0b0001111000, 0b0001111000,
+                    0b0011011000, 0b0011011110, 0b0110011000,
+                    0b0111111000, 0b1100011000, 0b1100011111,
+                ];
+                std::array::from_fn(|i| if rows[i / 10] & (512 >> (i % 10)) != 0 { 255 } else { 0 })
+            });
+            return Some((&LETTER, &*INK));
+        }
+
+        if ch == NOT_EQUAL {
+            const SIGN: Glyph = Glyph {
+                width: 5, height: 7, origin_x: 1, origin_y: -7, advance: 7, data_offset: 0,
+            };
+            const BAR: [u8; 5] = [255; 5];
+            const INK: [[u8; 5]; 7] = [
+                [0, 0, 0, 255, 0],
+                BAR, BAR,
+                [0, 0, 255, 0, 0],
+                BAR, BAR,
+                [0, 255, 0, 0, 0],
+            ];
+            return Some((&SIGN, INK.as_flattened()));
+        }
+
+        if ch == ACUTE {
+            const MARK: Glyph = Glyph {
+                width: 3, height: 2, origin_x: 2, origin_y: -10, advance: 6, data_offset: 0,
+            };
+            return Some((&MARK, &[0, 255, 255, 255, 255, 0]));
+        }
+        if ch == DIAERESIS {
+            const MARK: Glyph = Glyph {
+                width: 4, height: 2, origin_x: 1, origin_y: -11, advance: 6, data_offset: 0,
+            };
+            return Some((&MARK, &[255, 0, 0, 255, 255, 0, 0, 255]));
+        }
+
+        if ch == TRADEMARK {
+            const MARK: Glyph = Glyph {
+                width: 8, height: 4, origin_x: 0, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            const INK: [[u8; 8]; 4] = [
+                [255, 255, 255, 255, 0, 0, 0, 255],
+                [0, 255, 0, 255, 255, 0, 255, 255],
+                [0, 255, 0, 255, 0, 255, 0, 255],
+                [0, 255, 0, 255, 0, 255, 0, 255],
+            ];
+            return Some((&MARK, INK.as_flattened()));
+        }
+
+        if ch == PILCROW {
+            const PARAGRAPH: Glyph = Glyph {
+                width: 6, height: 9, origin_x: 0, origin_y: -9, advance: 7, data_offset: 0,
+            };
+            const BOWL: [u8; 6] = [255, 255, 0, 255, 0, 255];
+            const STEMS: [u8; 6] = [0, 0, 0, 255, 0, 255];
+            const INK: [[u8; 6]; 9] = [
+                [0, 255, 255, 255, 255, 255],
+                BOWL, BOWL, BOWL,
+                [0, 255, 255, 255, 0, 255],
+                STEMS, STEMS, STEMS, STEMS,
+            ];
+            return Some((&PARAGRAPH, INK.as_flattened()));
+        }
+
+        if ch == SECTION_SIGN {
+            const SECTION: Glyph = Glyph {
+                width: 4, height: 9, origin_x: 1, origin_y: -9, advance: 5, data_offset: 0,
+            };
+            const INK: [[u8; 4]; 9] = [
+                [0, 255, 255, 255],
+                [255, 0, 0, 0],
+                [255, 255, 0, 0],
+                [255, 255, 255, 0],
+                [255, 0, 0, 255],
+                [0, 255, 255, 255],
+                [0, 0, 255, 255],
+                [0, 0, 0, 255],
+                [255, 255, 255, 0],
+            ];
+            return Some((&SECTION, INK.as_flattened()));
+        }
+
+        if ch == '^' {
+            const CIRCUMFLEX: Glyph = Glyph {
+                width: 6, height: 5, origin_x: 1, origin_y: -9, advance: 7, data_offset: 0,
+            };
+            const TIP: [u8; 6] = [0, 0, 255, 255, 0, 0];
+            const MIDDLE: [u8; 6] = [0, 255, 255, 255, 255, 0];
+            const BASE: [u8; 6] = [255, 255, 0, 0, 255, 255];
+            const INK: [[u8; 6]; 5] = [TIP, MIDDLE, MIDDLE, BASE, BASE];
+            return Some((&CIRCUMFLEX, INK.as_flattened()));
+        }
+
+        if ch == '?' {
+            const QUESTION: Glyph = Glyph {
+                width: 5, height: 9, origin_x: 1, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            const HOOK: [u8; 5] = [0, 0, 0, 255, 255];
+            const STEM: [u8; 5] = [0, 255, 255, 0, 0];
+            const INK: [[u8; 5]; 9] = [
+                [255, 255, 255, 255, 0],
+                HOOK,
+                HOOK,
+                [0, 0, 255, 255, 0],
+                STEM,
+                STEM,
+                [0; 5],
+                STEM,
+                STEM,
+            ];
+            return Some((&QUESTION, INK.as_flattened()));
+        }
+
+        if matches!(ch, '/' | '\\') {
+            // The diagonals mirror across the full cell, including the blank column.
+            const SLASH: Glyph = Glyph {
+                width: 5, height: 9, origin_x: 1, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            const BACKSLASH: Glyph = Glyph { origin_x: 0, ..SLASH };
+            const fn diagonal(reverse: bool) -> [u8; 45] {
+                let mut ink = [0; 45];
+                let mut y = 0usize;
+                while y < 9 {
+                    let row = if reverse { 8 - y } else { y };
+                    ink[y * 5 + row / 2] = 255;
+                    ink[y * 5 + row.div_ceil(2)] = 255;
+                    y += 1;
+                }
+                ink
+            }
+            const FORWARD: [u8; 45] = diagonal(true);
+            const BACKWARD: [u8; 45] = diagonal(false);
+            return Some(if ch == '/' { (&SLASH, &FORWARD) } else { (&BACKSLASH, &BACKWARD) });
+        }
+
+        if ch == '|' {
+            const BAR: Glyph = Glyph {
+                width: 2, height: 11, origin_x: 2, origin_y: -9, advance: 5, data_offset: 0,
+            };
+            return Some((&BAR, &[255; 22]));
+        }
+
+        if ch == '_' {
+            const UNDERSCORE: Glyph = Glyph {
+                width: 5, height: 1, origin_x: 1, origin_y: 1, advance: 6, data_offset: 0,
+            };
+            return Some((&UNDERSCORE, &[255; 5]));
+        }
+
+        if matches!(ch, '<' | '>') {
+            const SIGN: Glyph = Glyph {
+                width: 4, height: 6, origin_x: 1, origin_y: -6, advance: 6, data_offset: 0,
+            };
+            const LEFT: [u8; 4] = [255, 255, 0, 0];
+            const MID: [u8; 4] = [0, 255, 255, 0];
+            const RIGHT: [u8; 4] = [0, 0, 255, 255];
+            const LESS: [[u8; 4]; 6] = [RIGHT, MID, LEFT, LEFT, MID, RIGHT];
+            const GREATER: [[u8; 4]; 6] = [LEFT, MID, RIGHT, RIGHT, MID, LEFT];
+            let rows = if ch == '<' { &LESS } else { &GREATER };
+            return Some((&SIGN, rows.as_flattened()));
+        }
+
+        if matches!(ch, '[' | ']') {
+            const BRACKET: Glyph = Glyph {
+                width: 3, height: 11, origin_x: 1, origin_y: -9, advance: 5, data_offset: 0,
+            };
+            const fn bracket_ink(gap: usize) -> [u8; 33] {
+                let mut ink = [255; 33];
+                let mut row = 1;
+                while row < 10 {
+                    ink[3 * row + gap] = 0;
+                    row += 1;
+                }
+                ink
+            }
+            const OPEN: [u8; 33] = bracket_ink(2);
+            const CLOSE: [u8; 33] = bracket_ink(0);
+            return Some((&BRACKET, if ch == '[' { &OPEN } else { &CLOSE }));
+        }
+
+        if ch == '@' {
+            const AT_SIGN: Glyph = Glyph {
+                width: 10, height: 11, origin_x: 1, origin_y: -9, advance: 11, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 110]> = LazyLock::new(|| {
+                let rows = [
+                    0b0001111000, 0b0110000110, 0b0100000010, 0b1001101001,
+                    0b1011011001, 0b1011011001, 0b1011011001, 0b1001101110,
+                    0b0100000000, 0b0110000000, 0b0001111000,
+                ];
+                std::array::from_fn(|i| if rows[i / 10] & (512 >> (i % 10)) != 0 { 255 } else { 0 })
+            });
+            return Some((&AT_SIGN, &INK[..]));
+        }
+
+        if ch == '#' {
+            const NUMBER_SIGN: Glyph = Glyph {
+                width: 9, height: 9, origin_x: 0, origin_y: -9, advance: 10, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 81]> = LazyLock::new(|| {
+                let rows = [
+                    0b000010100, 0b000010100, 0b011111111,
+                    0b011111111, 0b000101000, 0b111111110,
+                    0b111111110, 0b001010000, 0b001010000,
+                ];
+                std::array::from_fn(|i| if rows[i / 9] & (256 >> (i % 9)) != 0 { 255 } else { 0 })
+            });
+            return Some((&NUMBER_SIGN, &INK[..]));
+        }
+
+        if ch == '%' {
+            const PERCENT: Glyph = Glyph {
+                width: 11, height: 9, origin_x: 0, origin_y: -9, advance: 11, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 99]> = LazyLock::new(|| {
+                let rows = [
+                    0b01110001000, 0b11011001000, 0b11011010000,
+                    0b01110100000, 0b00000100000, 0b00001001110,
+                    0b00001011011, 0b00010011011, 0b00010001110,
+                ];
+                std::array::from_fn(|i| if rows[i / 11] & (1024 >> (i % 11)) != 0 { 255 } else { 0 })
+            });
+            return Some((&PERCENT, &INK[..]));
+        }
+
+        if ch == '&' {
+            const AMPERSAND: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 1, origin_y: -9, advance: 9, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 72]> = LazyLock::new(|| {
+                let rows = [
+                    0b00111000, 0b01101100, 0b01101100,
+                    0b00111000, 0b01110011, 0b11011011,
+                    0b11001110, 0b11001110, 0b01111011,
+                ];
+                std::array::from_fn(|i| if rows[i / 8] & (128 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return Some((&AMPERSAND, &INK[..]));
+        }
+
+        if ch == '$' {
+            const DOLLAR: Glyph = Glyph {
+                width: 6, height: 11, origin_x: 1, origin_y: -10, advance: 7, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 66]> = LazyLock::new(|| {
+                let rows = [
+                    0b000100, 0b011111, 0b110100, 0b110100, 0b111100, 0b011110,
+                    0b001111, 0b001011, 0b001011, 0b111110, 0b001000,
+                ];
+                std::array::from_fn(|i| if rows[i / 6] & (32 >> (i % 6)) != 0 { 255 } else { 0 })
+            });
+            return Some((&DOLLAR, &INK[..]));
+        }
+
+        if ch == '=' {
+            const EQUALS: Glyph = Glyph {
+                width: 5, height: 5, origin_x: 0, origin_y: -6, advance: 8, data_offset: 0,
+            };
+            const INK: [u8; 25] = [
+                255, 255, 255, 255, 255,
+                255, 255, 255, 255, 255,
+                0, 0, 0, 0, 0,
+                255, 255, 255, 255, 255,
+                255, 255, 255, 255, 255,
+            ];
+            return Some((&EQUALS, &INK));
+        }
+
+        if matches!(ch, '+' | PLUS_MINUS) {
+            const PLUS: Glyph = Glyph {
+                width: 6, height: 6, origin_x: 0, origin_y: -7, advance: 7, data_offset: 0,
+            };
+            const INK: [u8; 54] = [
+                0, 0, 255, 255, 0, 0,
+                0, 0, 255, 255, 0, 0,
+                255, 255, 255, 255, 255, 255,
+                255, 255, 255, 255, 255, 255,
+                0, 0, 255, 255, 0, 0,
+                0, 0, 255, 255, 0, 0,
+                // The plus-minus adds a blank row and a two-row minus.
+                0, 0, 0, 0, 0, 0,
+                255, 255, 255, 255, 255, 255,
+                255, 255, 255, 255, 255, 255,
+            ];
+            if ch == PLUS_MINUS {
+                const PM: Glyph = Glyph {
+                    height: 9, origin_x: 1, origin_y: -8, ..PLUS
+                };
+                return Some((&PM, &INK));
+            }
+            return Some((&PLUS, &INK[..36]));
+        }
+
+        if ch == '*' {
+            const STAR: Glyph = Glyph {
+                width: 6, height: 5, origin_x: 0, origin_y: -8, advance: 7, data_offset: 0,
+            };
+            const INK: [u8; 30] = [
+                0, 255, 0, 0, 255, 0,
+                0, 0, 255, 255, 0, 0,
+                255, 255, 255, 255, 255, 255,
+                0, 0, 255, 255, 0, 0,
+                0, 255, 0, 0, 255, 0,
+            ];
+            return Some((&STAR, &INK));
+        }
+
+        const LEFT: Glyph = Glyph {
+            width: 4, height: 11, origin_x: 1, origin_y: -9, advance: 5, data_offset: 0,
+        };
+        const RIGHT: Glyph = Glyph { origin_x: 0, ..LEFT };
+        static LEFT_INK: LazyLock<[u8; 44]> = LazyLock::new(|| {
+            let rows = [3, 6, 6, 6, 12, 6, 6, 6, 6, 6, 3];
+            std::array::from_fn(|i| if rows[i / 4] & (8 >> (i % 4)) != 0 { 255 } else { 0 })
+        });
+        static RIGHT_INK: LazyLock<[u8; 44]> =
+            LazyLock::new(|| std::array::from_fn(|i| LEFT_INK[i ^ 3]));
+        return if ch == '{' {
+            Some((&LEFT, &LEFT_INK[..]))
+        } else {
+            Some((&RIGHT, &RIGHT_INK[..]))
+        };
+    }
+    if matches!(ch, '\x06' | '\x1b' | '\x7f') {
+        use crate::quickdraw::fonts::{get_macroman_glyph, system_control_glyph, Glyph};
+        if let Some(glyph) = get_macroman_glyph(font, size, ch as u8) {
+            return Some(glyph);
+        }
+        // Mac OS 8.1 Chicago 12 draws Control-F as a chevron. Escape
+        // has the same advance but uses the circular arrow.
+        if ch == '\x06' && font == PPC_QD_TEXT_FONT_DEFAULT && matches!(size, 0 | 12) {
+            const CHEVRON: Glyph = Glyph {
+                width: 7, height: 5, origin_x: 2, origin_y: -9, advance: 11, data_offset: 0,
+            };
+            const INK: [u8; 35] = [
+                0, 0, 0, 255, 0, 0, 0,
+                0, 0, 255, 255, 255, 0, 0,
+                0, 255, 255, 0, 255, 255, 0,
+                255, 255, 255, 0, 255, 255, 255,
+                0, 255, 0, 0, 0, 255, 0,
+            ];
+            return Some((&CHEVRON, &INK));
+        }
+        if let Some(glyph) = system_control_glyph(font, size, ch) {
+            return Some(glyph);
+        }
+    }
+    crate::quickdraw::text::get_glyph(font, size, ch)
+}
+
 pub(crate) fn ppc_text_byte_advance_for_font(ch: u8, text_font: i16, text_size: i16) -> i16 {
     let (face, numerator, denominator) = get_font_face_scale_ratio(text_font, text_size);
     get_glyph(text_font, face.size, ch as char)
@@ -2859,12 +3706,11 @@ impl PpcTextStretch {
         self.numer == self.denom
     }
 
-    /// The pen advance of a run that advances `advance` unstretched.
-    pub(crate) fn advance(self, advance: i32) -> i16 {
+    /// The pen advance of a run that advances `advance` unstretched, not yet
+    /// limited to QuickDraw's coordinates.
+    fn distance(self, advance: i32) -> i64 {
         let (numer, denom) = (i64::from(self.numer), i64::from(self.denom));
-        (i64::from(advance) * numer + denom / 2)
-            .div_euclid(denom)
-            .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+        (i64::from(advance) * numer + denom / 2).div_euclid(denom)
     }
 
     fn floor(self, distance: i32) -> i32 {
@@ -3517,6 +4363,76 @@ pub(crate) fn ppc_draw_text_bytes_styled_clipped(
     )
 }
 
+/// Measures a run of text piece by piece. Scaling and rounding apply to the
+/// totals, so a run measures the same however it is split.
+pub(crate) struct PpcTextMeasure {
+    text_font: i16,
+    text_size: i16,
+    style: QuickDrawTextStyle,
+    stretch: PpcTextStretch,
+    extra: PpcTextExtra,
+    /// In strike units.
+    base_advance: i32,
+    spaces: i32,
+    nonspaces: i32,
+}
+
+impl PpcTextMeasure {
+    pub(crate) fn new(
+        memory: &mut PpcSectionMem,
+        port: u32,
+        text_font: i16,
+        text_size: i16,
+        style: u8,
+        stretch: PpcTextStretch,
+    ) -> Self {
+        // A family's own bold face, where one stands in, replaces synthesized
+        // bold: its glyphs and widths, with no extra advance or second strike.
+        let (text_font, style) = crate::quickdraw::fonts::styled_face(text_font, text_size, style);
+        Self {
+            text_font,
+            text_size,
+            style: QuickDrawTextStyle::from_bits(style),
+            stretch,
+            extra: PpcTextExtra::of_port(memory, port),
+            base_advance: 0,
+            spaces: 0,
+            nonspaces: 0,
+        }
+    }
+
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        let (face, ..) = get_font_face_scale_ratio(self.text_font, self.text_size);
+        for &byte in bytes {
+            let advance = get_glyph(self.text_font, face.size, char::from(byte))
+                .map_or(6, |(glyph, _)| i32::from(glyph.advance));
+            self.base_advance = self
+                .base_advance
+                .saturating_add(self.style.glyph_advance(advance));
+            self.spaces += i32::from(byte == b' ');
+            self.nonspaces += i32::from(byte != b' ');
+        }
+    }
+
+    /// The pen advance of the text so far, not yet limited to QuickDraw's
+    /// coordinates.
+    pub(crate) fn distance(&self) -> i64 {
+        let (_, numerator, denominator) = get_font_face_scale_ratio(self.text_font, self.text_size);
+        let extra = self
+            .extra
+            .pixels(self.text_size, self.spaces, self.nonspaces);
+        self.stretch.distance(
+            ppc_scale_font_distance(self.base_advance, numerator, denominator)
+                .saturating_add(extra),
+        )
+    }
+
+    pub(crate) fn advance(&self) -> i16 {
+        self.distance()
+            .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+    }
+}
+
 /// [`ppc_draw_text_bytes_styled_clipped`] with the run and its pen advance
 /// stretched horizontally by `stretch`.
 #[allow(clippy::too_many_arguments)]
@@ -3535,21 +4451,10 @@ pub(crate) fn ppc_draw_text_bytes_styled_stretched(
     stretch: PpcTextStretch,
     bytes: &[u8],
 ) -> i16 {
-    // A family's own bold face, where one stands in, replaces synthesized
-    // bold: its glyphs and widths, with no extra advance or second strike.
-    let (text_font, style) = crate::quickdraw::fonts::styled_face(text_font, text_size, style);
-    let style = QuickDrawTextStyle::from_bits(style);
-    let (face, numerator, denominator) = get_font_face_scale_ratio(text_font, text_size);
-    let base_advance = bytes.iter().fold(0i32, |advance, ch| {
-        advance.saturating_add(
-            get_glyph(text_font, face.size, *ch as char)
-                .map(|(glyph, _)| style.glyph_advance(i32::from(glyph.advance)))
-                .unwrap_or_else(|| style.glyph_advance(6)),
-        )
-    });
-    let extra = PpcTextExtra::of_port(memory, current_gworld);
-    let advance = ppc_scale_font_distance(base_advance, numerator, denominator)
-        .saturating_add(extra.width(text_size, bytes));
+    let mut measure =
+        PpcTextMeasure::new(memory, current_gworld, text_font, text_size, style, stretch);
+    measure.add(bytes);
+    let (text_font, style) = (measure.text_font, measure.style);
     if style.is_plain() && !matches!(text_mode & 0x3f, 4..=7) {
         ppc_draw_text_chars_stretched(
             memory,
@@ -3577,13 +4482,13 @@ pub(crate) fn ppc_draw_text_bytes_styled_stretched(
             color,
             explicit_index,
             style,
-            base_advance,
+            measure.base_advance,
             clip_rect,
             stretch,
             bytes.iter().map(|byte| char::from(*byte)),
         );
     }
-    stretch.advance(advance)
+    measure.advance()
 }
 
 // srcCopy replaces the complete character cell, including a space's background.
@@ -4376,7 +5281,6 @@ pub(crate) fn ppc_paint_rect(
             gworlds,
             current_gworld,
             top,
-            bottom,
             rows,
             &sampler,
             mode,
@@ -4880,7 +5784,6 @@ pub(crate) fn ppc_hilite_rect_bounds(
     wrote
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn ppc_frame_rect(
     cpu: &PpcCpu,
     memory: &mut PpcSectionMem,
@@ -4888,12 +5791,51 @@ pub(crate) fn ppc_frame_rect(
     current_gworld: u32,
     color: PpcRgbColor,
     explicit_index: Option<u8>,
-    (back_color, back_index): (PpcRgbColor, Option<u8>),
-    pen_pattern: &[u8; 8],
 ) -> bool {
-    let Some(rect) = ppc_read_rect(memory, cpu.gpr[3]) else {
+    let Some((top, left, bottom, right)) = ppc_read_rect(memory, cpu.gpr[3]) else {
         return false;
     };
+    if left >= right || top >= bottom {
+        return false;
+    }
+    let pen_height = (memory
+        .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_SIZE_OFFSET))
+        .unwrap_or(1) as i16)
+        .clamp(0, bottom.saturating_sub(top));
+    let pen_width = (memory
+        .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_SIZE_OFFSET + 2))
+        .unwrap_or(1) as i16)
+        .clamp(0, right.saturating_sub(left));
+    if pen_width == 0 || pen_height == 0 {
+        return true;
+    }
+
+    // Each edge is painted through the port's visRgn and clipRgn: drawing
+    // into a back window must not run over the windows in front of it.
+    // Inside Macintosh: Imaging With QuickDraw (1994), pp. 2-10--2-11.
+    let edges = [
+        (top, left, top.saturating_add(pen_height), right),
+        (bottom.saturating_sub(pen_height), left, bottom, right),
+        (top, left, bottom, left.saturating_add(pen_width)),
+        (top, right.saturating_sub(pen_width), bottom, right),
+    ];
+    let mut wrote = false;
+    for edge in edges {
+        wrote |=
+            ppc_paint_rect_bounds(memory, gworlds, current_gworld, edge, color, explicit_index);
+    }
+    wrote
+}
+
+/// FrameRect with a pen whose pattern is not solid. Each visible pixel of the
+/// frame is combined with the pen once, also where two edges overlap.
+pub(crate) fn ppc_frame_rect_with_pattern_pen(
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    current_gworld: u32,
+    rect: (i16, i16, i16, i16),
+    pen: &PpcPatternPen,
+) -> bool {
     let Some(surface) = ppc_live_quickdraw_surface(memory, gworlds, current_gworld) else {
         return false;
     };
@@ -4901,99 +5843,97 @@ pub(crate) fn ppc_frame_rect(
     if !matches!(front_buffer.depth, 1 | 2 | 4 | 8 | 16) {
         return false;
     }
-
-    let (top, left, bottom, right) = surface.local_rect(rect);
-    let left = left.max(0).min(front_buffer.width as i32);
-    let top = top.max(0).min(front_buffer.height as i32);
-    let right = right.max(0).min(front_buffer.width as i32);
-    let bottom = bottom.max(0).min(front_buffer.height as i32);
-    if left >= right || top >= bottom {
-        return false;
-    }
-    let pen_height = i32::from(
-        memory
-            .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_SIZE_OFFSET))
-            .unwrap_or(1),
-    )
-    .min(bottom - top);
-    let pen_width = i32::from(
-        memory
-            .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_SIZE_OFFSET + 2))
-            .unwrap_or(1),
-    )
-    .min(right - left);
-    if pen_width == 0 || pen_height == 0 {
-        return true;
-    }
-
-    let Some(color_pixel) =
-        ppc_quickdraw_surface_fore_pixel(memory, surface, color, explicit_index)
-    else {
-        return false;
+    let mut pen_side = |offset: u32| {
+        let side = memory.read_u16_be(current_gworld.wrapping_add(offset));
+        i32::from(side.unwrap_or(1) as i16)
     };
-    let back_pixel =
-        ppc_quickdraw_surface_fore_pixel(memory, surface, back_color, back_index).unwrap_or(0);
-    let pen_mode = memory
-        .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_MODE_OFFSET))
-        .map_or(PPC_QD_PEN_MODE_PAT_COPY, |mode| mode as i16);
+    let pen_height = pen_side(PPC_CGRAF_PORT_PN_SIZE_OFFSET);
+    let pen_width = pen_side(PPC_CGRAF_PORT_PN_SIZE_OFFSET + 2);
+    if pen_height <= 0 || pen_width <= 0 {
+        return false;
+    }
     let clip_storage = memory
         .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_CLIP_RGN_OFFSET))
         .and_then(|clip_rgn| ppc_region_storage(memory, clip_rgn));
     let vis_storage = memory
         .read_u32_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_VIS_RGN_OFFSET))
         .and_then(|vis_rgn| ppc_region_storage(memory, vis_rgn));
-    // A pixel is written once even where two edges of a thin frame meet, so
-    // an XOR frame drawn twice leaves nothing behind.
-    let mut points = std::collections::BTreeSet::new();
-    for dy in 0..pen_height {
-        for x in left..right {
-            points.insert((x, top + dy));
-            points.insert((x, bottom - 1 - dy));
-        }
-    }
-    for dx in 0..pen_width {
-        for y in top..bottom {
-            points.insert((left + dx, y));
-            points.insert((right - 1 - dx, y));
-        }
-    }
+    let (top, left, bottom, right) = surface.local_rect(rect);
+    let columns = left.max(0)..right.min(front_buffer.width as i32);
     let mut wrote = false;
-    for point in points {
-        if !ppc_local_point_in_port_regions(surface, point, vis_storage.as_deref(), clip_storage.as_deref()) {
-            continue;
-        }
-        // Imaging With QuickDraw (1994), pp. 3-6--3-8: the pen pattern is
-        // aligned to the port's local coordinates, and the pattern modes
-        // combine each of its bits with the destination.
-        let port_x = point.0 + i32::from(surface.left);
-        let port_y = point.1 + i32::from(surface.top);
-        let row = pen_pattern[(port_y & 7) as usize];
-        let mut bit = row & (0x80 >> (port_x & 7)) != 0;
-        if pen_mode & 0x04 != 0 {
-            bit = !bit;
-        }
-        let pixel = match pen_mode & 0x03 {
-            // patOr: set bits paint the foreground.
-            1 => bit.then_some(color_pixel),
-            // patXor: set bits invert the destination.
-            2 => {
-                if bit {
-                    ppc_quickdraw_read_pixel(memory, front_buffer, point)
-                        .map(|dst| !dst & ppc_pen_pixel_value_mask(front_buffer.depth))
-                } else {
-                    None
-                }
+    for y in top.max(0)..bottom.min(front_buffer.height as i32) {
+        let edge_row = y < top + pen_height || y >= bottom - pen_height;
+        for x in columns.clone() {
+            if (edge_row || x < left + pen_width || x >= right - pen_width)
+                && ppc_local_point_in_port_regions(
+                    surface,
+                    (x, y),
+                    vis_storage.as_deref(),
+                    clip_storage.as_deref(),
+                )
+            {
+                wrote |= pen.draw(memory, front_buffer, (x, y));
             }
-            // patBic: set bits paint the background.
-            3 => bit.then_some(back_pixel),
-            // patCopy.
-            _ => Some(if bit { color_pixel } else { back_pixel }),
-        };
-        if let Some(pixel) = pixel {
-            wrote |= ppc_quickdraw_write_raw_pixel(memory, front_buffer, point, pixel);
         }
     }
     wrote
+}
+
+/// FrameRect with the port's pnMode and a solid pen, combined as in
+/// [`ppc_line_to_with_mode`]. A patXor outline framed twice restores the
+/// destination, so each pixel of the frame is visited once. Imaging With
+/// QuickDraw (1994), pp. 3-5 and 3-21.
+pub(crate) fn ppc_frame_rect_with_pen_mode(
+    cpu: &PpcCpu,
+    memory: &mut PpcSectionMem,
+    gworlds: &[PpcGWorldRecord],
+    current_gworld: u32,
+    fore: (PpcRgbColor, Option<u8>),
+    back: (PpcRgbColor, Option<u8>),
+) -> bool {
+    let pen_mode = memory
+        .read_u16_be(current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_MODE_OFFSET))
+        .filter(|&mode| mode < 16)
+        .unwrap_or(PPC_QD_PEN_MODE_PAT_COPY as u16);
+    match pen_mode & 7 {
+        0 | 1 => ppc_frame_rect(cpu, memory, gworlds, current_gworld, fore.0, fore.1),
+        2 => {
+            let Some((top, left, bottom, right)) = ppc_read_rect(memory, cpu.gpr[3]) else {
+                return false;
+            };
+            if left >= right || top >= bottom {
+                return false;
+            }
+            let mut pen_size = |offset| {
+                let size = memory.read_u16_be(
+                    current_gworld.wrapping_add(PPC_CGRAF_PORT_PN_SIZE_OFFSET + offset),
+                );
+                i32::from(size.unwrap_or(1) as i16).max(0)
+            };
+            let (pen_height, pen_width) = (pen_size(0), pen_size(2));
+            if pen_height == 0 || pen_width == 0 {
+                return true;
+            }
+            let (first, last) = (i32::from(top), i32::from(bottom));
+            let (inner_left, inner_right) =
+                (i32::from(left) + pen_width, i32::from(right) - pen_width);
+            let rows = (first..last)
+                .map(|y| {
+                    let edge = y < first + pen_height || y >= last - pen_height;
+                    if edge || inner_left >= inner_right {
+                        vec![left, right]
+                    } else {
+                        vec![left, inner_left as i16, inner_right as i16, right]
+                    }
+                })
+                .collect();
+            ppc_invert_rows(memory, gworlds, current_gworld, top, rows)
+        }
+        3 | 4 => ppc_frame_rect(cpu, memory, gworlds, current_gworld, back.0, back.1),
+        // notPatOr, notPatXor and notPatBic leave the destination alone
+        // under a solid pen.
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -5143,6 +6083,7 @@ pub(crate) fn ppc_frame_round_rect(
     current_gworld: u32,
     color: PpcRgbColor,
     explicit_index: Option<u8>,
+    pen: Option<&PpcPatternPen>,
 ) -> bool {
     let Some(rect) = ppc_read_rect(memory, cpu.gpr[3]) else {
         return false;
@@ -5194,24 +6135,26 @@ pub(crate) fn ppc_frame_round_rect(
     let inner_top = top + pen_height;
     let inner_right = right - pen_width;
     let inner_bottom = bottom - pen_height;
-    if let Some(wrote) = ppc_gpu_round_rect(
-        memory,
-        surface,
-        current_gworld,
-        PpcRoundedRect {
-            bounds: [left, top, right, bottom],
-            corner: [oval_width, oval_height],
-        },
-        Some(PpcRoundedRect {
-            bounds: [inner_left, inner_top, inner_right, inner_bottom],
-            corner: [
-                oval_width.saturating_sub(pen_width.saturating_mul(2)),
-                oval_height.saturating_sub(pen_height.saturating_mul(2)),
-            ],
-        }),
-        color_pixel,
-    ) {
-        return wrote;
+    if pen.is_none() {
+        if let Some(wrote) = ppc_gpu_round_rect(
+            memory,
+            surface,
+            current_gworld,
+            PpcRoundedRect {
+                bounds: [left, top, right, bottom],
+                corner: [oval_width, oval_height],
+            },
+            Some(PpcRoundedRect {
+                bounds: [inner_left, inner_top, inner_right, inner_bottom],
+                corner: [
+                    oval_width.saturating_sub(pen_width.saturating_mul(2)),
+                    oval_height.saturating_sub(pen_height.saturating_mul(2)),
+                ],
+            }),
+            color_pixel,
+        ) {
+            return wrote;
+        }
     }
     let mut wrote = false;
     for y in top..bottom {
@@ -5239,7 +6182,12 @@ pub(crate) fn ppc_frame_round_rect(
                     clip_storage.as_deref(),
                 )
             {
-                wrote |= ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), color_pixel);
+                wrote |= match pen {
+                    Some(pen) => pen.draw(memory, front_buffer, (x, y)),
+                    None => {
+                        ppc_quickdraw_write_raw_pixel(memory, front_buffer, (x, y), color_pixel)
+                    }
+                };
             }
         }
     }

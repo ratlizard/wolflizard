@@ -596,6 +596,27 @@ pub(super) fn dispatch_quickdraw_import(
             }
             Some(PpcImportAction::ReturnPreserve)
         }
+        PpcImportDispatcherTarget::CMY2RGB | PpcImportDispatcherTarget::RGB2CMY => {
+            // Color Picker (Inside Macintosh V-175). Both records contain three
+            // unsigned 16-bit fractions. Read all channels before writing.
+            let (src, dst) = (cpu.gpr[3], cpu.gpr[4]);
+            if src != 0
+                && src.checked_add(5).is_some()
+                && dst != 0
+                && ppc_memory_can_write_bytes(memory, dst, 6)
+            {
+                let Some(color) = ppc_read_rgb_color(memory, src) else {
+                    return Some(PpcImportAction::ReturnPreserve);
+                };
+                let complement = PpcRgbColor {
+                    red: !color.red,
+                    green: !color.green,
+                    blue: !color.blue,
+                };
+                let _ = ppc_write_rgb_color(memory, dst, complement);
+            }
+            Some(PpcImportAction::ReturnPreserve)
+        }
         PpcImportDispatcherTarget::RGB2HSL => {
             ppc_rgb2hsl(memory, cpu.gpr[3], cpu.gpr[4]);
             Some(PpcImportAction::ReturnPreserve)
@@ -1101,14 +1122,37 @@ pub(super) fn dispatch_quickdraw_import(
             if toolbox_startup.open_region_port == current_gworld {
                 ppc_open_region_include_rect(toolbox_startup, memory, cpu.gpr[3]);
             } else if !ppc_port_pen_hidden(memory, current_gworld) {
-                let pen_pattern = ppc_port_pen_pattern(memory, current_gworld);
-                let _ = ppc_frame_rect(
+                let pen = PpcPatternPen::for_port(
+                    memory,
+                    gworlds,
+                    current_gworld,
+                    (
+                        *quickdraw_fore_color,
+                        quickdraw_fore_indices.get(&current_gworld).copied(),
+                    ),
+                    *quickdraw_back_color,
+                );
+                if let Some(pen) = pen {
+                    if let Some(rect) = ppc_read_rect(memory, cpu.gpr[3]) {
+                        let _ = ppc_frame_rect_with_pattern_pen(
+                            memory,
+                            gworlds,
+                            current_gworld,
+                            rect,
+                            &pen,
+                        );
+                    }
+                    return Some(PpcImportAction::ReturnPreserve);
+                }
+                let _ = ppc_frame_rect_with_pen_mode(
                     cpu,
                     memory,
                     gworlds,
                     current_gworld,
-                    *quickdraw_fore_color,
-                    quickdraw_fore_indices.get(&current_gworld).copied(),
+                    (
+                        *quickdraw_fore_color,
+                        quickdraw_fore_indices.get(&current_gworld).copied(),
+                    ),
                     (
                         *quickdraw_back_color,
                         toolbox_startup
@@ -1116,7 +1160,6 @@ pub(super) fn dispatch_quickdraw_import(
                             .get(&current_gworld)
                             .copied(),
                     ),
-                    &pen_pattern,
                 );
             }
             Some(PpcImportAction::ReturnPreserve)
@@ -1209,6 +1252,21 @@ pub(super) fn dispatch_quickdraw_import(
                 } else {
                     *quickdraw_fore_color
                 };
+                let frame = binding.dispatcher_target == PpcImportDispatcherTarget::FrameOval;
+                let pen = frame
+                    .then(|| {
+                        PpcPatternPen::for_port(
+                            memory,
+                            gworlds,
+                            current_gworld,
+                            (
+                                *quickdraw_fore_color,
+                                quickdraw_fore_indices.get(&current_gworld).copied(),
+                            ),
+                            *quickdraw_back_color,
+                        )
+                    })
+                    .flatten();
                 let _ = ppc_draw_oval(
                     memory,
                     gworlds,
@@ -1221,10 +1279,8 @@ pub(super) fn dispatch_quickdraw_import(
                     ))
                     .then(|| quickdraw_fore_indices.get(&current_gworld).copied())
                     .flatten(),
-                    matches!(
-                        binding.dispatcher_target,
-                        PpcImportDispatcherTarget::FrameOval
-                    ),
+                    frame,
+                    pen.as_ref(),
                 );
             }
             Some(PpcImportAction::ReturnPreserve)
@@ -1458,6 +1514,16 @@ pub(super) fn dispatch_quickdraw_import(
             if toolbox_startup.open_region_port != current_gworld
                 && !ppc_port_pen_hidden(memory, current_gworld)
             {
+                let pen = PpcPatternPen::for_port(
+                    memory,
+                    gworlds,
+                    current_gworld,
+                    (
+                        *quickdraw_fore_color,
+                        quickdraw_fore_indices.get(&current_gworld).copied(),
+                    ),
+                    *quickdraw_back_color,
+                );
                 let _ = ppc_draw_arc(
                     memory,
                     gworlds,
@@ -1467,6 +1533,7 @@ pub(super) fn dispatch_quickdraw_import(
                     *quickdraw_fore_color,
                     quickdraw_fore_indices.get(&current_gworld).copied(),
                     true,
+                    pen.as_ref(),
                 );
             }
             Some(PpcImportAction::ReturnPreserve)
@@ -1740,6 +1807,16 @@ pub(super) fn dispatch_quickdraw_import(
                         explicit_index,
                     );
                 } else {
+                    let pen = PpcPatternPen::for_port(
+                        memory,
+                        gworlds,
+                        current_gworld,
+                        (
+                            *quickdraw_fore_color,
+                            quickdraw_fore_indices.get(&current_gworld).copied(),
+                        ),
+                        *quickdraw_back_color,
+                    );
                     let _ = ppc_frame_round_rect(
                         cpu,
                         memory,
@@ -1747,6 +1824,7 @@ pub(super) fn dispatch_quickdraw_import(
                         current_gworld,
                         *quickdraw_fore_color,
                         explicit_index,
+                        pen.as_ref(),
                     );
                 }
             }
@@ -1756,6 +1834,16 @@ pub(super) fn dispatch_quickdraw_import(
             if toolbox_startup.open_region_port == current_gworld {
                 ppc_open_region_include_region(toolbox_startup, memory, cpu.gpr[3]);
             } else if !ppc_port_pen_hidden(memory, current_gworld) {
+                let pen = PpcPatternPen::for_port(
+                    memory,
+                    gworlds,
+                    current_gworld,
+                    (
+                        *quickdraw_fore_color,
+                        quickdraw_fore_indices.get(&current_gworld).copied(),
+                    ),
+                    *quickdraw_back_color,
+                );
                 let _ = ppc_frame_region(
                     memory,
                     gworlds,
@@ -1763,6 +1851,7 @@ pub(super) fn dispatch_quickdraw_import(
                     cpu.gpr[3],
                     *quickdraw_fore_color,
                     quickdraw_fore_indices.get(&current_gworld).copied(),
+                    pen.as_ref(),
                 );
             }
             Some(PpcImportAction::ReturnPreserve)
@@ -2179,6 +2268,51 @@ pub(super) fn ppc_quickdraw_surface_background_pixel(
     }
 }
 
+/// The port's text attributes and colors as the first commands of a picture,
+/// which replays from default attributes and not from those of its port
+/// (Imaging With QuickDraw, 1994, Appendix A).
+fn ppc_picture_opening_state(
+    memory: &mut PpcSectionMem,
+    port: u32,
+    fore_color: PpcRgbColor,
+    back_color: PpcRgbColor,
+) -> Vec<u8> {
+    let mut word = |offset| memory.read_u16_be(port.wrapping_add(offset)).unwrap_or(0);
+    let (mode, size) = (
+        word(PPC_CGRAF_PORT_TX_MODE_OFFSET),
+        word(PPC_CGRAF_PORT_TX_SIZE_OFFSET),
+    );
+    let mut commands = Vec::new();
+    for (opcode, value) in [
+        (0x0003, ppc_current_text_font(memory, port) as u16),
+        (0x0004, u16::from(ppc_current_text_style(memory, port)) << 8),
+        (0x0005, mode),
+        (0x000D, size),
+    ] {
+        pict::recording_push_word(&mut commands, opcode);
+        pict::recording_push_word(&mut commands, value);
+    }
+    let extra = PpcTextExtra::of_port(memory, port);
+    if extra.space_extra != 0 {
+        pict::recording_push_space_extra(&mut commands, extra.space_extra);
+    }
+    if extra.char_extra != 0 {
+        pict::recording_push_char_extra(&mut commands, extra.char_extra);
+    }
+    for (opcode, color, default) in [
+        (0x001A, fore_color, PPC_RGB_BLACK),
+        (0x001B, back_color, PPC_RGB_WHITE),
+    ] {
+        if color != default {
+            pict::recording_push_word(&mut commands, opcode);
+            for component in [color.red, color.green, color.blue] {
+                pict::recording_push_word(&mut commands, component);
+            }
+        }
+    }
+    commands
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ppc_dispatch_quickdraw_compatibility(
     operation: PpcQuickDrawCompatibilityOperation,
@@ -2327,7 +2461,9 @@ pub(super) fn ppc_dispatch_quickdraw_compatibility(
             *last_mem_error = if handle == 0 {
                 PPC_MEM_FULL_ERR
             } else {
-                toolbox_startup.open_picture = Some((handle, current_gworld, rect, Vec::new()));
+                let state =
+                    ppc_picture_opening_state(memory, current_gworld, fore_color, back_color);
+                toolbox_startup.open_picture = Some((handle, current_gworld, rect, state));
                 PPC_NO_ERR
             };
             PpcImportAction::Return(handle)

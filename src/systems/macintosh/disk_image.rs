@@ -11,6 +11,7 @@ use std::{
 
 use crate::mac_roman::decode_mac_roman;
 use crate::managers::resource::ResourceFork;
+use crate::systems::macintosh::file_manager::VFS_HFS_LITERAL_SLASH;
 
 mod hfs;
 mod ndif;
@@ -149,7 +150,7 @@ fn extract_uncompressed(
     let volume =
         HfsVolume::parse(filesystem).map_err(|e| format!("failed to parse HFS image: {e}"))?;
     let volume_name = hfs_volume_name_from_mdb(filesystem)
-        .or_else(|| clean_component(&volume.volume_name))
+        .or_else(|| clean_volume_name(&volume.volume_name))
         .unwrap_or_else(|| "Disk Image".into());
     let volume_info = hfs_volume_info(filesystem, volume.files.len());
     let mut dirs = vec![volume_name.clone()];
@@ -278,7 +279,7 @@ fn hfs_volume_name_from_mdb(filesystem: &[u8]) -> Option<String> {
     }
     let name_start = HFS_MDB_VOLUME_NAME_OFFSET + 1;
     let name = filesystem.get(name_start..name_start.checked_add(name_len)?)?;
-    clean_component(&decode_mac_roman(name))
+    clean_volume_name(&decode_mac_roman(name))
 }
 
 /// Locate the first supported HFS-family partition in an Apple Partition Map image.
@@ -428,7 +429,6 @@ fn extract_hfsplus(bytes: &[u8]) -> Result<DiskImageContents, String> {
         &volume_name,
         hfsplus::catalog::CNID_ROOT_FOLDER,
         "",
-        "",
         &mut dirs,
         &mut files,
     )?;
@@ -464,7 +464,6 @@ fn collect_hfsplus_directory<R: Read + Seek>(
     extents: Option<&hfsplus::btree::BTreeHeaderRecord>,
     volume_name: &str,
     parent_cnid: u32,
-    raw_dir: &str,
     vfs_dir: &str,
     dirs: &mut Vec<String>,
     files: &mut Vec<DiskImageFile>,
@@ -476,7 +475,6 @@ fn collect_hfsplus_directory<R: Read + Seek>(
         let Some(cleaned_name) = clean_component(&entry.name) else {
             continue;
         };
-        let raw_path = join_path(raw_dir, &entry.name);
         let vfs_path = join_path(vfs_dir, &cleaned_name);
 
         match entry.kind {
@@ -489,17 +487,23 @@ fn collect_hfsplus_directory<R: Read + Seek>(
                     extents,
                     volume_name,
                     entry.cnid,
-                    &raw_path,
                     &vfs_path,
                     dirs,
                     files,
                 )?;
             }
             hfsplus::EntryKind::File | hfsplus::EntryKind::Symlink => {
-                let lookup_path = format!("/{raw_path}");
-                let (record, _) =
-                    hfsplus::catalog::resolve_path(reader, volume, catalog, &lookup_path)
-                        .map_err(|e| format!("failed to resolve HFS+ file {vfs_path}: {e}"))?;
+                // Look the file up by its parent and name: a path would split
+                // a name that contains a slash.
+                let record = hfsplus::catalog::lookup_catalog(
+                    reader,
+                    volume,
+                    catalog,
+                    parent_cnid,
+                    &entry.name,
+                )
+                .map_err(|e| format!("failed to look up HFS+ file {vfs_path}: {e}"))?
+                .ok_or_else(|| format!("HFS+ file {vfs_path} is missing from the catalog"))?;
                 let hfsplus::catalog::CatalogRecord::File(file) = record else {
                     continue;
                 };
@@ -800,11 +804,19 @@ fn prefixed_path(volume_name: &str, rel_path: &str) -> String {
     }
 }
 
+/// A volume name is given to applications as it is, so a slash in one is
+/// replaced instead of encoded.
+fn clean_volume_name(raw: &str) -> Option<String> {
+    clean_component(&raw.replace('/', "_"))
+}
+
+/// One file or folder name as a VFS key component.
 fn clean_component(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .map(|ch| match ch {
-            '/' | ':' | '\\' => '_',
+            '/' => VFS_HFS_LITERAL_SLASH,
+            ':' | '\\' => '_',
             ch if ch.is_control() => '_',
             ch => ch,
         })
@@ -1135,6 +1147,20 @@ mod tests {
         }
         assert_eq!(clean_component(" : "), Some(" _ ".to_string()));
         assert_eq!(clean_component(".."), None);
+    }
+
+    #[test]
+    fn keeps_a_literal_slash_in_hfsplus_names() {
+        let mut builder = hfsplus::testutil::HfsPlusImageBuilder::new();
+        builder.add_file("Read/Me", b"slash", 0o100644);
+        let image = extract_dc42_or_hfs(&builder.build())
+            .expect("HFS+ extraction should succeed")
+            .expect("HFS+ signature should be detected");
+
+        let path = format!("HFS+ Disk Image/Read{VFS_HFS_LITERAL_SLASH}Me");
+        let file = image.files.iter().find(|file| file.path == path);
+        assert_eq!(file.expect("the name should stay whole").data, b"slash");
+        assert_eq!(image.dirs, vec!["HFS+ Disk Image".to_string()]);
     }
 
     #[test]

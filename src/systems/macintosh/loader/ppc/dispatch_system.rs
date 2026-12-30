@@ -62,12 +62,18 @@ pub enum PpcSystemCompatibilityOperation {
     GetSysDirection,
     HiliteText,
     IuCompString,
+    IuDateStringC,
+    IuDatePStringC,
     IuDateString,
     IuDatePString,
     IuLDateString,
+    IuLDateStringC,
+    IuTimeStringC,
+    IuTimePStringC,
     IuTimeString,
     IuTimePString,
     IuLTimeString,
+    IuLTimeStringC,
     IuEqualString,
     InitCrm,
     InitCtbUtilities,
@@ -812,9 +818,15 @@ pub(crate) fn ppc_dispatch_system_compatibility(
             };
             PpcImportAction::Return(ppc_i16_result(result))
         }
-        PpcSystemCompatibilityOperation::IuDateString
+        PpcSystemCompatibilityOperation::IuDateStringC
+        | PpcSystemCompatibilityOperation::IuDatePStringC
+        | PpcSystemCompatibilityOperation::IuDateString
         | PpcSystemCompatibilityOperation::IuDatePString => {
-            let intl_handle = if operation == PpcSystemCompatibilityOperation::IuDatePString {
+            let intl_handle = if matches!(
+                operation,
+                PpcSystemCompatibilityOperation::IuDatePString
+                    | PpcSystemCompatibilityOperation::IuDatePStringC
+            ) {
                 cpu.gpr[6]
             } else {
                 0
@@ -825,12 +837,23 @@ pub(crate) fn ppc_dispatch_system_compatibility(
                 cpu.gpr[4] as i16,
                 cpu.gpr[5],
                 intl_handle,
+                matches!(
+                    operation,
+                    PpcSystemCompatibilityOperation::IuDateStringC
+                        | PpcSystemCompatibilityOperation::IuDatePStringC
+                ),
             );
             PpcImportAction::ReturnPreserve
         }
-        PpcSystemCompatibilityOperation::IuTimeString
+        PpcSystemCompatibilityOperation::IuTimeStringC
+        | PpcSystemCompatibilityOperation::IuTimePStringC
+        | PpcSystemCompatibilityOperation::IuTimeString
         | PpcSystemCompatibilityOperation::IuTimePString => {
-            let intl_handle = if operation == PpcSystemCompatibilityOperation::IuTimePString {
+            let intl_handle = if matches!(
+                operation,
+                PpcSystemCompatibilityOperation::IuTimePString
+                    | PpcSystemCompatibilityOperation::IuTimePStringC
+            ) {
                 cpu.gpr[6]
             } else {
                 0
@@ -841,10 +864,16 @@ pub(crate) fn ppc_dispatch_system_compatibility(
                 cpu.gpr[4] != 0,
                 cpu.gpr[5],
                 intl_handle,
+                matches!(
+                    operation,
+                    PpcSystemCompatibilityOperation::IuTimeStringC
+                        | PpcSystemCompatibilityOperation::IuTimePStringC
+                ),
             );
             PpcImportAction::ReturnPreserve
         }
-        PpcSystemCompatibilityOperation::IuLDateString => {
+        PpcSystemCompatibilityOperation::IuLDateString
+        | PpcSystemCompatibilityOperation::IuLDateStringC => {
             let intl_handle = cpu.gpr[6];
             crate::date_format::ppc_write_long_date_string(
                 memory,
@@ -852,10 +881,12 @@ pub(crate) fn ppc_dispatch_system_compatibility(
                 cpu.gpr[4] as i16,
                 cpu.gpr[5],
                 intl_handle,
+                matches!(operation, PpcSystemCompatibilityOperation::IuLDateStringC),
             );
             PpcImportAction::ReturnPreserve
         }
-        PpcSystemCompatibilityOperation::IuLTimeString => {
+        PpcSystemCompatibilityOperation::IuLTimeString
+        | PpcSystemCompatibilityOperation::IuLTimeStringC => {
             let intl_handle = cpu.gpr[6];
             crate::date_format::ppc_write_long_time_string(
                 memory,
@@ -863,6 +894,7 @@ pub(crate) fn ppc_dispatch_system_compatibility(
                 cpu.gpr[4] != 0,
                 cpu.gpr[5],
                 intl_handle,
+                matches!(operation, PpcSystemCompatibilityOperation::IuLTimeStringC),
             );
             PpcImportAction::ReturnPreserve
         }

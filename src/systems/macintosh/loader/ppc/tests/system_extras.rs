@@ -913,3 +913,47 @@ fn lm_get_main_device_returns_the_main_screen_gdevice() {
         assert_eq!(loaded.cpu.gpr[3], PPC_MAIN_GDEVICE, "{name}");
     }
 }
+
+#[test]
+fn low_memory_set_the_menu_updates_only_the_signed_menu_word() {
+    use crate::memory::globals::addr;
+    let mut loaded = loaded_with(b"LMGetTheMenu");
+    let setter = dispatcher_target_for_import("InterfaceLib", "LMSetTheMenu");
+    assert_ne!(setter, PpcImportDispatcherTarget::Unsupported);
+    let getter = dispatcher_target_for_import("InterfaceLib", "LMGetTheMenu");
+    loaded
+        .memory
+        .write_u32_be(addr::THE_MENU, 0x002a_cafe)
+        .unwrap();
+    for id in [-913_i16, 73, 0] {
+        loaded.cpu.gpr[3] = id as u32;
+        run_test_import(&mut loaded, setter.clone());
+        assert_eq!(loaded.memory.read_u16_be(addr::THE_MENU), Some(id as u16));
+        assert_eq!(loaded.memory.read_u16_be(addr::THE_MENU + 2), Some(0xcafe));
+        loaded.cpu.gpr[3] = 99;
+        run_test_import(&mut loaded, getter.clone());
+        assert_eq!(loaded.cpu.gpr[3], id as u32);
+    }
+}
+
+#[test]
+fn screen_queries_read_distinct_main_device_and_list_globals() {
+    let main = 0x0021_4000;
+    let first = 0x0021_5000;
+    for (symbol, expected) in [
+        ("LMGetMainDevice", main),
+        ("GetMainDevice", main),
+        ("GetDeviceList", first),
+    ] {
+        let mut app = loaded_with(symbol.as_bytes());
+        let initial_main = app.memory.read_u32_be(0x08a4);
+        let initial_list = app.memory.read_u32_be(0x08a8);
+        app.memory.write_u32_be(0x08a4, main).unwrap();
+        app.memory.write_u32_be(0x08a8, first).unwrap();
+        let result = app.run_with_hle_imports(64);
+        assert_eq!(result.handled_import_count, 1, "{symbol}");
+        assert_eq!(app.cpu.gpr[3], expected, "{symbol}");
+        assert_eq!(initial_main, Some(PPC_MAIN_GDEVICE));
+        assert_eq!(initial_list, Some(PPC_MAIN_GDEVICE));
+    }
+}

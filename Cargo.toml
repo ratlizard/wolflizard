@@ -1,6 +1,6 @@
 [package]
 name = "systemless"
-version = "0.149.0"
+version = "0.150.0"
 edition = "2021"
 rust-version = "1.93"
 # Emulator code is GPL-3.0-or-later.
@@ -106,6 +106,8 @@ wgpu-compute = ["dep:wgpu", "dep:futures-channel"]
 jit = ["m68k/jit", "ppc/jit"]
 # Opt-in WebAssembly region JIT for 68K apps in browser workers.
 m68k-jit-wasm = ["m68k/jit-wasm"]
+# Opt-in WebAssembly region JIT for PowerPC apps in browser workers.
+ppc-jit-wasm = ["ppc/jit-wasm"]
 # Exposes `scripted_traces`, deterministic trap-replay test scaffolding.
 # Off by default so it stays out of the published public API and docs.
 test-support = ["wgpu?/counters"]

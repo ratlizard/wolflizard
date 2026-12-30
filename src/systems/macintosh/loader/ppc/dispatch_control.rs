@@ -5530,6 +5530,7 @@ fn ppc_draw_control_with_pen_normal(
                     owner,
                     ppc_theme_rgb(palette.frame_dark),
                     None,
+                    None,
                 );
                 slot.finish_rounded_control(detail, |address| memory.read_u8(address).unwrap_or(0));
                 framed
@@ -5623,6 +5624,7 @@ fn ppc_draw_control_with_pen_normal(
                     ppc_theme_rgb(palette.window_background),
                     None,
                     false,
+                    None,
                 );
                 wrote |= ppc_draw_oval_bounds(
                     memory,
@@ -5632,6 +5634,7 @@ fn ppc_draw_control_with_pen_normal(
                     ppc_theme_rgb(palette.frame_dark),
                     None,
                     true,
+                    None,
                 );
                 if memory
                     .read_u16_be(control + PPC_CONTROL_VALUE_OFFSET)
@@ -5652,6 +5655,7 @@ fn ppc_draw_control_with_pen_normal(
                         ppc_theme_rgb(palette.frame_dark),
                         None,
                         false,
+                        None,
                     );
                 }
                 wrote
@@ -5953,8 +5957,6 @@ fn ppc_draw_control_with_pen_normal(
                 owner,
                 ppc_theme_rgb(palette.frame_dark),
                 None,
-                (PPC_RGB_WHITE, None),
-                &[0xff; 8],
             ),
         }
     };

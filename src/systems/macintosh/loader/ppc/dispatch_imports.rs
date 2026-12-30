@@ -654,6 +654,7 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::EmptyHandle | PpcImportDispatcherTarget::ReallocateHandle
         | PpcImportDispatcherTarget::GetHandleSize | PpcImportDispatcherTarget::SetHandleSize
         | PpcImportDispatcherTarget::HLock | PpcImportDispatcherTarget::HLockHi
+        | PpcImportDispatcherTarget::HSetRBit | PpcImportDispatcherTarget::HClrRBit
         | PpcImportDispatcherTarget::HGetState | PpcImportDispatcherTarget::HSetState
         | PpcImportDispatcherTarget::HUnlock | PpcImportDispatcherTarget::MoveHHi
         | PpcImportDispatcherTarget::HNoPurge | PpcImportDispatcherTarget::HPurge
@@ -1171,7 +1172,9 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::HOpen | PpcImportDispatcherTarget::PBOpen
         | PpcImportDispatcherTarget::PBHOpenDF | PpcImportDispatcherTarget::PBHOpenDeny
         | PpcImportDispatcherTarget::LMGetCurMap | PpcImportDispatcherTarget::LMSetCurMap
-        | PpcImportDispatcherTarget::LMSetResErr | PpcImportDispatcherTarget::CurResFile
+        | PpcImportDispatcherTarget::LMSetResErr
+        | PpcImportDispatcherTarget::InitResources
+        | PpcImportDispatcherTarget::CurResFile
         | PpcImportDispatcherTarget::UseResFile | PpcImportDispatcherTarget::OpenResFile
         | PpcImportDispatcherTarget::OpenResFileCString | PpcImportDispatcherTarget::OpenRFPerm
         | PpcImportDispatcherTarget::HOpenResFile | PpcImportDispatcherTarget::ResError
@@ -1319,6 +1322,7 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::OpColor | PpcImportDispatcherTarget::HiliteColor
         | PpcImportDispatcherTarget::PmForeColor | PpcImportDispatcherTarget::PmBackColor
         | PpcImportDispatcherTarget::Color2Index | PpcImportDispatcherTarget::Index2Color
+        | PpcImportDispatcherTarget::CMY2RGB | PpcImportDispatcherTarget::RGB2CMY
         | PpcImportDispatcherTarget::HSL2RGB | PpcImportDispatcherTarget::RGB2HSL
         | PpcImportDispatcherTarget::RGB2HSV | PpcImportDispatcherTarget::HSV2RGB
         | PpcImportDispatcherTarget::SetRect | PpcImportDispatcherTarget::Pt2Rect
@@ -1991,6 +1995,7 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::AERemoveEventHandler
         | PpcImportDispatcherTarget::AEGetEventHandler
         | PpcImportDispatcherTarget::AEInstallSpecialHandler
+        | PpcImportDispatcherTarget::AERemoveSpecialHandler
         | PpcImportDispatcherTarget::AEProcessAppleEvent
         | PpcImportDispatcherTarget::AESetInteractionAllowed
         | PpcImportDispatcherTarget::AEGetInteractionAllowed
@@ -2091,7 +2096,7 @@ pub(crate) fn dispatch_supported_import(
         | PpcImportDispatcherTarget::SetQDGlobalsRandomSeed
         | PpcImportDispatcherTarget::GetQDGlobalsRandomSeed | PpcImportDispatcherTarget::BitAnd
         | PpcImportDispatcherTarget::BitOr | PpcImportDispatcherTarget::BitShift
-        | PpcImportDispatcherTarget::BitTst
+        | PpcImportDispatcherTarget::BitXor | PpcImportDispatcherTarget::BitTst
         | PpcImportDispatcherTarget::IUEqualPString => {
             dispatch_toolbox::dispatch_toolbox_import(dispatch_toolbox::PpcToolboxDispatchContext {
                 binding,

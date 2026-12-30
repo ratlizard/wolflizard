@@ -126,6 +126,10 @@ pub(crate) fn system_control_glyph(
     static TAB_INK: LazyLock<[u8; 90]> = LazyLock::new(|| {
         rows(10, [0, 3, 3, 0x13, 0x3fb, 0x3ff, 0x13, 3, 3])
     });
+    const CHEVRON: Glyph = Glyph { width: 7, height: 5, origin_x: 2, ..NINE_WIDE };
+    static CHEVRON_INK: LazyLock<[u8; 35]> = LazyLock::new(|| {
+        rows(7, [0x08, 0x1c, 0x36, 0x77, 0x22])
+    });
     static CIRCULAR_INK: LazyLock<[u8; 81]> = LazyLock::new(|| {
         rows(9, [0x1ec, 0x1c2, 0x1e1, 0x171, 0x021, 0x101, 0x101, 0x082, 0x07c])
     });
@@ -181,7 +185,8 @@ pub(crate) fn system_control_glyph(
         '\x19' => Some((&UP, &UP_INK[..])),
         '\x1a' => Some((&TEN_WIDE, &RIGHT[..])),
         '\u{2}' => Some((&TEN_WIDE, &TAB_INK[..])),
-        '\u{6}' => Some((&NINE_WIDE, &CIRCULAR_INK[..])),
+        '\u{6}' => Some((&CHEVRON, &CHEVRON_INK[..])),
+        '\x1b' => Some((&NINE_WIDE, &CIRCULAR_INK[..])),
         '\u{7}' => Some((&WIDE_ARROW, &OPTION_INK[..])),
         '\u{e}' | '\u{f}' => Some((&HOME, &MISSING_INK[..])),
         '\u{5}' => Some((&WIDE_ARROW, &HELP[..])),
@@ -343,7 +348,7 @@ pub fn styled_face(font_id: i16, size: i16, style: u8) -> (i16, u8) {
 /// Whether `font_id` at `size` is drawn with a bundled face: no
 /// `SYSTEMLESS_ORIGINAL_FONTS_DIR` strike for it at that size, no guest
 /// FONT/NFNT strike at that size and no guest outline font for the family.
-fn bundled_face_in_use(font_id: i16, size: i16) -> bool {
+pub(crate) fn bundled_face_in_use(font_id: i16, size: i16) -> bool {
     get_override_font_face(font_id, size).is_none()
         && !RESOURCE_FACES
             .lock()
@@ -1016,11 +1021,22 @@ mod tests {
     }
 
     #[test]
+    fn chicago_control_f_draws_a_chevron_with_escapes_advance() {
+        // Mac OS 8.1 ModalDialog, Chicago 12. Both cells are 11 pixels wide.
+        for size in [0, 12] {
+            let (glyph, ink) = crate::quickdraw::text::get_glyph(0, size, '\x06').unwrap();
+            assert_eq!((glyph.width, glyph.height, glyph.origin_x, glyph.origin_y), (7, 5, 2, -9));
+            assert_eq!(glyph.advance, 11);
+            assert_eq!(ink, rows::<35>(7, [8, 28, 54, 119, 34]));
+        }
+    }
+
+    #[test]
     fn chicago_control_letters_preserve_symbol_spacing_and_ink() {
-        // Mac OS 8.1 Backgammon field, Control-B/F/G/N/O after "abc".
+        // Mac OS 8.1 Backgammon field, Control-B/Escape/G/N/O after "abc".
         let mut advance = 0;
         for (ch, width, middle) in [
-            ('\x02', 10, 0x3fb), ('\x06', 9, 0x021), ('\x07', 12, 0x060),
+            ('\x02', 10, 0x3fb), ('\x1b', 9, 0x021), ('\x07', 12, 0x060),
             ('\x0e', 4, 0x9), ('\x0f', 4, 0x9),
         ] {
             let (glyph, ink) = crate::quickdraw::text::get_glyph(0, 12, ch).unwrap();
@@ -1061,7 +1077,8 @@ mod tests {
             (a.0.width, a.0.height, a.0.advance) == (b.0.width, b.0.height, b.0.advance)
         };
         let check = |font_id, size| {
-            let missing = get_glyph(font_id, size, '\x1b').unwrap();
+            // Chicago 12 has a glyph for Escape, so a code that no font here has.
+            let missing = get_glyph(font_id, size, '\x1c').unwrap();
             for ch in ['\u{2318}', '\u{2713}', '\x11', '\x12'] {
                 let symbol = get_glyph(font_id, size, ch).unwrap();
                 assert!(!same(symbol, missing), "{font_id} at {size}: {ch:?}");

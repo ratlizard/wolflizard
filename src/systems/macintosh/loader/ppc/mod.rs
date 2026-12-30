@@ -85,7 +85,7 @@ use crate::quickdraw::fonts::{
     get_font_face_scaled, FONT_APPLICATION,
 };
 use crate::quickdraw::text::{
-    get_font_metrics, get_glyph, get_glyph_italic, get_underline_thickness, QuickDrawTextStyle,
+    get_font_metrics, get_glyph_italic, get_underline_thickness, QuickDrawTextStyle,
 };
 use crate::thread_manager::{RetiredThreadStorageEdge, ThreadManager};
 use crate::trap::extended80::Extended80;
@@ -217,6 +217,8 @@ pub use dispatch_system::PpcSystemCompatibilityOperation;
 pub(super) use dispatch_window::*;
 mod pef_dump;
 mod theme;
+#[cfg(feature = "ppc-jit-wasm")]
+pub mod wasm_jit;
 use dispatch_time::ppc_sync_vbl_task_links;
 #[cfg(test)]
 pub(crate) use dispatch_time::{

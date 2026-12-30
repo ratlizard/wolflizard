@@ -1978,6 +1978,7 @@ fn ppc_dispatch_dialog_compatibility(
                         modifiers: event.modifiers,
                     },
                     tick_count,
+                    false,
                     previous_selection,
                 );
                 if edit != Ok(true) {
@@ -6796,13 +6797,13 @@ fn ppc_read_event_record(memory: &mut PpcSectionMem, event_ptr: u32) -> Option<P
 }
 
 /// Whether a dialog's active editText item takes `character` as text or as
-/// an editing key. Return, Enter, Escape and Tab are handled before the
-/// item sees them. Mac OS 8.1 displays 0x10 (Control-P or an unhandled
-/// function key) as a down arrow. Null is ignored.
+/// an editing key. Return, Enter and Tab are handled separately. On Mac OS
+/// 8.1, Escape inserts its glyph if the modal filter found no Cancel item.
+/// ModalDialog filters function-key characters before editing.
 const fn ppc_dialog_edit_takes_character(character: u8) -> bool {
     matches!(
         character,
-        0x01..=0x02 | 0x04..=0x08 | 0x0a..=0x0c | 0x0e..=0x1a | 0x1c..=0xff
+        0x01..=0x02 | 0x04..=0x08 | 0x0a..=0x0c | 0x0e..=0xff
     )
 }
 
@@ -6836,6 +6837,7 @@ fn ppc_dialog_edit_key(
     items: &[PpcDialogItemView],
     event: &PpcQueuedEvent,
     tick_count: u32,
+    modal: bool,
     previous_selection: Option<(u32, u16, u16)>,
 ) -> Result<bool, i16> {
     let mut handled_edit_event = false;
@@ -6843,6 +6845,11 @@ fn ppc_dialog_edit_key(
     let shift = event.modifiers & 0x0200 != 0;
     let character = event.message as u8;
     let command = event.modifiers & crate::dialog_manager::MODIFIER_CMD_KEY != 0;
+    // Mac OS 8.1 ModalDialog ignores the function-key character even
+    // when produced by Control-P. Leave DialogSelect and stored text alone.
+    if modal && character == 0x10 {
+        return Ok(false);
+    }
     // In Mac OS 8.1 dialogs, Help and Control-E toggle Balloon Help
     // without replacing the selection. Ignore auto-key repeats.
     if character == 0x05 && !command {
@@ -6909,7 +6916,10 @@ fn ppc_dialog_edit_key(
         let te_handle = memory
             .read_u32_be(dialog + DIALOG_TEXT_HANDLE_OFFSET)
             .unwrap_or(0);
-        if command && character.eq_ignore_ascii_case(&b'a') {
+        // Mac OS 8.1 ModalDialog leaves Command-A to the application's filter.
+        // Preserve DialogSelect's modeless shortcut.
+        let select_all = !modal && command && character.eq_ignore_ascii_case(&b'a');
+        if select_all {
             if let Some(te_ptr) = ppc_te_record_ptr(memory, te_handle) {
                 let length = memory
                     .read_u16_be(te_ptr + PPC_TE_LENGTH_OFFSET)
@@ -6988,16 +6998,19 @@ fn ppc_dialog_edit_key(
             let mut allocator = PpcProcessAllocatorView {
                 memory_manager: process_memory_manager,
             };
-            result = ppc_te_key(
-                Some(&mut allocator),
-                memory,
-                heap_cursor,
-                heap_limit,
-                last_mem_error,
-                handles,
-                te_handle,
-                character,
-            );
+            // Mac OS 8.1 ModalDialog inserts a literal Forward Delete
+            // glyph. Keep TEKey's forward deletion for modeless fields.
+            result = if modal && character == 0x7f {
+                ppc_te_replace_selection(
+                    Some(&mut allocator), memory, heap_cursor, heap_limit,
+                    last_mem_error, handles, te_handle, &[character],
+                )
+            } else {
+                ppc_te_key(
+                    Some(&mut allocator), memory, heap_cursor, heap_limit,
+                    last_mem_error, handles, te_handle, character,
+                )
+            };
             *last_mem_error = result;
             handled_edit_event = result == PPC_NO_ERR;
         }
@@ -7008,11 +7021,16 @@ fn ppc_dialog_edit_key(
                 let _ = memory.write_u16_be(te_ptr + PPC_TE_CARET_STATE_OFFSET, state);
                 // Committing text already clears clickTime. Selection-only
                 // actions keep the original double-click deadline.
-                let focus = startup.modal_shift_selection
-                    .filter(|(handle, _, _)| *handle == te_handle)
-                    .map(|(_, _, focus)| focus)
-                    .or_else(|| memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET))
-                    .unwrap_or(0);
+                // Mac OS 8.1 reveals the beginning of an overflowing field on Select All.
+                let focus = if select_all {
+                    0
+                } else {
+                    startup.modal_shift_selection
+                        .filter(|(handle, _, _)| *handle == te_handle)
+                        .map(|(_, _, focus)| focus)
+                        .or_else(|| memory.read_u16_be(te_ptr + PPC_TE_SEL_END_OFFSET))
+                        .unwrap_or(0)
+                };
                 let index = memory.read_u16_be(dialog + DIALOG_EDIT_FIELD_OFFSET).unwrap_or(0);
                 let reflow = ppc_with_dialog_edit_style(
                     window_list, memory, handles, vfs_resources, dialog, usize::from(index),
@@ -7183,9 +7201,9 @@ pub(super) fn ppc_modal_dialog(
     if event.is_none() {
         // TEClick tracks a held press synchronously. Keep the original
         // insertion point fixed even when the pointer crosses it.
-        if let Some(drag) = startup.modal_edit_drag.take() {
+        if let Some(mut drag) = startup.modal_edit_drag.take() {
             let ModalEditDrag {
-                dialog: owner, item: index, handle, anchor: (start, end), extend,
+                dialog: owner, item: index, handle, anchor: (start, end), extend, ..
             } = drag;
             if owner == dialog && index < items.len()
                 && memory.read_u32_be(dialog + DIALOG_TEXT_HANDLE_OFFSET) == Some(handle)
@@ -7196,20 +7214,25 @@ pub(super) fn ppc_modal_dialog(
                     |memory, _| {
                         let ptr = ppc_te_record_ptr(memory, handle)?;
                         let mut h = tracking.mouse_h.saturating_sub(bounds.1);
-                        // A horizontally scrolling field has an unbounded destination.
-                        // Probe a line height past the edge on each tracking pass so
-                        // even a pointer just outside the edge advances the selection.
+                        // ModalDialog can poll repeatedly within one tick. Match
+                        // the 68K approximation of Mac OS 8.1 edge scrolling.
                         let mut scroll = false;
+                        let previous = drag.last_scroll_tick.take();
                         if let Some((_, _, _, i16::MAX)) = ppc_read_rect(memory, ptr + PPC_TE_DEST_RECT_OFFSET) {
                             let (_, left, _, right) = ppc_read_rect(memory, ptr + PPC_TE_VIEW_RECT_OFFSET)?;
                             if h < left || h >= right {
-                                let (_, _, height, _) = ppc_te_metrics(memory, ptr);
-                                scroll = true;
-                                h = if h < left {
-                                    left.saturating_sub(height)
+                                if previous.is_some_and(|last| tick_count.wrapping_sub(last) < 5) {
+                                    drag.last_scroll_tick = previous;
+                                    h = h.clamp(left, right);
                                 } else {
-                                    right.saturating_add(height)
-                                };
+                                    let (_, _, height, _) = ppc_te_metrics(memory, ptr);
+                                    scroll = true;
+                                    h = if h < left {
+                                        left.saturating_sub(height)
+                                    } else {
+                                        right.saturating_add(height)
+                                    };
+                                }
                             }
                         }
                         // Mac OS 8.1 tracks a drag outside a single-line editText
@@ -7276,6 +7299,9 @@ pub(super) fn ppc_modal_dialog(
                             ppc_scroll_dialog_line(memory, handles, handle, ptr, offset as u16);
                             before != ppc_read_rect(memory, dest)
                         };
+                        if scrolled && v >= top && v < bottom {
+                            drag.last_scroll_tick = Some(tick_count);
+                        }
                         if (memory.read_u16_be(start_ptr)?, memory.read_u16_be(end_ptr)?) == range {
                             return Some(scrolled);
                         }
@@ -7524,6 +7550,7 @@ pub(super) fn ppc_modal_dialog(
                     if let Some(anchor) = anchor {
                         startup.modal_edit_drag = Some(ModalEditDrag {
                             dialog, item: item_index, handle: te_handle, anchor,
+                            last_scroll_tick: None,
                             extend: event.modifiers & 0x0200 != 0,
                         });
                     }
@@ -7739,6 +7766,7 @@ pub(super) fn ppc_modal_dialog(
                     &items,
                     event,
                     tick_count,
+                    true,
                     previous_selection,
                 )
                 .unwrap_or(false);

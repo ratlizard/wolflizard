@@ -55,6 +55,8 @@ pub enum PpcImportDispatcherTarget {
     HLock,
     HLockHi,
     HGetState,
+    HSetRBit,
+    HClrRBit,
     HSetState,
     HUnlock,
     MoveHHi,
@@ -80,6 +82,7 @@ pub enum PpcImportDispatcherTarget {
     PurgeMem,
     PurgeMemSys,
     MemError,
+    InitResources,
     CurResFile,
     LMGetCurMap,
     LMSetCurMap,
@@ -206,6 +209,8 @@ pub enum PpcImportDispatcherTarget {
     PmBackColor,
     Color2Index,
     Index2Color,
+    CMY2RGB,
+    RGB2CMY,
     RGB2HSL,
     HSL2RGB,
     RGB2HSV,
@@ -833,6 +838,7 @@ pub enum PpcImportDispatcherTarget {
     AERemoveEventHandler,
     AEGetEventHandler,
     AEInstallSpecialHandler,
+    AERemoveSpecialHandler,
     AEProcessAppleEvent,
     LNew,
     LDispose,
@@ -1003,6 +1009,7 @@ pub enum PpcImportDispatcherTarget {
     GetQDGlobalsRandomSeed,
     BitAnd,
     BitOr,
+    BitXor,
     BitShift,
     BitTst,
     StdMemset,
@@ -1818,14 +1825,24 @@ pub(crate) fn dispatcher_target_for_import(
         ("OpenGLMemory", "glmFree") => PpcImportDispatcherTarget::GlmFree,
         ("OpenGLMemory", "glmPageFreeAll") => PpcImportDispatcherTarget::GlmPageFreeAll,
         ("OpenGLMemory", "glmGetError") => PpcImportDispatcherTarget::GlmGetError,
-        ("InterfaceLib", "_MPIsFullyInitialized" | "MPProcessors") => {
+        ("InterfaceLib" | "MPLibrary", "_MPIsFullyInitialized" | "MPProcessors") => {
             PpcImportDispatcherTarget::ReturnOne
         }
-        ("InterfaceLib" | "MultiprocessingLib", "MPYield") => PpcImportDispatcherTarget::MpYield,
-        ("InterfaceLib", "MPCreateSemaphore") => PpcImportDispatcherTarget::MpCreateSemaphore,
-        ("InterfaceLib", "MPDeleteSemaphore") => PpcImportDispatcherTarget::MpDeleteSemaphore,
-        ("InterfaceLib", "MPSignalSemaphore") => PpcImportDispatcherTarget::MpSignalSemaphore,
-        ("InterfaceLib", "MPWaitOnSemaphore") => PpcImportDispatcherTarget::MpWaitOnSemaphore,
+        ("InterfaceLib" | "MPLibrary" | "MultiprocessingLib", "MPYield") => {
+            PpcImportDispatcherTarget::MpYield
+        }
+        ("InterfaceLib" | "MPLibrary", "MPCreateSemaphore") => {
+            PpcImportDispatcherTarget::MpCreateSemaphore
+        }
+        ("InterfaceLib" | "MPLibrary", "MPDeleteSemaphore") => {
+            PpcImportDispatcherTarget::MpDeleteSemaphore
+        }
+        ("InterfaceLib" | "MPLibrary", "MPSignalSemaphore") => {
+            PpcImportDispatcherTarget::MpSignalSemaphore
+        }
+        ("InterfaceLib" | "MPLibrary", "MPWaitOnSemaphore") => {
+            PpcImportDispatcherTarget::MpWaitOnSemaphore
+        }
         ("DragLib" | "InterfaceLib", "GetDragItemReferenceNumber") => PpcImportDispatcherTarget::Drag(PpcDragOperation::GetItemReference),
         ("DragLib" | "InterfaceLib", "GetDragItemBounds") => PpcImportDispatcherTarget::Drag(PpcDragOperation::GetItemBounds),
         ("DragLib" | "InterfaceLib", "SetDragItemBounds") => PpcImportDispatcherTarget::Drag(PpcDragOperation::SetItemBounds),
@@ -2997,6 +3014,9 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "AEInstallSpecialHandler") => {
             PpcImportDispatcherTarget::AEInstallSpecialHandler
         }
+        ("InterfaceLib", "AERemoveSpecialHandler") => {
+            PpcImportDispatcherTarget::AERemoveSpecialHandler
+        }
         ("InterfaceLib", "AEInstallEventHandler") => {
             PpcImportDispatcherTarget::AEInstallEventHandler
         }
@@ -3248,7 +3268,7 @@ pub(crate) fn dispatcher_target_for_import(
         | ("InterfaceLib", "BlockMoveData")
         | ("InterfaceLib", "BlockMoveUncached")
         | ("InterfaceLib", "BlockMoveDataUncached") => PpcImportDispatcherTarget::BlockMove,
-        ("InterfaceLib", "BlockZero") => PpcImportDispatcherTarget::BlockZero,
+        ("InterfaceLib", "BlockZero" | "BlockZeroUncached") => PpcImportDispatcherTarget::BlockZero,
         ("InterfaceLib", "PtrToHand") => PpcImportDispatcherTarget::PtrToHand,
         ("InterfaceLib", "PtrToXHand") => PpcImportDispatcherTarget::PtrToXHand,
         ("InterfaceLib", "HandToHand") => PpcImportDispatcherTarget::HandToHand,
@@ -3259,6 +3279,8 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "HLock") => PpcImportDispatcherTarget::HLock,
         ("InterfaceLib", "HLockHi") => PpcImportDispatcherTarget::HLockHi,
         ("InterfaceLib", "HGetState") => PpcImportDispatcherTarget::HGetState,
+        ("InterfaceLib", "HSetRBit") => PpcImportDispatcherTarget::HSetRBit,
+        ("InterfaceLib", "HClrRBit") => PpcImportDispatcherTarget::HClrRBit,
         ("InterfaceLib", "HSetState") => PpcImportDispatcherTarget::HSetState,
         ("InterfaceLib", "HUnlock") => PpcImportDispatcherTarget::HUnlock,
         ("InterfaceLib", "MoveHHi") => PpcImportDispatcherTarget::MoveHHi,
@@ -3295,6 +3317,7 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "TempMaxMem") => PpcImportDispatcherTarget::TempMaxMem,
         ("InterfaceLib", "TempTopMem") => PpcImportDispatcherTarget::TempTopMem,
         ("InterfaceLib", "MemError" | "LMGetMemErr") => PpcImportDispatcherTarget::MemError,
+        ("InterfaceLib", "InitResources") => PpcImportDispatcherTarget::InitResources,
         ("InterfaceLib", "CurResFile") => PpcImportDispatcherTarget::CurResFile,
         ("InterfaceLib", "LMGetCurMap") => PpcImportDispatcherTarget::LMGetCurMap,
         ("InterfaceLib", "LMSetCurMap") => PpcImportDispatcherTarget::LMSetCurMap,
@@ -3483,6 +3506,8 @@ pub(crate) fn dispatcher_target_for_import(
         ("InterfaceLib", "PmBackColor") => PpcImportDispatcherTarget::PmBackColor,
         ("InterfaceLib", "Color2Index") => PpcImportDispatcherTarget::Color2Index,
         ("InterfaceLib", "Index2Color") => PpcImportDispatcherTarget::Index2Color,
+        ("InterfaceLib", "CMY2RGB") => PpcImportDispatcherTarget::CMY2RGB,
+        ("InterfaceLib", "RGB2CMY") => PpcImportDispatcherTarget::RGB2CMY,
         ("InterfaceLib", "RGB2HSL") => PpcImportDispatcherTarget::RGB2HSL,
         ("InterfaceLib", "HSL2RGB") => PpcImportDispatcherTarget::HSL2RGB,
         ("InterfaceLib", "RGB2HSV") => PpcImportDispatcherTarget::RGB2HSV,
@@ -4455,6 +4480,9 @@ pub(crate) fn dispatcher_target_for_import(
         }
         ("InterfaceLib", "LMGetGZRootHnd") => {
             PpcImportDispatcherTarget::LowMemoryAccessor(PpcLowMemoryAccessor::GetGzRootHnd)
+        }
+        ("InterfaceLib", "LMSetTheMenu") => {
+            PpcImportDispatcherTarget::LowMemoryAccessor(PpcLowMemoryAccessor::SetTheMenu)
         }
         ("InterfaceLib", "LMGetTheMenu") => {
             PpcImportDispatcherTarget::LowMemoryAccessor(PpcLowMemoryAccessor::GetTheMenu)
@@ -5578,6 +5606,7 @@ pub(crate) fn dispatcher_target_for_import(
         }
         ("InterfaceLib", "BitAnd") => PpcImportDispatcherTarget::BitAnd,
         ("InterfaceLib", "BitOr") => PpcImportDispatcherTarget::BitOr,
+        ("InterfaceLib", "BitXor") => PpcImportDispatcherTarget::BitXor,
         ("InterfaceLib", "BitShift") => PpcImportDispatcherTarget::BitShift,
         ("InterfaceLib", "BitTst") => PpcImportDispatcherTarget::BitTst,
         ("InterfaceLib" | "CarbonLib", "p2cstr" | "P2CStr") => PpcImportDispatcherTarget::P2CStr,
@@ -7224,11 +7253,17 @@ pub(crate) fn dispatcher_target_for_import(
                 PpcSystemCompatibilityOperation::IuClearCache,
             )
         }
+        ("InterfaceLib", "iuldatestring") => PpcImportDispatcherTarget::SystemCompatibility(
+            PpcSystemCompatibilityOperation::IuLDateStringC,
+        ),
         ("InterfaceLib" | "CarbonLib", "LongDateString" | "IULDateString") => {
             PpcImportDispatcherTarget::SystemCompatibility(
                 PpcSystemCompatibilityOperation::IuLDateString,
             )
         }
+        ("InterfaceLib", "iultimestring") => PpcImportDispatcherTarget::SystemCompatibility(
+            PpcSystemCompatibilityOperation::IuLTimeStringC,
+        ),
         ("InterfaceLib" | "CarbonLib", "LongTimeString" | "IULTimeString") => {
             PpcImportDispatcherTarget::SystemCompatibility(
                 PpcSystemCompatibilityOperation::IuLTimeString,
@@ -7244,6 +7279,8 @@ pub(crate) fn dispatcher_target_for_import(
                 PpcSystemCompatibilityOperation::IuDatePString,
             )
         }
+        ("InterfaceLib", "iudatestring") => PpcImportDispatcherTarget::SystemCompatibility(PpcSystemCompatibilityOperation::IuDateStringC),
+        ("InterfaceLib", "iudatepstring") => PpcImportDispatcherTarget::SystemCompatibility(PpcSystemCompatibilityOperation::IuDatePStringC),
         ("InterfaceLib" | "CarbonLib", "IUDateString") => {
             PpcImportDispatcherTarget::SystemCompatibility(
                 PpcSystemCompatibilityOperation::IuDateString,
@@ -7254,6 +7291,8 @@ pub(crate) fn dispatcher_target_for_import(
                 PpcSystemCompatibilityOperation::IuTimePString,
             )
         }
+        ("InterfaceLib", "iutimestring") => PpcImportDispatcherTarget::SystemCompatibility(PpcSystemCompatibilityOperation::IuTimeStringC),
+        ("InterfaceLib", "iutimepstring") => PpcImportDispatcherTarget::SystemCompatibility(PpcSystemCompatibilityOperation::IuTimePStringC),
         ("InterfaceLib" | "CarbonLib", "IUTimeString") => {
             PpcImportDispatcherTarget::SystemCompatibility(
                 PpcSystemCompatibilityOperation::IuTimeString,

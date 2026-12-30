@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::mac_roman::decode_mac_roman;
+use crate::systems::macintosh::file_manager::encode_hfs_component_for_vfs;
 
 const MDB_OFFSET: usize = 1024;
 const HFS_SIGNATURE: u16 = 0x4244;
@@ -39,6 +40,7 @@ struct Fork {
 
 #[derive(Debug)]
 pub(crate) struct HfsFileEntry {
+    /// Names joined as VFS components, so a literal slash in one is encoded.
     pub(crate) rel_path: PathBuf,
     pub(crate) file_type: [u8; 4],
     pub(crate) creator: [u8; 4],
@@ -183,7 +185,7 @@ impl<'a> HfsVolume<'a> {
                     )
                 })?;
                 let mut rel_path = parent.clone();
-                rel_path.push(file.name);
+                rel_path.push(encode_hfs_component_for_vfs(&file.name));
                 Ok(HfsFileEntry {
                     rel_path,
                     file_type: file.file_type,
@@ -561,7 +563,7 @@ fn reconstruct_dir_paths(dirs: &HashMap<u32, RawDir>) -> Result<HashMap<u32, Pat
             .cloned()
             .ok_or_else(|| "internal HFS path reconstruction error".to_string())?;
         while let Some((child_cnid, name)) = chain.pop() {
-            path.push(name);
+            path.push(encode_hfs_component_for_vfs(&name));
             paths.insert(child_cnid, path.clone());
         }
     }
@@ -799,6 +801,50 @@ pub(crate) mod tests {
         assert_eq!(extracted.finder_flags, 0x4000);
         assert_eq!(extracted.created_date, FIXTURE_CREATED_DATE);
         assert_eq!(extracted.modified_date, FIXTURE_MODIFIED_DATE);
+    }
+
+    #[test]
+    fn keeps_a_literal_slash_in_file_and_folder_names() {
+        let file = |parent, name: &[u8], cnid| {
+            let fork = [extent(2, 1), Extent::default(), Extent::default()];
+            file_record(
+                parent,
+                name,
+                cnid,
+                *b"MooV",
+                *b"TEST",
+                0,
+                5,
+                fork,
+                0,
+                Default::default(),
+            )
+        };
+        let records = vec![
+            dir_record(ROOT_PARENT_CNID, b"A/B", ROOT_CNID),
+            dir_record(ROOT_CNID, b"Sea/Sky", 10),
+            file(10, b"Gulls/Water", 20),
+            file(ROOT_CNID, b"/First", 21),
+        ];
+        let mut bytes = volume_fixture(records, Vec::new(), 8);
+        write_allocation_block(&mut bytes, 2, b"hello");
+        // The name in the master directory block: a Str27 at offset 36.
+        bytes[MDB_OFFSET + 36..MDB_OFFSET + 40].copy_from_slice(b"\x03A/B");
+
+        let image = super::super::extract_dc42_or_hfs(&bytes)
+            .expect("disk-image extraction should succeed")
+            .expect("classic HFS signature should be detected");
+
+        // Applications see the volume name as it is stored here.
+        assert_eq!(image.volume_name, "A_B");
+        assert_eq!(image.dirs, ["A_B", "A_B/Sea\u{f02f}Sky"]);
+        let mut paths: Vec<_> = image.files.iter().map(|file| file.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            ["A_B/Sea\u{f02f}Sky/Gulls\u{f02f}Water", "A_B/\u{f02f}First"]
+        );
+        assert!(image.files.iter().all(|file| file.data == b"hello"));
     }
 
     /// A classic HFS volume named "Test" holding the application `Whole`,

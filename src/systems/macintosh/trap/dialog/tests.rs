@@ -240,6 +240,36 @@
     }
 
     #[test]
+    fn disabled_edit_text_item_is_selectable_and_editable_in_modal_dialog() {
+        let (mut disp, _cpu, mut bus) = setup();
+        let dialog_ptr = bus.alloc(170);
+        bus.write_word(dialog_ptr + 164, 0xFFFF); // no editField selected yet
+        bus.write_word(dialog_ptr + 168, 1); // default OK button
+        let mut items = vec![
+            DialogItem {
+                item_type: 4,
+                text: "OK".to_string(),
+                ..Default::default()
+            },
+            DialogItem {
+                item_type: 16 | 128, // editText with itemDisable set
+                text: String::new(),
+                ..Default::default()
+            },
+        ];
+
+        let (text, edit_item, default_item) =
+            TrapDispatcher::dialog_edit_state(&bus, dialog_ptr, &items);
+        assert_eq!(text, "");
+        assert_eq!(edit_item, 2);
+        assert_eq!(default_item, 1);
+
+        assert!(disp.apply_dialog_select_key_to_edit_item(&mut bus, dialog_ptr, &mut items, 2, b'3'));
+        assert!(disp.apply_dialog_select_key_to_edit_item(&mut bus, dialog_ptr, &mut items, 2, b'H'));
+        assert_eq!(items[1].text, "3H");
+    }
+
+    #[test]
     fn dialog_edit_state_empty_live_handle_does_not_fallback_to_template_text() {
         let (_disp, _cpu, mut bus) = setup();
         let dialog_ptr = bus.alloc(170);
@@ -8973,14 +9003,17 @@
                 where_h: 68,
                 modifiers: 0,
             });
+            disp.dialog_items.insert(dialog, tracking.items.clone());
             disp.dialog_tracking = Some(tracking);
             bus.write_long(crate::memory::globals::addr::DOUBLE_TIME, 20);
             let press = |when| super::ModalEditClick { dialog, item: 1, caret: 1, when };
             assert!(!disp.modal_edit_click_is_double(&bus, press(100)));
             cpu.write_reg(Register::A7, TEST_SP);
             disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus).unwrap().unwrap();
-            // Only keyDown returns the enabled edit item to the caller.
-            assert_eq!(bus.read_word(item_hit), u16::from(what == 3));
+            // Both keyDown and autoKey return the enabled edit item.
+            assert_eq!(bus.read_word(item_hit), 1);
+            let field = &disp.dialog_items[&dialog][0];
+            assert_eq!(field.text, if what == 3 { "ab" } else { "axb" });
             assert!(disp.modal_edit_click_is_double(&bus, press(115)));
             assert!(!disp.modal_edit_click_is_double(&bus, press(136)));
         }
@@ -9204,7 +9237,7 @@
     #[test]
     fn modal_word_selection_selects_one_literal_control_glyph_at_a_time() {
         let (mut disp, _, mut bus) = setup();
-        for byte in [0x02, 0x0A, 0x0B, 0x0C] {
+        for byte in [0x02, 0x0A, 0x0B, 0x0C, 0x1B] {
             let handle = make_te_with_text(&mut disp, &mut bus, &[b'a', byte, byte, b'b']);
             for pos in 0..4 {
                 let start = pos as u16;
@@ -9404,7 +9437,8 @@
     #[test]
     fn modal_word_selection_binds_punctuation_to_nonbreaking_space() {
         let (mut disp, _, mut bus) = setup();
-        for mark in [b'-', b'.', b'\'', b'+', b'/'] {
+        // Mac OS 8.1 also binds displayed control glyphs to a nonbreaking space.
+        for mark in [b'-', b'.', b'\'', b'+', b'/', 0x06, 0x1B] {
             for (text, split) in [
                 ([b'a', mark, 0xCA, b'b'], 1),
                 ([b'a', 0xCA, mark, b'b'], 3),
@@ -11866,6 +11900,32 @@
     }
 
     #[test]
+    fn modal_selection_edges_match_caret_offsets() {
+        let (mut disp, _, mut bus) = setup();
+        let base = 0x300000;
+        disp.set_screen_mode_for_test(base, 64, 512, 342, 1);
+
+        // Mac OS 8.1 ModalDialog, Chicago 12. The middle word occupies
+        // [28, 52) relative to the display rect, independent of glyph inset.
+        for (row, selection, start, end) in [
+            (20, (0, 3), 0, 24),
+            (50, (4, 7), 28, 52),
+            (80, (8, 11), 56, 94),
+        ] {
+            disp.draw_edit_text_with_cursor(
+                &mut bus, row, 20, row + 16, 114, "aaa bbb 111", None, Some(selection), None, true,
+            );
+            for x in 0..94 {
+                assert_eq!(
+                    screen_pixel_is_set(&bus, base, 64, 20 + x, row),
+                    (start..end).contains(&x),
+                    "selection {selection:?} at offset {x}",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn draw_edit_text_wraps_and_clips_text_to_the_display_rect() {
         // IM:I I-405: an editText display rect is the TextEdit destRect and
         // viewRect. Smack a Skunk's high-score name field is 75 pixels wide
@@ -11923,6 +11983,30 @@
     }
 
     #[test]
+    fn classic_modal_caret_inverts_overlapping_glyph_ink() {
+        let (mut disp, _, mut bus) = setup();
+        let base = 0x300000;
+        disp.set_screen_mode_for_test(base, 64, 512, 342, 1);
+        // Chicago @ reaches the insertion column in a Mac OS 8.1 editText field.
+        let column = |bus: &MacMemoryBus, x| {
+            (20..36).map(|y| screen_pixel_is_set(bus, base, 64, x, y)).collect::<Vec<_>>()
+        };
+        for text in ["@", "@z"] {
+            disp.draw_edit_text_with_cursor(
+                &mut bus, 20, 20, 36, 114, text, None, None, None, true,
+            );
+            let ink = column(&bus, 31);
+            assert_eq!(ink.iter().filter(|&&set| set).count(), 4);
+            let adjacent = column(&bus, 30);
+            disp.draw_edit_text_with_cursor(
+                &mut bus, 20, 20, 36, 114, text, None, None, Some(1), true,
+            );
+            assert_eq!(column(&bus, 31), ink.iter().map(|set| !set).collect::<Vec<_>>());
+            assert_eq!(column(&bus, 30), adjacent);
+        }
+    }
+
+    #[test]
     fn classic_modal_caret_follows_the_last_character_at_any_field_width() {
         let (mut disp, _, mut bus) = setup();
         let base = 0x300000;
@@ -11937,6 +12021,24 @@
                 .filter(|&x| screen_pixel_is_set(&bus, base, 64, x, 34))
                 .collect();
             assert_eq!(ink, [112], "field right edge {right}");
+        }
+    }
+
+    #[test]
+    fn classic_modal_question_marks_keep_wrap_and_caret_positions_aligned() {
+        let (mut disp, _, mut bus) = setup();
+        let base = 0x300000;
+        disp.set_screen_mode_for_test(base, 64, 512, 342, 1);
+        // Two six-pixel marks and one eleven-pixel @ fit with one pixel left.
+        let text = "??@";
+        for (offset, expected) in [(1, 26), (2, 32), (3, 43)] {
+            disp.draw_edit_text_with_cursor(
+                &mut bus, 20, 20, 36, 44, text, None, None, Some(offset), true,
+            );
+            let ink: Vec<_> = (20..44)
+                .filter(|&x| screen_pixel_is_set(&bus, base, 64, x, 34))
+                .collect();
+            assert_eq!(ink, [expected], "caret offset {offset}");
         }
     }
 
@@ -18123,16 +18225,43 @@
         tracking.edit_text_modified = true;
         tracking.rendered_pixels_final = false;
         disp.dialog_tracking = Some(tracking);
-        for (anchor, h, edge, offset) in [(20, 220, 25, 0), (0, 320, 117, 20)] {
+        let full_scroll = disp.dialog_edit_scroll[&(dialog, 1)];
+        for (anchor, v, h, edge, offset) in [
+            (20, 130, 220, 25, 0),
+            (0, 130, 320, 117, 20),
+            // Vertical drags select the corresponding line end, even
+            // when the horizontal coordinate suggests the opposite end.
+            (20, 110, 270, 25, 0),
+            (0, 160, 220, 117, 20),
+            (20, 110, 320, 25, 0),
+            (0, 160, 270, 117, 20),
+        ] {
             disp.modal_edit_drag = Some(crate::trap::dispatch::ModalEditDrag {
                 dialog,
                 item: 1,
                 anchor,
                 other_word_edge: None,
                 extend: false,
+                last_scroll_tick: None,
                 last: (130, 270),
-                release: Some((130, h)),
+                release: None,
             });
+            disp.input_state.set_mouse_position_for_test((v, h));
+            disp.set_tick_count_for_test(&mut bus, 100);
+            disp.track_modal_edit_drag(&mut bus);
+            if v == 130 {
+                // A brief horizontal excursion must not select the hidden
+                // prefix or suffix all at once, even on repeated trap calls.
+                let partial = disp.dialog_edit_scroll[&(dialog, 1)];
+                assert!(partial > 0 && partial < full_scroll);
+                disp.track_modal_edit_drag(&mut bus);
+                assert_eq!(disp.dialog_edit_scroll[&(dialog, 1)], partial);
+                for tick in (105..=150).step_by(5) {
+                    disp.set_tick_count_for_test(&mut bus, tick);
+                    disp.track_modal_edit_drag(&mut bus);
+                }
+            }
+            disp.modal_edit_drag.as_mut().unwrap().release = Some((v, h));
             disp.track_modal_edit_drag(&mut bus);
             let field = &disp.dialog_tracking.as_ref().unwrap().items[0];
             assert_eq!((field.sel_start, field.sel_end), (0, 20));
@@ -18236,6 +18365,7 @@
             assert_eq!(bus.read_word(item_hit_addr), 1);
         }
 
+        disp.set_tick_count_for_test(&mut bus, 10);
         for (key_code, char_code) in [(0x02, b'd'), (0x20, b'u'), (0x02, b'd')] {
             enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
             key_down(
@@ -18257,8 +18387,28 @@
             .contains(&(dialog_ptr, 1)));
 
         enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
+        // A modal item return must not stop or restart the insertion blink.
+        bus.write_long(crate::memory::globals::addr::CARET_TIME, 7);
+        let start = disp.current_tick();
+        let (font, _, size) = disp.item_text_state();
+        let width = TrapDispatcher::fb_measure_string(
+            "dud", font, TrapDispatcher::font_lookup_size(size),
+        );
+        let caret_pixel = screen_base + 78 * 320 + 64 + width as u32;
+        let mut sample = |delta| {
+            disp.set_tick_count_for_test(&mut bus, start.wrapping_add(delta));
+            disp.redraw_chrome(&mut bus);
+            bus.read_byte(caret_pixel)
+        };
+        assert_eq!(sample(0), 0xFF);
+        assert_eq!(sample(6), 0xFF);
+        assert_eq!(sample(7), 0);
+        assert_eq!(sample(14), 0xFF);
+
         for (key_code, char_code, modifiers) in [
-            (0u8, b'a', 0x0100),
+            (0x60u8, 0x10, 0), // F5
+            (0x23, 0x10, 0x1000), // Control-P
+            (0, b'a', 0x0100),
             (11, b'B', 0x0100),
             (14, 0x8E, 0x0100),
             (0x33, 0x08, 0x0100),
@@ -18298,11 +18448,34 @@
         assert_eq!(item.text, "du");
         assert_eq!((item.sel_start, item.sel_end), (2, 2));
 
+        // Held Backspace repeats across ModalDialog returns. Each repeat
+        // should report one edit hit and leave the new caret in place.
+        for (message, expected) in [(0x3308, "d"), (0x2075, "du")] {
+            enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
+            disp.event_queue.push_back(crate::trap::dispatch::QueuedEvent {
+                what: crate::dialog_manager::EVENT_AUTO_KEY,
+                message,
+                when: 0,
+                where_v: 0,
+                where_h: 0,
+                modifiers: 0,
+            });
+            disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
+                .unwrap()
+                .unwrap();
+            assert!(disp.dialog_tracking.is_none());
+            assert_eq!(bus.read_word(item_hit_addr), 1);
+            let item = &disp.dialog_items[&dialog_ptr][0];
+            let caret = expected.len() as i16;
+            assert_eq!(item.text, expected);
+            assert_eq!((item.sel_start, item.sel_end), (caret, caret));
+        }
+
         // Mac OS 8.1 inserts these Control-letter bytes literally in a modal field.
         for (key, ch) in [
             (0x00, 1), (0x02, 4), (0x0E, 5), (0x26, 10), (0x28, 11), (0x25, 12),
             (0x0B, 2), (0x03, 6), (0x05, 7), (0x2D, 14), (0x1F, 15),
-            (0x23, 16), (0x0C, 17), (0x0F, 18), (0x01, 19), (0x11, 20), (0x20, 21),
+            (0x0C, 17), (0x0F, 18), (0x01, 19), (0x11, 20), (0x20, 21),
             (0x09, 22), (0x0D, 23), (0x07, 24), (0x10, 25), (0x06, 26),
         ] {
             enter_modal(&mut disp, &mut cpu, &mut bus, item_hit_addr);
@@ -18318,7 +18491,7 @@
 
         for (key, ch, expected, caret) in [
             (0x7B, 0x1C, "du", 1),
-            (0x60, 0x10, "d\x10u", 2), // Unhandled F5 inserts a down arrow.
+            (0x35, 0x1B, "d\x1Bu", 2), // Escape without a Cancel button.
             (0x33, 0x08, "du", 1),
             (0x73, 0x01, "d\x01u", 2), // Home inserts a literal byte on Mac OS 8.1.
             (0x33, 0x08, "du", 1),
@@ -18367,20 +18540,27 @@
         tracking.edit_text = "Café!".into();
         tracking.items[0].sel_start = 1;
         tracking.items[0].sel_end = 4;
-        disp.event_queue.push_back(crate::trap::dispatch::QueuedEvent {
-            what: 3,
-            message: 0x0863, // Command-C
-            when: 0,
-            where_v: 0,
-            where_h: 0,
-            modifiers: 0x0100,
-        });
-        disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
-            .unwrap()
-            .unwrap();
-        let tracking = disp.dialog_tracking.as_ref().unwrap();
-        assert_eq!(tracking.edit_text, "Café!");
-        assert_eq!((tracking.items[0].sel_start, tracking.items[0].sel_end), (1, 4));
+        for (message, modifiers) in [
+            (0x6010, 0), // F5
+            (0x2310, 0x1000), // Control-P
+            (0x0863, 0x0100), // Command-C
+        ] {
+            disp.event_queue.push_back(crate::trap::dispatch::QueuedEvent {
+                what: 3,
+                message,
+                when: 0,
+                where_v: 0,
+                where_h: 0,
+                modifiers,
+            });
+            disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
+                .unwrap()
+                .unwrap();
+            let tracking = disp.dialog_tracking.as_ref().unwrap();
+            assert_eq!(tracking.edit_text, "Café!");
+            assert_eq!((tracking.items[0].sel_start, tracking.items[0].sel_end), (1, 4));
+            assert_eq!(bus.read_word(item_hit_addr), 0);
+        }
         use crate::memory::globals::addr;
         let scrap = bus.read_long(addr::TE_SCRP_HANDLE);
         assert_eq!(bus.read_word(addr::TE_SCRP_LENGTH), 3);

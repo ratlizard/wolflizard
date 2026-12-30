@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::OnceLock,
+    sync::{LazyLock, OnceLock},
 };
 
 use crate::memory::{MacMemoryBus, MemoryBus};
@@ -13,13 +13,850 @@ use crate::menu_manager::{
 };
 use crate::quickdraw::fonts::{style::get_italic_slant, Glyph};
 use crate::quickdraw::text::{
-    get_font_metrics, get_glyph, get_glyph_italic, get_underline_thickness, QuickDrawTextStyle,
+    get_font_metrics, get_glyph_italic, get_underline_thickness, QuickDrawTextStyle,
 };
 use crate::ui_theme::{
     render_scrollbar_bitmap, CaretState, ControlKind, ControlState, DialogFrameKind,
     DialogFrameState, MenuBarState, MenuDropdownState, MenuItemState, MenuTitleState, Rgb8,
     TextFieldState, TextSelectionState, ThemeBitmap, ThemeDrawCtx, ThemeRect, UiThemeId,
 };
+
+// QuickDraw and TextEdit pass widened MacRoman bytes to get_glyph.
+const MAC_ROMAN_PARTIAL: char = 0xB6u8 as char;
+const MAC_ROMAN_SUMMATION: char = 0xB7u8 as char;
+const MAC_ROMAN_PRODUCT: char = 0xB8u8 as char;
+const MAC_ROMAN_PI: char = 0xB9u8 as char;
+const MAC_ROMAN_INTEGRAL: char = 0xBAu8 as char;
+const MAC_ROMAN_FEMININE_ORDINAL: char = 0xBBu8 as char;
+const MAC_ROMAN_MASCULINE_ORDINAL: char = 0xBCu8 as char;
+const MAC_ROMAN_OMEGA: char = 0xBDu8 as char;
+const MAC_ROMAN_INVERTED_QUESTION: char = 0xC0u8 as char;
+const MAC_ROMAN_INVERTED_EXCLAMATION: char = 0xC1u8 as char;
+const MAC_ROMAN_LOGICAL_NOT: char = 0xC2u8 as char;
+const MAC_ROMAN_SQUARE_ROOT: char = 0xC3u8 as char;
+const MAC_ROMAN_CAPITAL_A_GRAVE: char = 0xCBu8 as char;
+const MAC_ROMAN_LOWER_Y_DIAERESIS: char = 0xD8u8 as char;
+const MAC_ROMAN_CAPITAL_Y_DIAERESIS: char = 0xD9u8 as char;
+const MAC_ROMAN_DIVISION: char = 0xD6u8 as char;
+const MAC_ROMAN_LOZENGE: char = 0xD7u8 as char;
+const MAC_ROMAN_CAPITAL_OE: char = 0xCEu8 as char;
+const MAC_ROMAN_LOWER_OE: char = 0xCFu8 as char;
+const MAC_ROMAN_CAPITAL_A_TILDE: char = 0xCCu8 as char;
+const MAC_ROMAN_CAPITAL_O_TILDE: char = 0xCDu8 as char;
+const MAC_ROMAN_FLORIN: char = 0xC4u8 as char;
+const MAC_ROMAN_APPROX: char = 0xC5u8 as char;
+const MAC_ROMAN_INCREMENT: char = 0xC6u8 as char;
+const MAC_ROMAN_LOWER_AE: char = 0xBEu8 as char;
+const MAC_ROMAN_LOWER_SLASHED_O: char = 0xBFu8 as char;
+const MAC_ROMAN_LESS_EQUAL: char = 0xB2u8 as char;
+const MAC_ROMAN_GREATER_EQUAL: char = 0xB3u8 as char;
+const MAC_ROMAN_INFINITY: char = 0xB0u8 as char;
+const MAC_ROMAN_CAPITAL_SLASHED_O: char = 0xAFu8 as char;
+const MAC_ROMAN_CAPITAL_AE: char = 0xAEu8 as char;
+const MAC_ROMAN_NOT_EQUAL: char = 0xADu8 as char;
+const MAC_ROMAN_ACUTE: char = 0xABu8 as char;
+const MAC_ROMAN_DIAERESIS: char = 0xACu8 as char;
+const MAC_ROMAN_TRADEMARK: char = 0xAAu8 as char;
+const MAC_ROMAN_PILCROW: char = 0xA6u8 as char;
+const MAC_ROMAN_SECTION: char = 0xA4u8 as char;
+
+// Keep TextEdit advances, caret placement and drawing on the same 68k
+// strike using Mac OS 8.1 Chicago 12 metrics.
+pub(super) fn get_glyph(
+    font: i16,
+    size: i16,
+    ch: char,
+) -> Option<(&'static Glyph, &'static [u8])> {
+    if matches!(ch, MAC_ROMAN_SECTION | MAC_ROMAN_PILCROW | MAC_ROMAN_TRADEMARK
+        | 'µ' | MAC_ROMAN_PARTIAL | MAC_ROMAN_SUMMATION | MAC_ROMAN_PRODUCT
+        | MAC_ROMAN_PI | MAC_ROMAN_INTEGRAL
+        | MAC_ROMAN_FEMININE_ORDINAL | MAC_ROMAN_MASCULINE_ORDINAL | MAC_ROMAN_OMEGA
+        | MAC_ROMAN_LOGICAL_NOT | MAC_ROMAN_SQUARE_ROOT
+        | MAC_ROMAN_LOWER_Y_DIAERESIS | MAC_ROMAN_CAPITAL_Y_DIAERESIS
+        | MAC_ROMAN_DIVISION | MAC_ROMAN_LOZENGE
+        | MAC_ROMAN_CAPITAL_OE | MAC_ROMAN_LOWER_OE
+        | MAC_ROMAN_CAPITAL_A_TILDE | MAC_ROMAN_CAPITAL_O_TILDE
+        | MAC_ROMAN_CAPITAL_A_GRAVE | MAC_ROMAN_FLORIN | MAC_ROMAN_APPROX | MAC_ROMAN_INCREMENT
+        | MAC_ROMAN_LOWER_AE | MAC_ROMAN_LOWER_SLASHED_O
+        | MAC_ROMAN_INVERTED_QUESTION | MAC_ROMAN_INVERTED_EXCLAMATION
+        | MAC_ROMAN_LESS_EQUAL | MAC_ROMAN_GREATER_EQUAL
+        | MAC_ROMAN_INFINITY | MAC_ROMAN_CAPITAL_SLASHED_O | MAC_ROMAN_CAPITAL_AE
+        | MAC_ROMAN_NOT_EQUAL | MAC_ROMAN_ACUTE | MAC_ROMAN_DIAERESIS | '±' | '|' | '_' | '?' | '/' | '\\')
+        && font == crate::quickdraw::fonts::FONT_CHICAGO
+        && matches!(size, 0 | 12)
+        && crate::quickdraw::fonts::bundled_face_in_use(font, 12)
+    {
+        // MacRoman 0xB1 and Unicode share the same value. Chicago's minus
+        // occupies rows -1 and 0 relative to the baseline.
+        if ch == '±' {
+            const PLUS_MINUS: Glyph = Glyph {
+                width: 6, height: 9, origin_x: 1, origin_y: -8, advance: 7, data_offset: 0,
+            };
+            const STEM: [u8; 6] = [0, 0, 255, 255, 0, 0];
+            const BAR: [u8; 6] = [255; 6];
+            const INK: [[u8; 6]; 9] = [STEM, STEM, BAR, BAR, STEM, STEM, [0; 6], BAR, BAR];
+            return Some((&PLUS_MINUS, INK.as_flattened()));
+        }
+        // µ has the same code in Unicode and MacRoman. Raw B6 is ∂,
+        // while decoded ¶ is mapped to the pilcrow by chicago_dialog_code.
+        if matches!(ch, 'µ' | MAC_ROMAN_PARTIAL) {
+            const PARTIAL: Glyph = Glyph {
+                width: 6, height: 9, origin_x: 1, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            const MICRO: Glyph = Glyph { origin_y: -7, ..PARTIAL };
+            const STEMS: [u8; 6] = [255, 255, 0, 0, 255, 255];
+            const MICRO_INK: [[u8; 6]; 9] = [
+                STEMS, STEMS, STEMS, STEMS, STEMS,
+                [255, 255, 0, 255, 255, 255],
+                [255, 255, 255, 0, 255, 255],
+                [255, 255, 0, 0, 0, 0],
+                [255, 255, 0, 0, 0, 0],
+            ];
+            const PARTIAL_INK: [[u8; 6]; 9] = [
+                [0, 255, 255, 255, 0, 0],
+                [0, 0, 0, 255, 255, 0],
+                [0, 0, 0, 0, 255, 255],
+                [0, 255, 255, 255, 255, 255],
+                STEMS, STEMS, STEMS, STEMS,
+                [0, 255, 255, 255, 255, 0],
+            ];
+            return if ch == 'µ' {
+                Some((&MICRO, MICRO_INK.as_flattened()))
+            } else {
+                Some((&PARTIAL, PARTIAL_INK.as_flattened()))
+            };
+        }
+        if ch == MAC_ROMAN_SUMMATION {
+            const SUM: Glyph = Glyph {
+                width: 6, height: 9, origin_x: 1, origin_y: -9, advance: 7, data_offset: 0,
+            };
+            const INK: [[u8; 6]; 9] = [
+                [255; 6],
+                [255, 255, 255, 0, 0, 0],
+                [0, 255, 255, 255, 0, 0],
+                [0, 0, 255, 255, 255, 0],
+                [0, 0, 0, 255, 255, 0],
+                [0, 0, 255, 255, 0, 0],
+                [0, 255, 255, 0, 0, 0],
+                [255; 6],
+                [255; 6],
+            ];
+            return Some((&SUM, INK.as_flattened()));
+        }
+        if matches!(ch, MAC_ROMAN_FEMININE_ORDINAL | MAC_ROMAN_MASCULINE_ORDINAL) {
+            const ORDINAL: Glyph = Glyph {
+                width: 5, height: 7, origin_x: 1, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            const CAP: [u8; 5] = [0, 255, 255, 255, 0];
+            const SIDES: [u8; 5] = [255, 255, 0, 255, 255];
+            const BOWL: [u8; 5] = [0, 255, 255, 255, 255];
+            const FEMININE: [[u8; 5]; 7] = [
+                CAP, [0, 0, 0, 255, 255], BOWL, SIDES, BOWL, [0; 5], [255; 5],
+            ];
+            const MASCULINE: [[u8; 5]; 7] = [CAP, SIDES, SIDES, SIDES, CAP, [0; 5], [255; 5]];
+            let ink = if ch == MAC_ROMAN_FEMININE_ORDINAL { &FEMININE } else { &MASCULINE };
+            return Some((&ORDINAL, ink.as_flattened()));
+        }
+        if ch == MAC_ROMAN_INVERTED_QUESTION {
+            const MARK: Glyph = Glyph {
+                width: 5, height: 9, origin_x: 1, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            const INK: [[u8; 5]; 9] = [
+                [0, 0, 255, 255, 0],
+                [0, 0, 255, 255, 0],
+                [0; 5],
+                [0, 0, 255, 255, 0],
+                [0, 0, 255, 255, 0],
+                [0, 255, 255, 0, 0],
+                [255, 255, 0, 0, 0],
+                [255, 255, 0, 0, 0],
+                [0, 255, 255, 255, 255],
+            ];
+            return Some((&MARK, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_INVERTED_EXCLAMATION {
+            const MARK: Glyph = Glyph {
+                width: 2, height: 9, origin_x: 2, origin_y: -9, advance: 5, data_offset: 0,
+            };
+            const INK: [[u8; 2]; 9] = [
+                [255; 2], [255; 2], [0; 2], [255; 2], [255; 2],
+                [255; 2], [255; 2], [255; 2], [255; 2],
+            ];
+            return Some((&MARK, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_LOGICAL_NOT {
+            const SYMBOL: Glyph = Glyph {
+                width: 5, height: 3, origin_x: 1, origin_y: -5, advance: 7, data_offset: 0,
+            };
+            const INK: [[u8; 5]; 3] = [
+                [255, 255, 255, 255, 255],
+                [255, 255, 255, 255, 255],
+                [0, 0, 0, 0, 255],
+            ];
+            return Some((&SYMBOL, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_SQUARE_ROOT {
+            const SYMBOL: Glyph = Glyph {
+                width: 7, height: 8, origin_x: 0, origin_y: -8, advance: 7, data_offset: 0,
+            };
+            const INK: [[u8; 7]; 8] = [
+                [0, 0, 0, 0, 0, 0, 255],
+                [0, 0, 0, 0, 0, 0, 255],
+                [0, 0, 0, 0, 0, 255, 255],
+                [0, 0, 0, 0, 0, 255, 0],
+                [255, 255, 0, 0, 255, 255, 0],
+                [255, 255, 255, 0, 255, 0, 0],
+                [0, 255, 255, 255, 255, 0, 0],
+                [0, 0, 255, 255, 0, 0, 0],
+            ];
+            return Some((&SYMBOL, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_OMEGA {
+            const OMEGA: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 1, origin_y: -9, advance: 9, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 72]> = LazyLock::new(|| {
+                let rows = [0x3C, 0x66, 0xC3, 0xC3, 0xC3, 0xC3, 0x66, 0x24, 0xE7];
+                std::array::from_fn(|i| if rows[i / 8] & (0x80 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return Some((&OMEGA, &*INK));
+        }
+
+        // Chicago 12 places the capital's dots two rows higher than the lowercase dots.
+        if ch == MAC_ROMAN_LOWER_Y_DIAERESIS {
+            const LOWER: Glyph = Glyph {
+                width: 7, height: 12, origin_x: 0, origin_y: -10, advance: 7, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 84]> = LazyLock::new(|| {
+                let rows = [0x22, 0x22, 0, 0x63, 0x63, 0x32, 0x36, 0x1C, 0x1C, 0x08, 0x18, 0x30];
+                std::array::from_fn(|i| if rows[i / 7] & (0x40 >> (i % 7)) != 0 { 255 } else { 0 })
+            });
+            return Some((&LOWER, &*INK));
+        }
+        if ch == MAC_ROMAN_CAPITAL_Y_DIAERESIS {
+            const CAPITAL: Glyph = Glyph {
+                width: 8, height: 12, origin_x: 0, origin_y: -12, advance: 8, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 96]> = LazyLock::new(|| {
+                let rows = [0x22, 0x22, 0, 0xE3, 0x62, 0x66, 0x34, 0x3C, 0x18, 0x18, 0x18, 0x18];
+                std::array::from_fn(|i| if rows[i / 8] & (0x80 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return Some((&CAPITAL, &*INK));
+        }
+
+        // Mac OS 8.1 Chicago 12 uses a two-row division bar and an eight-pixel lozenge cell.
+        if ch == MAC_ROMAN_DIVISION {
+            const SIGN: Glyph = Glyph {
+                width: 6, height: 8, origin_x: 1, origin_y: -8, advance: 7, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 48]> = LazyLock::new(|| {
+                let rows = [0x0C, 0x0C, 0, 0x3F, 0x3F, 0, 0x0C, 0x0C];
+                std::array::from_fn(|i| if rows[i / 6] & (0x20 >> (i % 6)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SIGN, &*INK));
+        }
+        if ch == MAC_ROMAN_LOZENGE {
+            const SIGN: Glyph = Glyph {
+                width: 7, height: 7, origin_x: 1, origin_y: -7, advance: 8, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 49]> = LazyLock::new(|| {
+                let rows = [0x08, 0x14, 0x22, 0x41, 0x22, 0x14, 0x08];
+                std::array::from_fn(|i| if rows[i / 7] & (0x40 >> (i % 7)) != 0 { 255 } else { 0 })
+            });
+            return Some((&SIGN, &*INK));
+        }
+
+        if matches!(ch, MAC_ROMAN_CAPITAL_OE | MAC_ROMAN_LOWER_OE) {
+            // Chicago 12 gives lowercase œ a wider cell than uppercase Œ.
+            const CAPITAL: Glyph = Glyph {
+                width: 11, height: 9, origin_x: 0, origin_y: -9, advance: 11, data_offset: 0,
+            };
+            const SMALL: Glyph = Glyph {
+                width: 12, height: 7, origin_x: 0, origin_y: -7, advance: 12, data_offset: 0,
+            };
+            static CAPITAL_INK: LazyLock<[u8; 99]> = LazyLock::new(|| {
+                let rows = [0x1FF, 0x330, 0x630, 0x630, 0x63E, 0x630, 0x630, 0x330, 0x1FF];
+                std::array::from_fn(|i| if rows[i / 11] & (0x400 >> (i % 11)) != 0 { 255 } else { 0 })
+            });
+            static SMALL_INK: LazyLock<[u8; 84]> = LazyLock::new(|| {
+                let rows = [0x3DC, 0x666, 0x666, 0x67E, 0x660, 0x660, 0x3DE];
+                std::array::from_fn(|i| if rows[i / 12] & (0x800 >> (i % 12)) != 0 { 255 } else { 0 })
+            });
+            return if ch == MAC_ROMAN_CAPITAL_OE {
+                Some((&CAPITAL, &*CAPITAL_INK))
+            } else {
+                Some((&SMALL, &*SMALL_INK))
+            };
+        }
+
+        if matches!(ch, MAC_ROMAN_CAPITAL_A_GRAVE | MAC_ROMAN_CAPITAL_A_TILDE | MAC_ROMAN_CAPITAL_O_TILDE) {
+            const CAPITAL: Glyph = Glyph {
+                width: 8, height: 12, origin_x: 0, origin_y: -12, advance: 8, data_offset: 0,
+            };
+            const TIP: [u8; 8] = [0, 0, 0, 255, 255, 0, 0, 0];
+            const SLOPES: [u8; 8] = [0, 0, 255, 255, 255, 255, 0, 0];
+            const LEGS: [u8; 8] = [255, 255, 0, 0, 0, 0, 255, 255];
+            const A_GRAVE: [[u8; 8]; 12] = [
+                [0, 0, 255, 255, 0, 0, 0, 0], TIP, [0; 8],
+                TIP, TIP, SLOPES, SLOPES,
+                [0, 0, 255, 0, 0, 255, 255, 0],
+                [0, 255, 255, 0, 0, 255, 255, 0],
+                [0, 255, 255, 255, 255, 255, 255, 0],
+                LEGS, LEGS,
+            ];
+            const A_TILDE: [[u8; 8]; 12] = {
+                let mut rows = A_GRAVE;
+                rows[0] = [0, 0, 255, 255, 0, 255, 0, 0];
+                rows[1] = [0, 255, 0, 255, 255, 0, 0, 0];
+                rows
+            };
+            const CAP: [u8; 8] = [0, 0, 0, 255, 255, 255, 0, 0];
+            const CURVE: [u8; 8] = [0, 0, 255, 255, 0, 255, 255, 0];
+            const SIDES: [u8; 8] = [0, 255, 255, 0, 0, 0, 255, 255];
+            const O_TILDE: [[u8; 8]; 12] = [
+                [0, 0, 0, 0, 255, 255, 0, 255],
+                [0, 0, 0, 255, 0, 255, 255, 0],
+                [0; 8], CAP, CURVE, SIDES, SIDES, SIDES, SIDES, SIDES, CURVE, CAP,
+            ];
+            let ink = match ch {
+                MAC_ROMAN_CAPITAL_A_TILDE => &A_TILDE,
+                MAC_ROMAN_CAPITAL_O_TILDE => &O_TILDE,
+                _ => &A_GRAVE,
+            };
+            return Some((&CAPITAL, ink.as_flattened()));
+        }
+        if ch == MAC_ROMAN_FLORIN {
+            const FLORIN: Glyph = Glyph {
+                width: 6, height: 11, origin_x: 0, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            const STEM: [u8; 6] = [0, 0, 255, 255, 0, 0];
+            const INK: [[u8; 6]; 11] = [
+                [0, 0, 0, 255, 255, 255],
+                STEM, STEM, STEM,
+                [0, 255, 255, 255, 255, 0],
+                STEM, STEM, STEM, STEM, STEM,
+                [255, 255, 255, 0, 0, 0],
+            ];
+            return Some((&FLORIN, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_APPROX {
+            const SYMBOL: Glyph = Glyph {
+                width: 5, height: 5, origin_x: 1, origin_y: -6, advance: 7, data_offset: 0,
+            };
+            const INK: [[u8; 5]; 5] = [
+                [0, 255, 255, 0, 255],
+                [255, 0, 255, 255, 0],
+                [0, 0, 0, 0, 0],
+                [0, 255, 255, 0, 255],
+                [255, 0, 255, 255, 0],
+            ];
+            return Some((&SYMBOL, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_INCREMENT {
+            const SYMBOL: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 0, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            const INK: [[u8; 8]; 9] = [
+                [0, 0, 0, 255, 255, 0, 0, 0],
+                [0, 0, 0, 255, 255, 0, 0, 0],
+                [0, 0, 255, 255, 255, 0, 0, 0],
+                [0, 0, 255, 0, 255, 255, 0, 0],
+                [0, 0, 255, 0, 255, 255, 0, 0],
+                [0, 255, 255, 0, 255, 255, 255, 0],
+                [0, 255, 0, 0, 0, 255, 255, 0],
+                [255, 255, 0, 0, 0, 255, 255, 0],
+                [255, 255, 255, 255, 255, 255, 255, 255],
+            ];
+            return Some((&SYMBOL, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_LOWER_AE {
+            const LETTER: Glyph = Glyph {
+                width: 10, height: 7, origin_x: 1, origin_y: -7, advance: 12, data_offset: 0,
+            };
+            const INK: [[u8; 10]; 7] = [
+                [0, 255, 255, 255, 255, 0, 255, 255, 255, 0],
+                [0, 0, 0, 0, 255, 255, 0, 0, 255, 255],
+                [0, 255, 255, 255, 255, 255, 0, 0, 255, 255],
+                [255, 255, 0, 0, 255, 255, 255, 255, 255, 255],
+                [255, 255, 0, 0, 255, 255, 0, 0, 0, 0],
+                [255, 255, 0, 255, 255, 255, 0, 0, 0, 0],
+                [0, 255, 255, 0, 0, 0, 255, 255, 255, 255],
+            ];
+            return Some((&LETTER, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_LOWER_SLASHED_O {
+            const LETTER: Glyph = Glyph {
+                width: 6, height: 9, origin_x: 1, origin_y: -8, advance: 8, data_offset: 0,
+            };
+            const INK: [[u8; 6]; 9] = [
+                [0, 0, 0, 0, 0, 255],
+                [0, 255, 255, 255, 255, 0],
+                [255, 255, 0, 0, 255, 255],
+                [255, 255, 0, 255, 255, 255],
+                [255, 255, 255, 0, 255, 255],
+                [255, 255, 255, 0, 255, 255],
+                [255, 255, 0, 0, 255, 255],
+                [0, 255, 255, 255, 255, 0],
+                [255, 0, 0, 0, 0, 0],
+            ];
+            return Some((&LETTER, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_INTEGRAL {
+            const INTEGRAL: Glyph = Glyph {
+                width: 6, height: 11, origin_x: 0, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            const STEM: [u8; 6] = [0, 0, 255, 255, 0, 0];
+            const INK: [[u8; 6]; 11] = [
+                [0, 0, 0, 255, 255, 255],
+                STEM, STEM, STEM, STEM, STEM, STEM, STEM, STEM, STEM,
+                [255, 255, 255, 0, 0, 0],
+            ];
+            return Some((&INTEGRAL, INK.as_flattened()));
+        }
+        if matches!(ch, MAC_ROMAN_PRODUCT | MAC_ROMAN_PI) {
+            const PRODUCT: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 0, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            const STEMS: [u8; 8] = [0, 255, 255, 0, 0, 255, 255, 0];
+            const INK: [[u8; 8]; 9] = [
+                [255; 8], STEMS, STEMS, STEMS, STEMS, STEMS, STEMS, STEMS, STEMS,
+            ];
+            if ch == MAC_ROMAN_PI {
+                // Lowercase pi has the same bar and two shorter stems.
+                const PI: Glyph = Glyph { height: 7, origin_y: -7, ..PRODUCT };
+                return Some((&PI, &INK.as_flattened()[..7 * 8]));
+            }
+            return Some((&PRODUCT, INK.as_flattened()));
+        }
+        if matches!(ch, MAC_ROMAN_LESS_EQUAL | MAC_ROMAN_GREATER_EQUAL) {
+            const SYMBOL: Glyph = Glyph {
+                width: 5, height: 9, origin_x: 1, origin_y: -8, advance: 6, data_offset: 0,
+            };
+            const A: [u8; 5] = [255, 255, 0, 0, 0];
+            const B: [u8; 5] = [0, 255, 255, 0, 0];
+            const C: [u8; 5] = [0, 0, 255, 255, 0];
+            const D: [u8; 5] = [0, 0, 0, 255, 255];
+            const BAR: [u8; 5] = [255; 5];
+            const LESS: [[u8; 5]; 9] = [C, B, A, A, B, C, [0; 5], BAR, BAR];
+            const GREATER: [[u8; 5]; 9] = [B, C, D, D, C, B, [0; 5], BAR, BAR];
+            let ink = if ch == MAC_ROMAN_LESS_EQUAL { &LESS } else { &GREATER };
+            return Some((&SYMBOL, ink.as_flattened()));
+        }
+        if ch == MAC_ROMAN_INFINITY {
+            const SYMBOL: Glyph = Glyph {
+                width: 7, height: 4, origin_x: 1, origin_y: -6, advance: 9, data_offset: 0,
+            };
+            const INK: [[u8; 7]; 4] = [
+                [0, 255, 255, 0, 255, 255, 0],
+                [255, 0, 255, 255, 0, 0, 255],
+                [255, 0, 0, 255, 255, 0, 255],
+                [0, 255, 255, 0, 255, 255, 0],
+            ];
+            return Some((&SYMBOL, INK.as_flattened()));
+        }
+
+        if ch == MAC_ROMAN_CAPITAL_SLASHED_O {
+            // The upper tip of the slash extends into the next cell.
+            const LETTER: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 1, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 72]> = LazyLock::new(|| {
+                let rows = [
+                    0b00111001, 0b01101110, 0b11000110,
+                    0b11001110, 0b11010110, 0b11010110,
+                    0b11100110, 0b01101100, 0b10111000,
+                ];
+                std::array::from_fn(|i| if rows[i / 8] & (128 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return Some((&LETTER, &*INK));
+        }
+
+        if ch == MAC_ROMAN_CAPITAL_AE {
+            const LETTER: Glyph = Glyph {
+                width: 10, height: 9, origin_x: 0, origin_y: -9, advance: 10, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 90]> = LazyLock::new(|| {
+                let rows = [
+                    0b0000111111, 0b0001111000, 0b0001111000,
+                    0b0011011000, 0b0011011110, 0b0110011000,
+                    0b0111111000, 0b1100011000, 0b1100011111,
+                ];
+                std::array::from_fn(|i| if rows[i / 10] & (512 >> (i % 10)) != 0 { 255 } else { 0 })
+            });
+            return Some((&LETTER, &*INK));
+        }
+
+        if ch == MAC_ROMAN_NOT_EQUAL {
+            const SIGN: Glyph = Glyph {
+                width: 5, height: 7, origin_x: 1, origin_y: -7, advance: 7, data_offset: 0,
+            };
+            const BAR: [u8; 5] = [255; 5];
+            const INK: [[u8; 5]; 7] = [
+                [0, 0, 0, 255, 0],
+                BAR, BAR,
+                [0, 0, 255, 0, 0],
+                BAR, BAR,
+                [0, 255, 0, 0, 0],
+            ];
+            return Some((&SIGN, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_ACUTE {
+            const ACUTE: Glyph = Glyph {
+                width: 3, height: 2, origin_x: 2, origin_y: -10, advance: 6, data_offset: 0,
+            };
+            return Some((&ACUTE, &[0, 255, 255, 255, 255, 0]));
+        }
+        if ch == MAC_ROMAN_DIAERESIS {
+            const DIAERESIS: Glyph = Glyph {
+                width: 4, height: 2, origin_x: 1, origin_y: -11, advance: 6, data_offset: 0,
+            };
+            return Some((&DIAERESIS, &[255, 0, 0, 255, 255, 0, 0, 255]));
+        }
+        if ch == MAC_ROMAN_TRADEMARK {
+            const MARK: Glyph = Glyph {
+                width: 8, height: 4, origin_x: 0, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            const INK: [[u8; 8]; 4] = [
+                [255, 255, 255, 255, 0, 0, 0, 255],
+                [0, 255, 0, 255, 255, 0, 255, 255],
+                [0, 255, 0, 255, 0, 255, 0, 255],
+                [0, 255, 0, 255, 0, 255, 0, 255],
+            ];
+            return Some((&MARK, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_PILCROW {
+            const PARAGRAPH: Glyph = Glyph {
+                width: 6, height: 9, origin_x: 0, origin_y: -9, advance: 7, data_offset: 0,
+            };
+            const BOWL: [u8; 6] = [255, 255, 0, 255, 0, 255];
+            const STEMS: [u8; 6] = [0, 0, 0, 255, 0, 255];
+            const INK: [[u8; 6]; 9] = [
+                [0, 255, 255, 255, 255, 255],
+                BOWL, BOWL, BOWL,
+                [0, 255, 255, 255, 0, 255],
+                STEMS, STEMS, STEMS, STEMS,
+            ];
+            return Some((&PARAGRAPH, INK.as_flattened()));
+        }
+        if ch == MAC_ROMAN_SECTION {
+            const SECTION: Glyph = Glyph {
+                width: 4, height: 9, origin_x: 1, origin_y: -9, advance: 5, data_offset: 0,
+            };
+            const INK: [[u8; 4]; 9] = [
+                [0, 255, 255, 255],
+                [255, 0, 0, 0],
+                [255, 255, 0, 0],
+                [255, 255, 255, 0],
+                [255, 0, 0, 255],
+                [0, 255, 255, 255],
+                [0, 0, 255, 255],
+                [0, 0, 0, 255],
+                [255, 255, 255, 0],
+            ];
+            return Some((&SECTION, INK.as_flattened()));
+        }
+        if ch == '|' {
+            const VERTICAL_BAR: Glyph = Glyph {
+                width: 2, height: 11, origin_x: 2, origin_y: -9, advance: 5, data_offset: 0,
+            };
+            return Some((&VERTICAL_BAR, &[255; 22]));
+        }
+        if ch == '_' {
+            // Chicago leaves the first column blank and draws below the baseline.
+            const UNDERSCORE: Glyph = Glyph {
+                width: 5, height: 1, origin_x: 1, origin_y: 1, advance: 6, data_offset: 0,
+            };
+            return Some((&UNDERSCORE, &[255; 5]));
+        }
+        if ch != '?' {
+            // Mirror the stroke and its one blank outside column together.
+            const SLASH: Glyph = Glyph {
+                width: 5, height: 9, origin_x: 1, origin_y: -9, advance: 6, data_offset: 0,
+            };
+            const BACKSLASH: Glyph = Glyph { origin_x: 0, ..SLASH };
+            const fn diagonal(reverse: bool) -> [u8; 45] {
+                let mut ink = [0; 45];
+                let mut y = 0usize;
+                while y < 9 {
+                    let row = if reverse { 8 - y } else { y };
+                    ink[y * 5 + row / 2] = 255;
+                    ink[y * 5 + row.div_ceil(2)] = 255;
+                    y += 1;
+                }
+                ink
+            }
+            const FORWARD: [u8; 45] = diagonal(true);
+            const BACKWARD: [u8; 45] = diagonal(false);
+            return Some(if ch == '/' { (&SLASH, &FORWARD) } else { (&BACKSLASH, &BACKWARD) });
+        }
+
+        const QUESTION: Glyph = Glyph {
+            width: 5, height: 9, origin_x: 1, origin_y: -9, advance: 6, data_offset: 0,
+        };
+        const INK: [[u8; 5]; 9] = [
+            [255, 255, 255, 255, 0],
+            [0, 0, 0, 255, 255],
+            [0, 0, 0, 255, 255],
+            [0, 0, 255, 255, 0],
+            [0, 255, 255, 0, 0],
+            [0, 255, 255, 0, 0],
+            [0; 5],
+            [0, 255, 255, 0, 0],
+            [0, 255, 255, 0, 0],
+        ];
+        return Some((&QUESTION, INK.as_flattened()));
+    }
+    crate::quickdraw::text::get_glyph(font, size, ch)
+}
+
+// Translate only decoded dialog strings. Raw MacRoman 0xA7 and 0xB6
+// represent sharp s and partial differential, respectively.
+pub(super) fn chicago_dialog_code(font: i16, size: i16, ch: char) -> Option<char> {
+    let code = match ch {
+        '§' => MAC_ROMAN_SECTION,
+        '¶' => MAC_ROMAN_PILCROW,
+        'µ' => 'µ',
+        '∂' => MAC_ROMAN_PARTIAL,
+        '∑' => MAC_ROMAN_SUMMATION,
+        '∏' => MAC_ROMAN_PRODUCT,
+        'π' => MAC_ROMAN_PI,
+        '∫' => MAC_ROMAN_INTEGRAL,
+        'ª' => MAC_ROMAN_FEMININE_ORDINAL,
+        'º' => MAC_ROMAN_MASCULINE_ORDINAL,
+        'Ω' => MAC_ROMAN_OMEGA,
+        '¿' => MAC_ROMAN_INVERTED_QUESTION,
+        '¡' => MAC_ROMAN_INVERTED_EXCLAMATION,
+        '¬' => MAC_ROMAN_LOGICAL_NOT,
+        '√' => MAC_ROMAN_SQUARE_ROOT,
+        'ÿ' => MAC_ROMAN_LOWER_Y_DIAERESIS,
+        'Ÿ' => MAC_ROMAN_CAPITAL_Y_DIAERESIS,
+        '÷' => MAC_ROMAN_DIVISION,
+        '◊' => MAC_ROMAN_LOZENGE,
+        'Œ' => MAC_ROMAN_CAPITAL_OE,
+        'œ' => MAC_ROMAN_LOWER_OE,
+        'Ã' => MAC_ROMAN_CAPITAL_A_TILDE,
+        'Õ' => MAC_ROMAN_CAPITAL_O_TILDE,
+        'À' => MAC_ROMAN_CAPITAL_A_GRAVE,
+        'ƒ' => MAC_ROMAN_FLORIN,
+        '≈' => MAC_ROMAN_APPROX,
+        '∆' => MAC_ROMAN_INCREMENT,
+        'æ' => MAC_ROMAN_LOWER_AE,
+        'ø' => MAC_ROMAN_LOWER_SLASHED_O,
+        '≤' => MAC_ROMAN_LESS_EQUAL,
+        '≥' => MAC_ROMAN_GREATER_EQUAL,
+        '∞' => MAC_ROMAN_INFINITY,
+        'Ø' => MAC_ROMAN_CAPITAL_SLASHED_O,
+        'Æ' => MAC_ROMAN_CAPITAL_AE,
+        '≠' => MAC_ROMAN_NOT_EQUAL,
+        '´' => MAC_ROMAN_ACUTE,
+        '¨' => MAC_ROMAN_DIAERESIS,
+        '™' => MAC_ROMAN_TRADEMARK,
+        _ => return None,
+    };
+    (font == crate::quickdraw::fonts::FONT_CHICAGO
+        && matches!(size, 0 | 12)
+        && crate::quickdraw::fonts::bundled_face_in_use(font, 12))
+        .then_some(code)
+}
+
+fn clipped_text_glyph(
+    font: i16,
+    size: i16,
+    ch: char,
+) -> Option<(&'static Glyph, &'static [u8])> {
+    if let Some(code) = chicago_dialog_code(font, size, ch) {
+        return get_glyph(font, size, code);
+    }
+    if matches!(ch, '±' | '@' | '#' | '$' | '%' | '&' | '+' | '<' | '=' | '>' | '[' | ']' | '^' | '{' | '}')
+        && font == crate::quickdraw::fonts::FONT_CHICAGO
+        && matches!(size, 0 | 12)
+        && crate::quickdraw::fonts::bundled_face_in_use(font, 12)
+    {
+        if ch == '±' {
+            return get_glyph(font, size, ch);
+        }
+        // Chicago 12 uses a raised, six-pixel-wide circumflex in an eight-pixel cell.
+        if ch == '^' {
+            const CIRCUMFLEX: Glyph = Glyph {
+                width: 6, height: 5, origin_x: 1, origin_y: -9, advance: 8, data_offset: 0,
+            };
+            const INK: [[u8; 6]; 5] = [
+                [0, 0, 255, 255, 0, 0],
+                [0, 255, 255, 255, 255, 0],
+                [0, 255, 255, 255, 255, 0],
+                [255, 255, 0, 0, 255, 255],
+                [255, 255, 0, 0, 255, 255],
+            ];
+            return Some((&CIRCUMFLEX, INK.as_flattened()));
+        }
+
+        // Mac OS 8.1 Chicago 12 comparison signs share a six-pixel cell.
+        if matches!(ch, '<' | '>') {
+            const SIGN: Glyph = Glyph {
+                width: 4, height: 6, origin_x: 1, origin_y: -6, advance: 6, data_offset: 0,
+            };
+            const LEFT: [u8; 4] = [255, 255, 0, 0];
+            const MID: [u8; 4] = [0, 255, 255, 0];
+            const RIGHT: [u8; 4] = [0, 0, 255, 255];
+            const LESS: [[u8; 4]; 6] = [RIGHT, MID, LEFT, LEFT, MID, RIGHT];
+            const GREATER: [[u8; 4]; 6] = [LEFT, MID, RIGHT, RIGHT, MID, LEFT];
+            let rows = if ch == '<' { &LESS } else { &GREATER };
+            return Some((&SIGN, rows.as_flattened()));
+        }
+
+        // Mac OS 8.1 Chicago 12 brackets have mirrored two-pixel stems
+        // between full-width caps, with a blank pixel on each side.
+        if matches!(ch, '[' | ']') {
+            const BRACKET: Glyph = Glyph {
+                width: 3, height: 11, origin_x: 1, origin_y: -9, advance: 5, data_offset: 0,
+            };
+            const fn bracket_ink(gap: usize) -> [u8; 33] {
+                let mut ink = [255; 33];
+                let mut row = 1;
+                while row < 10 {
+                    ink[3 * row + gap] = 0;
+                    row += 1;
+                }
+                ink
+            }
+            const OPEN: [u8; 33] = bracket_ink(2);
+            const CLOSE: [u8; 33] = bracket_ink(0);
+            return Some((&BRACKET, if ch == '[' { &OPEN } else { &CLOSE }));
+        }
+
+        // Chicago 12 in Mac OS 8.1 edit fields. The ampersand has a one-pixel left bearing.
+        if ch == '%' {
+            const PERCENT: Glyph = Glyph {
+                width: 11, height: 9, origin_x: 0, origin_y: -9, advance: 11, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 99]> = LazyLock::new(|| {
+                let rows = [
+                    0b01110001000, 0b11011001000, 0b11011010000,
+                    0b01110100000, 0b00000100000, 0b00001001110,
+                    0b00001011011, 0b00010011011, 0b00010001110,
+                ];
+                std::array::from_fn(|i| if rows[i / 11] & (1024 >> (i % 11)) != 0 { 255 } else { 0 })
+            });
+            return Some((&PERCENT, &INK[..]));
+        }
+
+        if ch == '&' {
+            const AMPERSAND: Glyph = Glyph {
+                width: 8, height: 9, origin_x: 1, origin_y: -9, advance: 9, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 72]> = LazyLock::new(|| {
+                let rows = [
+                    0b00111000, 0b01101100, 0b01101100,
+                    0b00111000, 0b01110011, 0b11011011,
+                    0b11001110, 0b11001110, 0b01111011,
+                ];
+                std::array::from_fn(|i| if rows[i / 8] & (128 >> (i % 8)) != 0 { 255 } else { 0 })
+            });
+            return Some((&AMPERSAND, &INK[..]));
+        }
+
+        // Mac OS 8.1 Chicago 12 extends the bar one row above the bowl.
+        if ch == '$' {
+            const DOLLAR: Glyph = Glyph {
+                width: 6, height: 11, origin_x: 1, origin_y: -10, advance: 7, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 66]> = LazyLock::new(|| {
+                let rows = [
+                    0b000100, 0b011111, 0b110100, 0b110100, 0b111100, 0b011110,
+                    0b001111, 0b001011, 0b001011, 0b111110, 0b001000,
+                ];
+                std::array::from_fn(|i| if rows[i / 6] & (32 >> (i % 6)) != 0 { 255 } else { 0 })
+            });
+            return Some((&DOLLAR, &INK[..]));
+        }
+
+        if ch == '@' {
+            const AT_SIGN: Glyph = Glyph {
+                width: 10, height: 11, origin_x: 1, origin_y: -9, advance: 11, data_offset: 0,
+            };
+            static INK: LazyLock<[u8; 110]> = LazyLock::new(|| {
+                let rows = [
+                    0b0001111000, 0b0110000110, 0b0100000010, 0b1001101001,
+                    0b1011011001, 0b1011011001, 0b1011011001, 0b1001101110,
+                    0b0100000000, 0b0110000000, 0b0001111000,
+                ];
+                std::array::from_fn(|i| if rows[i / 10] & (512 >> (i % 10)) != 0 { 255 } else { 0 })
+            });
+            return Some((&AT_SIGN, &INK[..]));
+        }
+
+        // Chicago 12 has staggered double bars across the number sign.
+        if ch == '#' {
+            const NUMBER_SIGN: Glyph = Glyph {
+                width: 9, height: 9, origin_x: 0, origin_y: -9, advance: 10, data_offset: 0,
+            };
+            const INK: [u8; 81] = [
+                0, 0, 0, 0, 255, 0, 255, 0, 0,
+                0, 0, 0, 0, 255, 0, 255, 0, 0,
+                0, 255, 255, 255, 255, 255, 255, 255, 255,
+                0, 255, 255, 255, 255, 255, 255, 255, 255,
+                0, 0, 0, 255, 0, 255, 0, 0, 0,
+                255, 255, 255, 255, 255, 255, 255, 255, 0,
+                255, 255, 255, 255, 255, 255, 255, 255, 0,
+                0, 0, 255, 0, 255, 0, 0, 0, 0,
+                0, 0, 255, 0, 255, 0, 0, 0, 0,
+            ];
+            return Some((&NUMBER_SIGN, &INK));
+        }
+
+        // Mac OS 8.1 edit fields use two-pixel strokes for both operators.
+        // The bundled outline rasterizes them too thin and below centre.
+        if ch == '+' {
+            const PLUS: Glyph = Glyph {
+                width: 6, height: 6, origin_x: 0, origin_y: -7, advance: 7, data_offset: 0,
+            };
+            const INK: [u8; 36] = [
+                0, 0, 255, 255, 0, 0,
+                0, 0, 255, 255, 0, 0,
+                255, 255, 255, 255, 255, 255,
+                255, 255, 255, 255, 255, 255,
+                0, 0, 255, 255, 0, 0,
+                0, 0, 255, 255, 0, 0,
+            ];
+            return Some((&PLUS, &INK));
+        }
+        if ch == '=' {
+            const EQUALS: Glyph = Glyph {
+                width: 5, height: 5, origin_x: 0, origin_y: -6, advance: 8, data_offset: 0,
+            };
+            const INK: [u8; 25] = [
+                255, 255, 255, 255, 255,
+                255, 255, 255, 255, 255,
+                0, 0, 0, 0, 0,
+                255, 255, 255, 255, 255,
+                255, 255, 255, 255, 255,
+            ];
+            return Some((&EQUALS, &INK));
+        }
+
+        // Mac OS 8.1 Chicago 12 braces mirror across their five-pixel cells.
+        // The bundled outline loses the opening brace's middle stroke.
+        const LEFT: Glyph = Glyph {
+            width: 4, height: 11, origin_x: 1, origin_y: -9, advance: 5, data_offset: 0,
+        };
+        const RIGHT: Glyph = Glyph { origin_x: 0, ..LEFT };
+        static LEFT_INK: LazyLock<[u8; 44]> = LazyLock::new(|| {
+            let rows = [3, 6, 6, 6, 12, 6, 6, 6, 6, 6, 3];
+            std::array::from_fn(|i| if rows[i / 4] & (8 >> (i % 4)) != 0 { 255 } else { 0 })
+        });
+        static RIGHT_INK: LazyLock<[u8; 44]> =
+            LazyLock::new(|| std::array::from_fn(|i| LEFT_INK[i ^ 3]));
+        return if ch == '{' {
+            Some((&LEFT, &LEFT_INK[..]))
+        } else {
+            Some((&RIGHT, &RIGHT_INK[..]))
+        };
+    }
+    if ch.is_ascii() {
+        return get_glyph(font, size, ch);
+    }
+    crate::quickdraw::text::get_unicode_glyph(font, size, ch)
+}
 
 /// Opt-in gate for visRgn auto-expansion. Setting
 /// `SYSTEMLESS_NO_VISRGN_AUTO_EXPAND=1` skips expanding the front window's
@@ -3497,7 +4334,7 @@ impl super::TrapDispatcher {
     ) -> i16 {
         // Mac OS 8.1 shows a hollow box for DEL in Chicago 12 edit fields.
         // Prefer the guest strike when it supplies its own glyph.
-        let Some((glyph, data)) = crate::quickdraw::text::get_unicode_glyph(font_id, font_size, ch)
+        let Some((glyph, data)) = clipped_text_glyph(font_id, font_size, ch)
             .or_else(|| crate::quickdraw::fonts::system_control_glyph(font_id, font_size, ch))
         else {
             return 6;
@@ -6793,7 +7630,14 @@ screenBase=${:08X} rowBytes={} bounds=({},{},{},{}) pixelSize={} portRect=({},{}
                         } else if item.sel_start < item.sel_end {
                             Some((item.sel_start.max(0) as usize, item.sel_end as usize))
                         } else {
-                            None
+                            let interval = crate::text_edit::caret_interval(Some(
+                                bus.read_long(crate::memory::globals::addr::CARET_TIME),
+                            ));
+                            let elapsed = self.current_tick().wrapping_sub(self.modal_caret_start);
+                            // An empty selection keeps themed focus visible while
+                            // suppressing only the insertion bar on odd phases.
+                            let caret = item.sel_end.max(0) as usize;
+                            (elapsed / interval % 2 == 1).then_some((caret, caret))
                         };
                         self.draw_edit_text_with_cursor(
                             bus,
@@ -9272,6 +10116,1126 @@ mod redraw_chrome_tests {
 
     fn screen_bytes(bus: &crate::memory::MacMemoryBus, screen_base: u32) -> Vec<u8> {
         bus.read_bytes(screen_base, 800 * 600)
+    }
+
+    #[test]
+    fn chicago_at_sign_matches_modal_dialog_ink() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, including the side bearings.
+        let rows = [
+            "....####...", "..##....##.", "..#......#.", ".#..##.#..#",
+            ".#.##.##..#", ".#.##.##..#", ".#.##.##..#", ".#..##.###.",
+            "..#........", "..##.......", "....####...",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "@", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 11);
+            for (row, expected) in rows.iter().enumerate() {
+                let pixels = bus.read_bytes(base + (y as u32 - 9 + row as u32) * 800 + 100, 11);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(&ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_number_sign_matches_modal_dialog_ink() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, including the side bearings.
+        let rows = [
+            "....#.#...", "....#.#...", ".########.", ".########.",
+            "...#.#....", "########..", "########..", "..#.#.....",
+            "..#.#.....", "..........", "..........",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "#", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 10);
+            for (row, expected) in rows.iter().enumerate() {
+                let pixels = bus.read_bytes(base + (y as u32 - 9 + row as u32) * 800 + 100, 10);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(&ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_operators_match_modal_dialog_ink() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, including the side bearings.
+        let rows = [
+            "...............",
+            "...............",
+            "..##...........",
+            "..##...#####...",
+            "######.#####...",
+            "######.........",
+            "..##...#####...",
+            "..##...#####...",
+            "...............",
+            "...............",
+            "...............",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "+=", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 15);
+            for (row, expected) in rows.iter().enumerate() {
+                let pixels = bus.read_bytes(base + (y as u32 - 9 + row as u32) * 800 + 100, 15);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(&ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_logical_not_and_square_root_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText cells, including the radical’s rising stroke.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "¬√", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 14);
+            assert_eq!(TrapDispatcher::fb_measure_string("¬√", 0, size), advance);
+            for (byte, width) in [(0xC2, 7), (0xC3, 7)] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, width);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    3 | 4 => ".............#",
+                    5 => "............##",
+                    6 => ".#####......#.",
+                    7 => ".#####.##..##.",
+                    8 => ".....#.###.#..",
+                    9 => "........####..",
+                    10 => ".........##...",
+                    _ => "..............",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 14);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_omega_matches_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, starting thirteen rows above the baseline.
+        let rows = [
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            "...####..",
+            "..##..##.",
+            ".##....##",
+            ".##....##",
+            ".##....##",
+            ".##....##",
+            "..##..##.",
+            "...#..#..",
+            ".###..###",
+            ".........",
+            ".........",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "Ω", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 9);
+            assert_eq!(TrapDispatcher::fb_measure_string("Ω", 0, size), advance);
+            for (row, expected) in rows.iter().enumerate() {
+                let addr = base + (y as u32 - 13 + row as u32) * 800 + 100;
+                let pixels = bus.read_bytes(addr, 9);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(&ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_y_diaeresis_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, starting thirteen rows above the baseline.
+        let rows = [
+            "...............",
+            ".........#...#.",
+            ".........#...#.",
+            ".#...#.........",
+            ".#...#.###...##",
+            "........##...#.",
+            "##...##.##..##.",
+            "##...##..##.#..",
+            ".##..#...####..",
+            ".##.##....##...",
+            "..###.....##...",
+            "..###.....##...",
+            "...#......##...",
+            "..##...........",
+            ".##............",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "ÿŸ", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 15);
+            assert_eq!(TrapDispatcher::fb_measure_string("ÿ", 0, size), 7);
+            assert_eq!(TrapDispatcher::fb_measure_string("Ÿ", 0, size), 8);
+            assert_eq!(TrapDispatcher::fb_measure_string("ÿŸ", 0, size), advance);
+            for (row, expected) in rows.iter().enumerate() {
+                let addr = base + (y as u32 - 13 + row as u32) * 800 + 100;
+                let pixels = bus.read_bytes(addr, 15);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(&ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_division_and_lozenge_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, starting thirteen rows above the baseline.
+        let rows = [
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+            "...............",
+            "...##..........",
+            "...##......#...",
+            "..........#.#..",
+            ".######..#...#.",
+            ".######.#.....#",
+            ".........#...#.",
+            "...##.....#.#..",
+            "...##......#...",
+            "...............",
+            "...............",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "÷◊", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 15);
+            assert_eq!(TrapDispatcher::fb_measure_string("÷", 0, size), 7);
+            assert_eq!(TrapDispatcher::fb_measure_string("◊", 0, size), 8);
+            assert_eq!(TrapDispatcher::fb_measure_string("÷◊", 0, size), advance);
+            for (row, expected) in rows.iter().enumerate() {
+                let addr = base + (y as u32 - 13 + row as u32) * 800 + 100;
+                let pixels = bus.read_bytes(addr, 15);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(&ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_oe_ligatures_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, starting thirteen rows above the baseline.
+        let rows = [
+            ".......................",
+            ".......................",
+            ".......................",
+            ".......................",
+            "..#########............",
+            ".##..##................",
+            "##...##......####.###..",
+            "##...##.....##..##..##.",
+            "##...#####..##..##..##.",
+            "##...##.....##..######.",
+            "##...##.....##..##.....",
+            ".##..##.....##..##.....",
+            "..#########..####.####.",
+            ".......................",
+            ".......................",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "Œœ", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 23);
+            assert_eq!(TrapDispatcher::fb_measure_string("Œ", 0, size), 11);
+            assert_eq!(TrapDispatcher::fb_measure_string("œ", 0, size), 12);
+            assert_eq!(TrapDispatcher::fb_measure_string("Œœ", 0, size), advance);
+            for (row, expected) in rows.iter().enumerate() {
+                let addr = base + (y as u32 - 13 + row as u32) * 800 + 100;
+                let pixels = bus.read_bytes(addr, 23);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(&ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_tilde_capitals_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, starting thirteen rows above the baseline.
+        let rows = [
+            "................",
+            "..##.#......##.#",
+            ".#.##......#.##.",
+            "................",
+            "...##......###..",
+            "...##.....##.##.",
+            "..####...##...##",
+            "..####...##...##",
+            "..#..##..##...##",
+            ".##..##..##...##",
+            ".######..##...##",
+            "##....##..##.##.",
+            "##....##...###..",
+            "................",
+            "................",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "ÃÕ", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 16);
+            assert_eq!(TrapDispatcher::fb_measure_string("ÃÕ", 0, size), advance);
+            for (row, expected) in rows.iter().enumerate() {
+                let addr = base + (y as u32 - 13 + row as u32) * 800 + 100;
+                let pixels = bus.read_bytes(addr, 16);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(&ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_capital_a_grave_matches_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, starting twelve pixels above the baseline.
+        let rows = [
+            "..##....", "...##...", "........", "...##...", "...##...", "..####..",
+            "..####..", "..#..##.", ".##..##.", ".######.", "##....##", "##....##",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "ÀÀ", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 16);
+            assert_eq!(TrapDispatcher::fb_measure_string("ÀÀ", 0, size), advance);
+            for (row, expected) in rows.iter().enumerate() {
+                let addr = base + (y as u32 - 12 + row as u32) * 800 + 100;
+                let pixels = bus.read_bytes(addr, 16);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected.repeat(2), "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_florin_matches_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText cells, including the following @ to check spacing.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "ƒƒ@", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 23);
+            assert_eq!(TrapDispatcher::fb_measure_string("ƒƒ@", 0, size), advance);
+            assert_eq!(super::get_glyph(0, size, char::from(0xC4)).unwrap().0.advance, 6);
+            for row in 0..15 {
+                let expected = match row {
+                    2 => "...###...###....####...",
+                    3 => "..##....##....##....##.",
+                    4 => "..##....##....#......#.",
+                    5 => "..##....##...#..##.#..#",
+                    6 => ".####..####..#.##.##..#",
+                    7 | 8 => "..##....##...#.##.##..#",
+                    9 => "..##....##...#..##.###.",
+                    10 => "..##....##....#........",
+                    11 => "..##....##....##.......",
+                    12 => "###...###.......####...",
+                    _ => ".......................",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 23);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_approx_and_increment_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText cells, including the gap between waves.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "≈∆", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 15);
+            assert_eq!(TrapDispatcher::fb_measure_string("≈∆", 0, size), advance);
+            for (byte, width) in [(0xC5, 7), (0xC6, 8)] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, width);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    2 | 3 => "..........##...",
+                    4 => ".........###...",
+                    5 => "..##.#...#.##..",
+                    6 => ".#.##....#.##..",
+                    7 => "........##.###.",
+                    8 => "..##.#..#...##.",
+                    9 => ".#.##..##...##.",
+                    10 => ".......########",
+                    _ => "...............",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 15);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_inverted_punctuation_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText cells, including the gap below each dot.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "¿¡", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 11);
+            assert_eq!(TrapDispatcher::fb_measure_string("¿¡", 0, size), advance);
+            for (byte, width) in [(0xC0, 6), (0xC1, 5)] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, width);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    2 | 3 | 5 | 6 => "...##...##.",
+                    7 => "..##....##.",
+                    8 | 9 => ".##.....##.",
+                    10 => "..####..##.",
+                    _ => "...........",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 11);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_lowercase_ae_and_slashed_o_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText cells, including both ends of the slash.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "æø", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 20);
+            assert_eq!(TrapDispatcher::fb_measure_string("æø", 0, size), advance);
+            for (byte, width) in [(0xBE, 12), (0xBF, 8)] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, width);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    3 => "..................#.",
+                    4 => "..####.###....####..",
+                    5 => ".....##..##..##..##.",
+                    6 => "..#####..##..##.###.",
+                    7 => ".##..######..###.##.",
+                    8 => ".##..##......###.##.",
+                    9 => ".##.###......##..##.",
+                    10 => "..##...####...####..",
+                    11 => ".............#......",
+                    _ => "....................",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 20);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_ordinal_indicators_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText cells, including the raised underlines.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "ªº", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 12);
+            assert_eq!(TrapDispatcher::fb_measure_string("ªº", 0, size), advance);
+            for (byte, width) in [(0xBB, 6), (0xBC, 6)] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, width);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    2 => "..###...###.",
+                    3 => "....##.##.##",
+                    4 => "..####.##.##",
+                    5 => ".##.##.##.##",
+                    6 => "..####..###.",
+                    8 => ".#####.#####",
+                    _ => "............",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 12);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_pi_and_integral_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText cells, including the descender on ∫.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "π∫", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 14);
+            assert_eq!(TrapDispatcher::fb_measure_string("π∫", 0, size), advance);
+            for (byte, width) in [(0xB9, 8), (0xBA, 6)] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, width);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    2 => "...........###",
+                    3 | 11 => "..........##..",
+                    4 => "########..##..",
+                    5..=10 => ".##..##...##..",
+                    12 => "........###...",
+                    _ => "..............",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 14);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_micro_and_partial_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText cells, including the descender on µ.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "µ∂", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 16);
+            assert_eq!(TrapDispatcher::fb_measure_string("µ∂", 0, size), advance);
+            for (byte, width) in [(0xB5, 8), (0xB6, 8)] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, width);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    2 => "..........###...",
+                    3 => "............##..",
+                    4 => ".##..##......##.",
+                    5 => ".##..##...#####.",
+                    6..=8 => ".##..##..##..##.",
+                    9 => ".##.###..##..##.",
+                    10 => ".###.##...####..",
+                    11 | 12 => ".##.............",
+                    _ => "................",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 16);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_sum_and_product_match_mac_os_edit_text() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText cells, including the leading blank on ∑.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "∑∏", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 15);
+            assert_eq!(TrapDispatcher::fb_measure_string("∑∏", 0, size), advance);
+            for (byte, width) in [(0xB7, 7), (0xB8, 8)] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, width);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    2 => ".##############",
+                    3 => ".###....##..##.",
+                    4 => "..###...##..##.",
+                    5 => "...###..##..##.",
+                    6 => "....##..##..##.",
+                    7 => "...##...##..##.",
+                    8 => "..##....##..##.",
+                    9 | 10 => ".######.##..##.",
+                    _ => "...............",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 15);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_inequalities_match_mac_os_dialog_rows() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, including the left bearing and baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "≤≥", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 12);
+            assert_eq!(TrapDispatcher::fb_measure_string("≤≥", 0, size), advance);
+            for byte in [0xB2, 0xB3] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, 6);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    3 | 8 => "...##...##..",
+                    4 | 7 => "..##.....##.",
+                    5 | 6 => ".##.......##",
+                    10 | 11 => ".#####.#####",
+                    _ => "............",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 12);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_infinity_matches_mac_os_dialog_rows() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, relative to the baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "∞∞", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 18);
+            assert_eq!(TrapDispatcher::fb_measure_string("∞∞", 0, size), advance);
+            let byte = 0xB0;
+            assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, 9);
+            for row in 0..15 {
+                let expected = match row {
+                    5 | 8 => "..##.##....##.##..",
+                    6 => ".#.##..#..#.##..#.",
+                    7 => ".#..##.#..#..##.#.",
+                    _ => "..................",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 18);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_capital_slashed_o_matches_mac_os_dialog_rows() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, relative to the baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "ØØ", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 16);
+            assert_eq!(TrapDispatcher::fb_measure_string("ØØ", 0, size), advance);
+            let byte = 0xAF;
+            assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, 8);
+            for row in 0..15 {
+                // The slash overhangs the eight-pixel advance by one pixel.
+                let expected = match row {
+                    2 => "...###..#..###..#",
+                    3 => "..##.###..##.###.",
+                    4 => ".##...##.##...##.",
+                    5 => ".##..###.##..###.",
+                    6 | 7 => ".##.#.##.##.#.##.",
+                    8 => ".###..##.###..##.",
+                    9 => "..##.##...##.##..",
+                    10 => ".#.###...#.###...",
+                    _ => ".................",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 17);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_capital_ae_matches_mac_os_dialog_rows() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, relative to the baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "ÆÆ", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 20);
+            assert_eq!(TrapDispatcher::fb_measure_string("ÆÆ", 0, size), advance);
+            let byte = 0xAE;
+            assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, 10);
+            for row in 0..15 {
+                let cell = match row {
+                    2 => "....######",
+                    3 | 4 => "...####...",
+                    5 => "..##.##...",
+                    6 => "..##.####.",
+                    7 => ".##..##...",
+                    8 => ".######...",
+                    9 => "##...##...",
+                    10 => "##...#####",
+                    _ => "..........",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 20);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, cell.repeat(2), "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_not_equal_signs_match_mac_os_dialog_rows() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, relative to the baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "≠≠", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 14);
+            assert_eq!(TrapDispatcher::fb_measure_string("≠≠", 0, size), advance);
+            let byte = 0xAD;
+            assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, 7);
+            for row in 0..15 {
+                let expected = match row {
+                    4 => "....#......#..",
+                    5 | 6 | 8 | 9 => ".#####..#####.",
+                    7 => "...#......#...",
+                    10 => "..#......#....",
+                    _ => "..............",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 14);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_spacing_accents_match_mac_os_dialog_rows() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, relative to the baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "´¨", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 12);
+            assert_eq!(TrapDispatcher::fb_measure_string("´¨", 0, size), advance);
+            for byte in [0xAB, 0xAC] {
+                assert_eq!(super::get_glyph(0, size, char::from(byte)).unwrap().0.advance, 6);
+            }
+            for row in 0..15 {
+                let expected = match row {
+                    0 => ".......#..#.",
+                    1 => "...##..#..#.",
+                    2 => "..##........",
+                    _ => "............",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 12);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_trademarks_match_modal_dialog_ink_and_advance() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, with adjacent marks to check spacing.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "™™", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 16);
+            assert_eq!(TrapDispatcher::fb_measure_string("™™", 0, size), advance);
+            assert_eq!(super::get_glyph(0, size, char::from(0xAA)).unwrap().0.advance, 8);
+            for row in 0..15 {
+                let expected = match row {
+                    2 => "####...#",
+                    3 => ".#.##.##",
+                    4 | 5 => ".#.#.#.#",
+                    _ => "........",
+                }.repeat(2);
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 16);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_paragraph_signs_match_modal_dialog_ink_and_advance() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText. Check decoded dialog text and raw TextEdit bytes.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "¶¶", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 14);
+            assert_eq!(TrapDispatcher::fb_measure_string("¶¶", 0, size), advance);
+            assert_eq!(super::get_glyph(0, size, char::from(0xA6)).unwrap().0.advance, 7);
+            for row in 0..15 {
+                let expected = [
+                    ".......", ".......", ".#####.", "##.#.#.", "##.#.#.",
+                    "##.#.#.", ".###.#.", "...#.#.", "...#.#.", "...#.#.",
+                    "...#.#.", ".......", ".......", ".......", ".......",
+                ][row as usize].repeat(2);
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 14);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_plus_minus_signs_match_modal_dialog_ink_and_advance() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText. Check the leading gap and baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "±±", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 14);
+            assert_eq!(TrapDispatcher::fb_measure_string("±±", 0, size), advance);
+            for row in 0..15 {
+                let expected = [
+                    ".......", ".......", ".......", "...##..", "...##..",
+                    ".######", ".######", "...##..", "...##..", ".......",
+                    ".######", ".######", ".......", ".......", ".......",
+                ][row as usize].repeat(2);
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 14);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_section_signs_match_modal_dialog_ink_and_advance() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText. Check the leading gap and baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "§§", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 10);
+            assert_eq!(TrapDispatcher::fb_measure_string("§§", 0, size), advance);
+            assert_eq!(super::get_glyph(0, size, char::from(0xA4)).unwrap().0.advance, 5);
+            let sharp_s = char::from(0xA7);
+            assert_eq!(
+                super::get_glyph(0, size, sharp_s).unwrap().0.advance,
+                crate::quickdraw::text::get_glyph(0, size, sharp_s).unwrap().0.advance,
+            );
+            for row in 0..15 {
+                let expected = [
+                    ".....", ".....", "..###", ".#...", ".##..", ".###.", ".#..#", "..###",
+                    "...##", "....#", ".###.", ".....", ".....", ".....", ".....",
+                ][row as usize].repeat(2);
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 10);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_vertical_bars_match_modal_dialog_ink_and_advance() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText. Check the leading gap and baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "||", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 10);
+            assert_eq!(TrapDispatcher::fb_measure_string("||", 0, size), advance);
+            for row in 0..15 {
+                let expected = if (2..=12).contains(&row) { "..##...##." } else { ".........." };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 10);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_underscores_match_modal_dialog_ink_and_advance() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText. Check the leading gap and baseline.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "__", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 12);
+            assert_eq!(TrapDispatcher::fb_measure_string("__", 0, size), advance);
+            for row in 0..15 {
+                let expected = if row == 12 { ".#####.#####" } else { "............" };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 12);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_slashes_match_modal_dialog_ink_and_advance() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText. Check both outside bearings.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "/\\", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 12);
+            assert_eq!(TrapDispatcher::fb_measure_string("/\\", 0, size), advance);
+            for row in 0..15 {
+                let expected = match row {
+                    2 => ".....##.....",
+                    3 => "....####....",
+                    4 => "....#..#....",
+                    5 => "...##..##...",
+                    6 => "...#....#...",
+                    7 => "..##....##..",
+                    8 => "..#......#..",
+                    9 => ".##......##.",
+                    10 => ".#........#.",
+                    _ => "............",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 12);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_question_mark_matches_modal_dialog_ink_and_advance() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText. Include the blank row above the dot.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "??", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 12);
+            assert_eq!(TrapDispatcher::fb_measure_string("??", 0, size), advance);
+            for row in 0..15 {
+                let expected = match row {
+                    2 => ".####.",
+                    3 | 4 => "....##",
+                    5 => "...##.",
+                    6 | 7 | 9 | 10 => "..##..",
+                    _ => "......",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 12);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected.repeat(2), "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_circumflex_matches_modal_dialog_ink_and_advance() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText. Check both bearings and the gap below the mark.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "^^", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 16);
+            for row in 0..15 {
+                let expected = match row {
+                    2 => "...##...",
+                    3 | 4 => "..####..",
+                    5 | 6 => ".##..##.",
+                    _ => "........",
+                };
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row) * 800 + 100, 16);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected.repeat(2), "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_comparison_signs_match_modal_dialog_ink() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, including blank rows above and below.
+        let rows = [
+            "............",
+            "............",
+            "............",
+            "............",
+            "............",
+            "...##..##...",
+            "..##....##..",
+            ".##......##.",
+            ".##......##.",
+            "..##....##..",
+            "...##..##...",
+            "............",
+            "............",
+            "............",
+            "............",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "<>", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 12);
+            for (row, expected) in rows.iter().enumerate() {
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row as u32) * 800 + 100, 12);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, *expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_percent_and_ampersand_matches_modal_dialog_ink() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, including blank rows above and below.
+        let rows = [
+            "....................",
+            "....................",
+            ".###...#......###...",
+            "##.##..#.....##.##..",
+            "##.##.#......##.##..",
+            ".###.#........###...",
+            ".....#.......###..##",
+            "....#..###..##.##.##",
+            "....#.##.##.##..###.",
+            "...#..##.##.##..###.",
+            "...#...###...####.##",
+            "....................",
+            "....................",
+            "....................",
+            "....................",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "%&", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 20);
+            for (row, expected) in rows.iter().enumerate() {
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row as u32) * 800 + 100, 20);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, *expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_dollar_matches_modal_dialog_ink() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 NewDialog editText, including blank rows above and below.
+        let rows = [
+            ".......", "....#..", "..#####", ".##.#..", ".##.#..",
+            ".####..", "..####.", "...####", "...#.##", "...#.##",
+            ".#####.", "...#...", ".......",
+        ];
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "$$", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 14);
+            for (row, expected) in rows.iter().enumerate() {
+                let pixels = bus.read_bytes(base + (y as u32 - 11 + row as u32) * 800 + 100, 14);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                assert_eq!(ink, expected.repeat(2), "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_square_brackets_match_modal_dialog_ink() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 ModalDialog, Chicago 12. Include both side bearings.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "[]", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 10);
+            for row in 0..11 {
+                let pixels = bus.read_bytes(base + (y as u32 - 9 + row) * 800 + 100, 10);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                let expected = match row {
+                    0 | 10 => ".###..###.",
+                    _ => ".##....##.",
+                };
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn chicago_braces_match_modal_dialog_ink() {
+        let (_, mut bus, base) = text_fixture();
+        let black = TrapDispatcher::logical_black_pixel_index(&bus);
+        // Mac OS 8.1 ModalDialog, Chicago 12. Include both side bearings.
+        for (size, y) in [(0, 100), (12, 120)] {
+            let advance = TrapDispatcher::fb_draw_string_clipped(
+                &mut bus, base, 800, 8, 800, 600, 100, y, "{}", 0, size, (0, 0, 600, 800),
+            );
+            assert_eq!(advance, 10);
+            for row in 0..11 {
+                let pixels = bus.read_bytes(base + (y as u32 - 9 + row) * 800 + 100, 10);
+                let ink: String = pixels.iter().map(|&p| if p == black { '#' } else { '.' }).collect();
+                let expected = match row {
+                    0 | 10 => "...####...",
+                    4 => ".##....##.",
+                    _ => "..##..##..",
+                };
+                assert_eq!(ink, expected, "size {size}, row {row}");
+            }
+        }
     }
 
     /// The per-pixel string painter this change replaced on 8-bit screens:

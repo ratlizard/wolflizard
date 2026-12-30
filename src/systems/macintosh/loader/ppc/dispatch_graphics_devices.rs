@@ -2,6 +2,18 @@
 
 use super::*;
 
+pub(super) fn screen_device(
+    memory: &mut PpcSectionMem,
+    target: PpcImportDispatcherTarget,
+) -> PpcImportAction {
+    let address = match target {
+        PpcImportDispatcherTarget::GetMainDevice => PPC_MAIN_DEVICE_ADDR,
+        PpcImportDispatcherTarget::GetDeviceList => PPC_DEVICE_LIST_ADDR,
+        _ => unreachable!(),
+    };
+    PpcImportAction::Return(memory.read_u32_be(address).unwrap_or(PPC_MAIN_GDEVICE))
+}
+
 pub(super) struct PpcGraphicsDeviceDispatchContext<'a> {
     pub(super) binding: &'a PpcImportBinding,
     pub(super) cpu: &'a mut PpcCpu,
@@ -42,6 +54,8 @@ pub(super) fn dispatch_graphics_device_import(
         PpcImportDispatcherTarget::SetGDevice => {
             if cpu.gpr[3] != 0 {
                 *current_gdevice = cpu.gpr[3];
+                // Mirror the selected handle in TheGDevice, as the 68K trap does.
+                let _ = memory.write_u32_be(0x0cc8, *current_gdevice);
                 ppc_register_gdevice(toolbox_startup, cpu.gpr[3]);
             }
             Some(PpcImportAction::ReturnPreserve)
@@ -83,7 +97,7 @@ pub(super) fn dispatch_graphics_device_import(
             Some(PpcImportAction::ReturnPreserve)
         }
         PpcImportDispatcherTarget::GetDeviceList | PpcImportDispatcherTarget::GetMainDevice => {
-            Some(PpcImportAction::Return(PPC_MAIN_GDEVICE))
+            Some(screen_device(memory, binding.dispatcher_target))
         }
         PpcImportDispatcherTarget::GetMaxDevice => {
             let device = ppc_read_rect(memory, cpu.gpr[3])
@@ -99,7 +113,18 @@ pub(super) fn dispatch_graphics_device_import(
                 .map_or(0, |_| PPC_MAIN_GDEVICE);
             Some(PpcImportAction::Return(device))
         }
-        PpcImportDispatcherTarget::GetNextDevice => Some(PpcImportAction::Return(0)),
+        PpcImportDispatcherTarget::GetNextDevice => {
+            // Inside Macintosh: Imaging With QuickDraw, pp. 5-16 and 5-28.
+            // gdNextGD is a handle, including NIL at the end of the list.
+            let next = Some(cpu.gpr[3])
+                .filter(|&handle| handle != 0)
+                .and_then(|handle| memory.read_u32_be(handle))
+                .filter(|&device| device != 0)
+                .and_then(|device| device.checked_add(30))
+                .and_then(|link| memory.read_u32_be(link))
+                .unwrap_or(0);
+            Some(PpcImportAction::Return(next))
+        }
         PpcImportDispatcherTarget::DeviceLoop => {
             // DeviceLoop (InterfaceLib)
             // Visits each distinct video device intersecting the drawing region.

@@ -2554,6 +2554,283 @@ fn writepartialresource_selector_2_zero_count_does_not_resize_resource() {
     assert_eq!(bus.read_bytes(live_ptr, 4), vec![0x11, 0x22, 0x33, 0x44]);
 }
 
+/// Get `res_type` `id` from the current file with SetResLoad(FALSE), as the
+/// partial-resource routines are meant to be used.
+fn get1_unloaded_resource(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    res_type: [u8; 4],
+    id: i16,
+) -> u32 {
+    bus.write_byte(crate::memory::globals::addr::RES_LOAD, 0);
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_word(TEST_SP, id as u16);
+    bus.write_long(TEST_SP + 2, u32::from_be_bytes(res_type));
+    call(disp, true, 0x01F, cpu, bus).unwrap(); // Get1Resource
+    bus.write_byte(crate::memory::globals::addr::RES_LOAD, 1);
+    bus.read_long(TEST_SP + 6)
+}
+
+fn write_partial_resource_bytes(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    handle: u32,
+    offset: u32,
+    bytes: &[u8],
+) {
+    let buffer = bus.alloc(bytes.len() as u32);
+    bus.write_bytes(buffer, bytes);
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_long(TEST_SP, bytes.len() as u32);
+    bus.write_long(TEST_SP + 4, buffer);
+    bus.write_long(TEST_SP + 8, offset);
+    bus.write_long(TEST_SP + 12, handle);
+    cpu.write_reg(Register::D0, 2);
+    call(disp, true, 0x022, cpu, bus).unwrap();
+}
+
+fn call_with_handle(
+    disp: &mut super::super::TrapDispatcher,
+    cpu: &mut MockCpu,
+    bus: &mut crate::memory::MacMemoryBus,
+    trap: u16,
+    handle: u32,
+) {
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_long(TEST_SP, handle);
+    call(disp, true, trap, cpu, bus).unwrap();
+    assert_eq!(bus.read_word(0x0A60), 0);
+}
+
+fn stored_resource_data(
+    disp: &super::super::TrapDispatcher,
+    path: &str,
+    res_type: [u8; 4],
+    id: i16,
+) -> Vec<u8> {
+    let bytes = disp.vfs_rsrc.get(path).expect("resource fork");
+    let fork = crate::managers::resource::ResourceFork::parse(bytes).expect("parses");
+    fork.resources()
+        .get(&(res_type, id))
+        .expect("resource is in the file")
+        .data
+        .clone()
+}
+
+#[test]
+fn partial_resource_writes_outlive_the_handle_and_reach_the_file() {
+    // More Macintosh Toolbox (1993), pp. 1-113 to 1-115: WritePartialResource
+    // and SetResourceSize change the resource on disk. The HyperCard 2.4.1
+    // Installer adds each resource empty, writes and detaches it, then gets
+    // it again unloaded, sizes it, fills it in parts and releases it.
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.vfs_rsrc.insert(
+        "Target".to_string(),
+        super::super::TrapDispatcher::empty_resource_fork_bytes(),
+    );
+    let refnum = disp.open_resource_file_from_vfs_key(&mut bus, "Target", true);
+    let empty =
+        add_resource_for_writeback_test(&mut disp, &mut cpu, &mut bus, *b"CODE", 1, &[], b"");
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1B0, empty); // WriteResource
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x192, empty); // DetachResource
+
+    let handle = get1_unloaded_resource(&mut disp, &mut cpu, &mut bus, *b"CODE", 1);
+    assert_ne!(handle, 0);
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_long(TEST_SP, 6);
+    bus.write_long(TEST_SP + 4, handle);
+    cpu.write_reg(Register::D0, 3);
+    call(&mut disp, true, 0x022, &mut cpu, &mut bus).unwrap(); // SetResourceSize
+    write_partial_resource_bytes(&mut disp, &mut cpu, &mut bus, handle, 0, &[1, 2, 3, 4]);
+    write_partial_resource_bytes(&mut disp, &mut cpu, &mut bus, handle, 4, &[5, 6]);
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1A3, handle); // ReleaseResource
+
+    // A second pass finds the stored bytes and changes only its own part.
+    let handle = get1_unloaded_resource(&mut disp, &mut cpu, &mut bus, *b"CODE", 1);
+    write_partial_resource_bytes(&mut disp, &mut cpu, &mut bus, handle, 2, &[9]);
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1A3, handle); // ReleaseResource
+
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_word(TEST_SP, refnum);
+    disp.dispatch_toolbox(true, 0x19A, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap(); // CloseResFile
+    assert_eq!(
+        stored_resource_data(&disp, "Target", *b"CODE", 1),
+        vec![1, 2, 9, 4, 5, 6]
+    );
+}
+
+#[test]
+fn setresourcesize_shortens_the_stored_resource() {
+    // More Macintosh Toolbox (1993), p. 1-115: a smaller size loses the data
+    // from the cutoff point to the end of the resource on disk.
+    // An unloaded resource can be cut to nothing as well, and the new size
+    // counts whether or not the handle is released before the update.
+    for (new_size, release) in [(2, true), (0, true), (2, false), (0, false)] {
+        check_setresourcesize_shortens_the_stored_resource(new_size, release);
+    }
+}
+
+fn check_setresourcesize_shortens_the_stored_resource(new_size: u32, release: bool) {
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.vfs_rsrc.insert(
+        "Target".to_string(),
+        super::super::TrapDispatcher::empty_resource_fork_bytes(),
+    );
+    let refnum = disp.open_resource_file_from_vfs_key(&mut bus, "Target", true);
+    let handle = add_resource_for_writeback_test(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        *b"DATA",
+        128,
+        &[1, 2, 3, 4, 5],
+        b"",
+    );
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1B0, handle); // WriteResource
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1A3, handle); // ReleaseResource
+
+    let handle = get1_unloaded_resource(&mut disp, &mut cpu, &mut bus, *b"DATA", 128);
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_long(TEST_SP, new_size);
+    bus.write_long(TEST_SP + 4, handle);
+    cpu.write_reg(Register::D0, 3);
+    call(&mut disp, true, 0x022, &mut cpu, &mut bus).unwrap(); // SetResourceSize
+    assert_eq!(bus.read_word(0x0A60), 0);
+    if release {
+        call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1A3, handle); // ReleaseResource
+    }
+
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_word(TEST_SP, refnum);
+    disp.dispatch_toolbox(true, 0x199, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap(); // UpdateResFile
+    assert_eq!(
+        stored_resource_data(&disp, "Target", *b"DATA", 128),
+        [1, 2][..new_size as usize]
+    );
+}
+
+#[test]
+fn partial_resource_writes_leave_a_protected_resource_unchanged() {
+    // Inside Macintosh Volume I (1985), p. I-125: the Resource Manager does
+    // not write the data of a resource whose resProtected attribute is set.
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.vfs_rsrc.insert(
+        "Target".to_string(),
+        super::super::TrapDispatcher::empty_resource_fork_bytes(),
+    );
+    let refnum = disp.open_resource_file_from_vfs_key(&mut bus, "Target", true);
+    let handle = add_resource_for_writeback_test(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        *b"DATA",
+        128,
+        &[1, 2, 3],
+        b"",
+    );
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1B0, handle); // WriteResource
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_word(TEST_SP, 0x0008); // resProtected
+    bus.write_long(TEST_SP + 2, handle);
+    disp.dispatch_toolbox(true, 0x1A7, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap(); // SetResAttrs
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1A3, handle); // ReleaseResource
+
+    let neighbour =
+        add_resource_for_writeback_test(&mut disp, &mut cpu, &mut bus, *b"DATA", 129, &[4], b"");
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1B0, neighbour); // WriteResource
+
+    // The protected resource stays as it was, loaded or not, when a change to
+    // another one has the file written.
+    let handle = get1_unloaded_resource(&mut disp, &mut cpu, &mut bus, *b"DATA", 128);
+    write_partial_resource_bytes(&mut disp, &mut cpu, &mut bus, handle, 0, &[9]);
+    assert_eq!(bus.read_word(0x0A60) as i16, -198); // resAttrErr
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_long(TEST_SP, 1);
+    bus.write_long(TEST_SP + 4, handle);
+    cpu.write_reg(Register::D0, 3);
+    call(&mut disp, true, 0x022, &mut cpu, &mut bus).unwrap(); // SetResourceSize
+    assert_eq!(bus.read_word(0x0A60) as i16, -198); // resAttrErr
+    write_partial_resource_bytes(&mut disp, &mut cpu, &mut bus, neighbour, 0, &[5]);
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_word(TEST_SP, refnum);
+    disp.dispatch_toolbox(true, 0x19A, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap(); // CloseResFile
+    assert_eq!(
+        stored_resource_data(&disp, "Target", *b"DATA", 128),
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        stored_resource_data(&disp, "Target", *b"DATA", 129),
+        vec![5]
+    );
+}
+
+#[test]
+fn partial_resource_writes_leave_a_read_only_file_unchanged() {
+    // Read-only by its access path, or by the attribute of its resource map.
+    check_partial_resource_writes_leave_a_read_only_file_unchanged(false);
+    check_partial_resource_writes_leave_a_read_only_file_unchanged(true);
+}
+
+fn check_partial_resource_writes_leave_a_read_only_file_unchanged(by_map_attribute: bool) {
+    let (mut disp, mut cpu, mut bus) = setup();
+    disp.vfs_rsrc.insert(
+        "Target".to_string(),
+        super::super::TrapDispatcher::empty_resource_fork_bytes(),
+    );
+    let refnum = disp.open_resource_file_from_vfs_key(&mut bus, "Target", true);
+    add_resource_for_writeback_test(
+        &mut disp,
+        &mut cpu,
+        &mut bus,
+        *b"DATA",
+        128,
+        &[1, 2, 3],
+        b"",
+    );
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_word(TEST_SP, refnum);
+    disp.dispatch_toolbox(true, 0x19A, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap(); // CloseResFile
+
+    let refnum = disp.open_resource_file_from_vfs_key(&mut bus, "Target", by_map_attribute);
+    if by_map_attribute {
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_word(TEST_SP, 0x0080); // mapReadOnly
+        bus.write_word(TEST_SP + 2, refnum);
+        call(&mut disp, true, 0x1F7, &mut cpu, &mut bus).unwrap(); // SetResFileAttrs
+    }
+    let handle = get1_unloaded_resource(&mut disp, &mut cpu, &mut bus, *b"DATA", 128);
+    write_partial_resource_bytes(&mut disp, &mut cpu, &mut bus, handle, 0, &[9]);
+    assert_eq!(bus.read_word(0x0A60) as i16, -61); // wrPermErr
+    call_with_handle(&mut disp, &mut cpu, &mut bus, 0x1A3, handle); // ReleaseResource
+    let handle = get1_unloaded_resource(&mut disp, &mut cpu, &mut bus, *b"DATA", 128);
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_long(TEST_SP, handle);
+    call(&mut disp, true, 0x1A2, &mut cpu, &mut bus).unwrap(); // LoadResource
+    let ptr = bus.read_long(handle);
+    assert_eq!(bus.read_bytes(ptr, 3), vec![1, 2, 3]);
+    cpu.write_reg(Register::A7, TEST_SP);
+    bus.write_word(TEST_SP, refnum);
+    disp.dispatch_toolbox(true, 0x19A, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap(); // CloseResFile
+    assert_eq!(
+        stored_resource_data(&disp, "Target", *b"DATA", 128),
+        vec![1, 2, 3]
+    );
+}
+
 #[test]
 fn setresourcesize_selector_3_updates_resource_size_visible_to_sizeresource() {
     // MMTB 1993 1-71: selector 3 updates resource size.
@@ -7565,6 +7842,76 @@ fn pb_open() {
         disp.write_refnums.contains(&refnum),
         "fsCurPerm should grant write access when it is available"
     );
+}
+
+#[test]
+fn pb_open_reads_logical_data_instead_of_internal_resource_backing() {
+    for prefix in [
+        "__rsrc__",
+        crate::loader::ppc::PPC_OPEN_RESOURCE_FORK_PREFIX,
+    ] {
+        for data in [b"DATA".to_vec(), Vec::new()] {
+            let (mut disp, mut cpu, mut bus) = setup();
+            let logical = "games/Installer";
+            disp.vfs.insert(logical.to_string(), data.clone());
+            disp.vfs_rsrc.insert(logical.to_string(), b"RSRC".to_vec());
+            disp.vfs
+                .insert(format!("{prefix}{logical}"), b"RSRC".to_vec());
+
+            assert_eq!(disp.find_vfs_file("Installer").as_deref(), Some(logical));
+            let pb = 0x300000;
+            let buffer = 0x310000;
+            setup_param_block(&mut bus, &mut cpu, pb, b":games:Installer");
+            bus.write_byte(pb + 27, 1); // fsRdPerm
+            call_trap_word(&mut disp, 0xA000, &mut cpu, &mut bus).unwrap();
+            assert_eq!(bus.read_word(pb + 16), 0);
+            let refnum = bus.read_word(pb + 24);
+            assert_ne!(refnum, 0);
+
+            bus.write_bytes(buffer, &[0xCC; 4]);
+            bus.write_long(pb + 32, buffer);
+            bus.write_long(pb + 36, 4);
+            bus.write_word(pb + 44, 1); // fsFromStart
+            bus.write_long(pb + 46, 0);
+            call_trap_word(&mut disp, 0xA002, &mut cpu, &mut bus).unwrap();
+
+            assert_eq!(bus.read_long(pb + 40), data.len() as u32);
+            assert_eq!(
+                bus.read_word(pb + 16) as i16,
+                if data.is_empty() { -39 } else { 0 }
+            );
+            assert_eq!(
+                bus.read_bytes(buffer, 4),
+                if data.is_empty() { vec![0xCC; 4] } else { data }
+            );
+            assert_eq!(
+                disp.open_files.get(&refnum).map(String::as_str),
+                Some(logical)
+            );
+        }
+    }
+}
+
+#[test]
+fn pb_open_does_not_expose_internal_resource_backing_without_a_logical_file() {
+    for prefix in [
+        "__rsrc__",
+        crate::loader::ppc::PPC_OPEN_RESOURCE_FORK_PREFIX,
+    ] {
+        let (mut disp, mut cpu, mut bus) = setup();
+        disp.vfs
+            .insert(format!("{prefix}games/Installer"), b"RSRC".to_vec());
+
+        assert_eq!(disp.find_vfs_file("Installer"), None);
+        let pb = 0x300000;
+        setup_param_block(&mut bus, &mut cpu, pb, b":games:Installer");
+        call_trap_word(&mut disp, 0xA000, &mut cpu, &mut bus).unwrap();
+
+        assert_eq!(bus.read_word(pb + 16) as i16, -43);
+        assert_eq!(cpu.read_reg(Register::D0) as i32, -43);
+        assert_eq!(bus.read_word(pb + 24), 0);
+        assert!(disp.open_files.is_empty());
+    }
 }
 
 #[test]
@@ -14396,4 +14743,32 @@ fn pbhrename_renames_a_folder_with_everything_in_it() {
     assert_eq!(disp.directory_id_for_vfs_path("Old Saves"), Some(saves));
     assert_eq!(disp.directory_id_for_vfs_path("Saves"), None);
     assert_eq!(disp.open_files.get(&refnum), Some(&"Old Saves/Game 1".to_string()));
+}
+
+#[test]
+fn indexed_catalog_keeps_volume_roots_separate() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let (spare, _, game) = mount_spare_volume_with_titanic(&mut disp);
+    let boot = disp.ensure_vfs_directory("System Folder");
+    let pb = 0x300000;
+    for (vref, child) in [(-1, boot), (spare, game)] {
+        pbgetcatinfo_by_dir_id(&mut disp, &mut cpu, &mut bus, vref, 2);
+        assert_eq!(bus.read_word(pb + 52), 1, "root valence on {vref}");
+        for index in [1, 2] {
+            setup_param_block(&mut bus, &mut cpu, pb, b"");
+            bus.write_word(pb + 22, vref as u16);
+            bus.write_word(pb + 28, index);
+            bus.write_long(pb + 48, 2);
+            cpu.write_reg(Register::D0, 9);
+            call(&mut disp, false, 0x60, &mut cpu, &mut bus).unwrap();
+            if index == 1 {
+                assert_eq!(cpu.read_reg(Register::D0) as i16, 0);
+                assert_eq!(bus.read_word(pb + 22) as i16, vref);
+                assert_eq!(bus.read_long(pb + 48), child);
+                assert_eq!(bus.read_long(pb + 100), 2);
+            } else {
+                assert_eq!(cpu.read_reg(Register::D0) as i16, -43);
+            }
+        }
+    }
 }
